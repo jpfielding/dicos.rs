@@ -153,6 +153,12 @@ jobs:
           echo "83174717332326ddc198d9df188a4daec27b8979ba152cebbfc470c793d0bb11  $RUNNER_TEMP/fixtures/icc/sRGB_v4_ICC_preference.icc" | sha256sum -c -
           curl -fsSL --retry 3 "https://raw.githubusercontent.com/saucecontrol/Compact-ICC-Profiles/bdd84663061bc4ae95ca70decff54f581e27f702/profiles/DisplayP3-v4.icc" -o "$RUNNER_TEMP/fixtures/icc/DisplayP3-v4.icc"
           echo "cb51de38e482ee974c0c76b9689e16aad04bad16e226fed2f30c842d15ff3a3d  $RUNNER_TEMP/fixtures/icc/DisplayP3-v4.icc" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/fixtures/philips"
+          for file in 201_pCASL_real.dcm 402_SOURCE_-_3D_pCASL_6mm.dcm; do
+            curl -fsSL --retry 3 "https://raw.githubusercontent.com/neurolabusc/dcm_qa_philips_asl_enh/c070b236b0db4fb5a67e7e1bda4c204b92c2a1de/In/Enhanced/$file.gz" | gzip -dc > "$RUNNER_TEMP/fixtures/philips/$file"
+          done
+          echo "d310060e4680af1353f48afe6fd72ec152acb85a3687444cf997e4d041074c80  $RUNNER_TEMP/fixtures/philips/201_pCASL_real.dcm" | sha256sum -c -
+          echo "1664727fa284709cf18d93ea49e9442f980cc78f10dc8769fa38f594ac9e1ee4  $RUNNER_TEMP/fixtures/philips/402_SOURCE_-_3D_pCASL_6mm.dcm" | sha256sum -c -
           mkdir -p "$RUNNER_TEMP/fixtures/gdcm"
           for file in D_CLUNIE_CT1_JLSL D_CLUNIE_CT1_JLSN GE_RHAPSODE-16-MONO2-JPEG-Fragments \
               SIEMENS_GBS_III-16-ACR_NEMA_1-ULis2Bytes PHILIPS_Brilliance_ExtraBytesInOverlay \

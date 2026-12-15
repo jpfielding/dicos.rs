@@ -1,8 +1,8 @@
 #![allow(dead_code)]
 //! JPEG Lossless codec (ITU-T T.81 Annex H).
 //!
-//! Implements DICOM Process 14 Selection Value 1 with 7 DPCM predictors
-//! and Huffman entropy coding for single-component grayscale (precision
+//! Implements Process 14 with seven DPCM predictors and Huffman coding.
+//! Grayscale, RGB and native sampled planes support mixed interleaved and separate scans (precision
 //! `2..=16`), with point transform and row-aligned restart intervals
 //! (H.1.1). Verified against libjpeg-turbo >= 3.0.
 //!
@@ -45,8 +45,27 @@ mod encode;
 mod huffman;
 mod scan;
 
-pub use decode::decode;
-pub use encode::{encode, encode_with_options, EncodeOptions};
+pub use decode::{
+    decode, decode_image, decode_planes, decode_rgb, decode_rgb_sv1, decode_sv1, DecodedImage,
+    HuffmanTables,
+};
+pub use encode::{
+    encode, encode_abbreviated, encode_planes, encode_rgb, encode_with_options, EncodeOptions,
+    ScanSpec,
+};
 
 /// DICOM Transfer Syntax UID for JPEG Lossless, Non-Hierarchical (Process 14, SV1).
 pub const TRANSFER_SYNTAX_UID: &str = "1.2.840.10008.1.2.4.70";
+
+/// One JPEG Lossless component at its native resolution, without MCU padding.
+/// The width is the frame width times the horizontal sampling factor divided
+/// by the largest horizontal factor, rounded up. Height follows the same rule.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Component {
+    /// Component identifier in SOF3 and SOS.
+    pub id: u8,
+    /// Horizontal and vertical sampling factors, each in 1..=4.
+    pub sampling: (u8, u8),
+    /// Row-major unsigned samples at the frame's precision.
+    pub samples: Vec<u16>,
+}

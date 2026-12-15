@@ -351,8 +351,8 @@ pub const CTX_UNIFORM: usize = 18;
 /// - the all-insignificant zero-coding context (`CTX_ZC_START`) → state `4`;
 /// - the run-length context (`CTX_RUN_LENGTH`) → state `3`;
 /// - the uniform context (`CTX_UNIFORM`) → state `46`.
-pub fn setup_default_contexts() -> Vec<MqState> {
-    let mut contexts: Vec<MqState> = (0..NUM_MQ_CONTEXTS).map(|_| MqState::new()).collect();
+pub fn setup_default_contexts() -> [MqState; NUM_MQ_CONTEXTS] {
+    let mut contexts = std::array::from_fn(|_| MqState::new());
     contexts[CTX_ZC_START] = MqState { index: 4, mps: 0 };
     contexts[CTX_RUN_LENGTH] = MqState { index: 3, mps: 0 };
     contexts[CTX_UNIFORM] = MqState::uniform();
@@ -506,6 +506,27 @@ impl MqEncoder {
         }
     }
 
+    /// ERTERM emits the significant bits of C. The final byte is only
+    /// used for carry propagation and stays in the pending register.
+    pub fn predictable_flush(&mut self) {
+        let mut remaining = 12 - self.t;
+        while remaining > 0 {
+            self.c <<= self.t;
+            self.put_byte();
+            remaining -= self.t;
+        }
+        if self.temp != 0xff {
+            self.put_byte();
+        }
+    }
+
+    /// The encoder starts with a 12-bit delay and can hold a pending
+    /// byte. The decoder starts 15 bits ahead. Five bytes cover these
+    /// 35 bits even with stuffing. Clamp to the final segment length.
+    pub fn prefix_len(&self) -> usize {
+        self.output.len() + 5
+    }
+
     /// Return the encoded byte stream.
     pub fn bytes(&self) -> &[u8] {
         &self.output
@@ -518,7 +539,6 @@ impl MqEncoder {
     }
 
     /// Reset the encoder for reuse with a new code-block.
-    #[allow(dead_code)] // convenience API; the pipeline builds a fresh encoder per block
     pub fn reset(&mut self) {
         self.output.clear();
         self.a = 0x8000;

@@ -18,20 +18,37 @@ required-features = ["cli"]
 
 [features]
 default = []
-all-codecs = ["rle", "jpegls", "jpegli", "jpeg2k"]
+icc = ["dep:rusty_icc", "jpeg2k?/icc"]
+all-codecs = ["icc", "jpeg-xl", "htj2k", "jpeg-extended", "color-jpeg", "rle", "jpegls", "jpegli", "jpeg2k"]
+jpeg-extended = ["dep:oxiarc-jpeg", "oxiarc-jpeg/arithmetic"]
+color-jpeg = ["dep:oxiarc-jpeg", "dep:jpegli"]
 rle = ["dep:jpegrle"]
 jpegls = ["dep:jpegls"]
 jpegli = ["dep:jpegli"]
 jpeg2k = ["dep:jpeg2k"]
+htj2k = ["dep:htj2k", "dep:jpeg2k", "jpeg2k?/htj2k"]
+jpeg-xl = ["dep:jxl-oxide", "dep:half"]
+# Additional encoders require Rust 1.94. Leave the 1.88 feature sets usable.
+jpeg-xl-encode = ["jpeg-xl", "dep:jixel"]
 cli = ["dep:clap", "dep:env_logger", "dep:serde", "dep:serde_json", "all-codecs"]
 
 [dependencies]
+rusty_icc = { workspace = true, optional = true }
+encoding_rs = "=0.8.35"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 thiserror.workspace = true
 byteorder.workspace = true
 log.workspace = true
 bytemuck.workspace = true
+uuid = { version = "1", default-features = false, features = ["v5"] }
 
 # Optional codec dependencies (behind feature flags)
+half = { version = "2.7", optional = true, default-features = false }
+# Rust 1.88. This fork fixes subsampled single-component JPEG scans in jxl-jbr.
+jxl-oxide = { package = "malmal-jxl-oxide", version = "=0.12.6", optional = true, default-features = false }
+jixel = { version = "=0.5.16", optional = true, default-features = false }
+htj2k = { version = "0.1.1", optional = true, default-features = false }
+oxiarc-jpeg = { version = "0.4.2", optional = true, default-features = false }
 jpegrle = { workspace = true, optional = true }
 jpegls = { workspace = true, optional = true }
 jpegli = { workspace = true, optional = true }

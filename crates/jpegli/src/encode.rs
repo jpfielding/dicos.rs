@@ -8,7 +8,7 @@ use std::io::Write;
 use crate::error::CodecError;
 
 use crate::huffman::{build_default_table, HuffmanTable};
-use crate::scan;
+use crate::{scan, Component};
 
 // ---------------------------------------------------------------------------
 // JPEG markers
@@ -20,11 +20,25 @@ const MARKER_SOF3: u16 = 0xFFC3;
 const MARKER_DHT: u16 = 0xFFC4;
 const MARKER_SOS: u16 = 0xFFDA;
 const MARKER_APP0: u16 = 0xFFE0;
+const MARKER_DNL: u16 = 0xFFDC;
 const MARKER_DRI: u16 = 0xFFDD;
 
 // ---------------------------------------------------------------------------
 // Encode options
 // ---------------------------------------------------------------------------
+
+/// One JPEG Lossless scan. Components are zero-based indices into the
+/// frame, in increasing order within each scan (T.81 A.2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScanSpec {
+    pub components: Vec<usize>,
+    /// Predictor selection value from 1 through 7.
+    pub predictor: u8,
+    /// Low bits to discard before prediction. Must be below the frame precision.
+    pub point_transform: u8,
+    /// MCU rows per restart interval. Zero disables restarts.
+    pub restart_interval_rows: u16,
+}
 
 /// Options controlling JPEG Lossless (T.81 Annex H) encoding.
 ///
@@ -42,11 +56,21 @@ pub struct EncodeOptions {
     /// every input sample is shifted right by `point_transform` before coding.
     pub point_transform: u8,
     /// Restart every N MCU rows; 0 disables restart intervals. The emitted DRI
-    /// value is `restart_interval_rows * width` (validated to fit in a `u16`).
+    /// value is `restart_interval_rows * MCUs_per_row` (validated to fit in a `u16`).
     /// Default 0.
     pub restart_interval_rows: u16,
     /// Sample precision P (SOF3), 2..=16. Default 16.
     pub precision: u8,
+    /// Write one scan per component. The default is a single interleaved scan.
+    pub separate_scans: bool,
+    /// When nonempty, replaces the global predictor, point transform, restart
+    /// interval and `separate_scans`. Each component must occur exactly once.
+    pub scans: Vec<ScanSpec>,
+    /// Count prediction differences before coding each scan and select
+    /// which components share Huffman tables. Defaults to fixed tables.
+    pub optimize_huffman: bool,
+    /// Write the height in a DNL segment after the first scan instead of SOF3.
+    pub defer_height: bool,
 }
 
 impl Default for EncodeOptions {
@@ -56,6 +80,10 @@ impl Default for EncodeOptions {
             point_transform: 0,
             restart_interval_rows: 0,
             precision: 16,
+            separate_scans: false,
+            scans: Vec::new(),
+            optimize_huffman: false,
+            defer_height: false,
         }
     }
 }
@@ -90,17 +118,195 @@ pub fn encode_with_options(
     opts: &EncodeOptions,
     w: &mut dyn Write,
 ) -> Result<(), CodecError> {
-    let width_usize = width as usize;
-    let height_usize = height as usize;
-    let expected = width_usize * height_usize;
+    encode_components(
+        &[1],
+        &[(1, 1)],
+        |_| pixels.len(),
+        |_, i| pixels[i],
+        width,
+        height,
+        opts,
+        TableMode::Inline,
+        w,
+    )
+}
 
-    if pixels.len() != expected {
-        return Err(CodecError::DimensionMismatch {
-            expected,
-            actual: pixels.len(),
-        });
+/// Write a full-resolution RGB SOF3 image. The component IDs
+/// specify RGB and no JPEG color transform is applied.
+pub fn encode_rgb(
+    pixels: &[[u16; 3]],
+    width: u32,
+    height: u32,
+    opts: &EncodeOptions,
+    w: &mut dyn Write,
+) -> Result<(), CodecError> {
+    encode_components(
+        b"RGB",
+        &[(1, 1); 3],
+        |_| pixels.len(),
+        |c, i| pixels[i][c],
+        width,
+        height,
+        opts,
+        TableMode::Inline,
+        w,
+    )
+}
+
+/// Encode native JPEG Lossless planes without resampling or color conversion.
+/// Set `separate_scans` when more than four components or ten samples
+/// would be interleaved in one MCU.
+pub fn encode_planes(
+    planes: &[Component],
+    width: u32,
+    height: u32,
+    opts: &EncodeOptions,
+    w: &mut dyn Write,
+) -> Result<(), CodecError> {
+    write_planes(planes, width, height, opts, TableMode::Inline, w)
+}
+
+/// Encode native planes as separate table-specification and abbreviated
+/// image streams (T.81 B.4–B.5). Install the first stream with
+/// [`crate::HuffmanTables::install`] before decoding the second.
+/// With optimized coding, later scans may redefine tables inside the image.
+///
+/// ```
+/// use jpegli::{Component, EncodeOptions, HuffmanTables, encode_abbreviated};
+/// let plane = Component { id: 1, sampling: (1, 1), samples: vec![10, 20] };
+/// let (mut tables, mut image) = (Vec::new(), Vec::new());
+/// encode_abbreviated(&[plane], 2, 1, &EncodeOptions::default(), &mut tables, &mut image)?;
+/// let mut decoder = HuffmanTables::default();
+/// decoder.install(&tables)?;
+/// let decoded = decoder.decode_image(&image, 2, 1)?;
+/// assert_eq!(decoded.planes[0].samples, [10, 20]);
+/// # Ok::<(), jpegli::error::CodecError>(())
+/// ```
+pub fn encode_abbreviated(
+    planes: &[Component],
+    width: u32,
+    height: u32,
+    opts: &EncodeOptions,
+    tables: &mut dyn Write,
+    image: &mut dyn Write,
+) -> Result<(), CodecError> {
+    write_planes(
+        planes,
+        width,
+        height,
+        opts,
+        TableMode::Separate(tables),
+        image,
+    )
+}
+
+enum TableMode<'a> {
+    Inline,
+    Separate(&'a mut dyn Write),
+    Installed(&'a crate::HuffmanTables),
+}
+
+impl crate::HuffmanTables {
+    /// Write the current DC definitions as a T.81 B.5 tables-only stream.
+    /// Preserves destination IDs, including gaps. A fresh decoder can load
+    /// this snapshot with [Self::install] before reading the next image.
+    /// Empty sets and invalid lossless tables fail before any bytes are written.
+    pub fn write_tables(&self, w: &mut dyn Write) -> Result<(), CodecError> {
+        let tables = self.dc.each_ref().map(Option::as_ref);
+        if tables.iter().all(Option::is_none)
+            || tables
+                .iter()
+                .flatten()
+                .any(|t| t.encoding_lengths().is_none())
+        {
+            return Err(CodecError::InvalidData(
+                "expected a nonempty set of valid lossless DC tables".into(),
+            ));
+        }
+        write_table_stream(w, tables)
     }
 
+    /// Encode an abbreviated Process 14 image using only installed DC tables.
+    /// No DHT segments are written and the installed tables stay unchanged.
+    /// Each component uses the compatible table with the lowest estimated bit
+    /// count, regardless of `opts.optimize_huffman`. A missing category in
+    /// any scan is reported before writing the image.
+    pub fn encode_image(
+        &self,
+        planes: &[Component],
+        width: u32,
+        height: u32,
+        opts: &EncodeOptions,
+        w: &mut dyn Write,
+    ) -> Result<(), CodecError> {
+        write_planes(planes, width, height, opts, TableMode::Installed(self), w)
+    }
+
+    fn select_tables(
+        &self,
+        histograms: &[crate::huffman::Histogram],
+    ) -> Result<[u8; 4], CodecError> {
+        let mut selectors = [0; 4];
+        for (slot, hist) in histograms.iter().enumerate() {
+            selectors[slot] = self
+                .dc
+                .iter()
+                .enumerate()
+                .filter_map(|(id, table)| Some((table.as_ref()?.encoding_cost(hist)?, id as u8)))
+                .min()
+                .map(|(_, id)| id)
+                .ok_or_else(|| {
+                    CodecError::InvalidData(format!(
+                        "no installed DC table covers scan component {slot}"
+                    ))
+                })?;
+        }
+        Ok(selectors)
+    }
+}
+
+fn write_planes(
+    planes: &[Component],
+    width: u32,
+    height: u32,
+    opts: &EncodeOptions,
+    tables: TableMode<'_>,
+    w: &mut dyn Write,
+) -> Result<(), CodecError> {
+    if !(1..=255).contains(&planes.len()) {
+        return Err(CodecError::InvalidData(
+            "expected 1 to 255 components".into(),
+        ));
+    }
+    let ids: Vec<_> = planes.iter().map(|p| p.id).collect();
+    let factors: Vec<_> = planes.iter().map(|p| p.sampling).collect();
+    encode_components(
+        &ids,
+        &factors,
+        |c| planes[c].samples.len(),
+        |c, i| planes[c].samples[i],
+        width,
+        height,
+        opts,
+        tables,
+        w,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_components(
+    ids: &[u8],
+    factors: &[(u8, u8)],
+    len: impl Fn(usize) -> usize,
+    pixel: impl Fn(usize, usize) -> u16,
+    width: u32,
+    height: u32,
+    opts: &EncodeOptions,
+    mut mode: TableMode<'_>,
+    w: &mut dyn Write,
+) -> Result<(), CodecError> {
+    let width_usize = width as usize;
+    let height_usize = height as usize;
     if width_usize == 0 || height_usize == 0 {
         return Err(CodecError::InvalidData(
             "image dimensions must be non-zero".into(),
@@ -120,68 +326,160 @@ pub fn encode_with_options(
             allowed: "2..=16",
         });
     }
-    if !(1..=7).contains(&opts.predictor) {
-        return Err(CodecError::InvalidParameter {
-            name: "predictor",
-            value: i64::from(opts.predictor),
-            allowed: "1..=7",
-        });
-    }
-    if opts.point_transform >= opts.precision {
-        return Err(CodecError::InvalidParameter {
-            name: "point_transform",
-            value: i64::from(opts.point_transform),
-            allowed: "< precision",
-        });
-    }
-
-    // Every sample must fit in `precision` bits.
-    let sample_limit: u32 = 1u32 << opts.precision;
-    if let Some(&max) = pixels.iter().max() {
-        if (max as u32) >= sample_limit {
+    let grids = scan::grids(width_usize, height_usize, factors)?;
+    let sample_limit = 1u32 << opts.precision;
+    for (c, g) in grids.iter().enumerate() {
+        if ids[..c].contains(&ids[c]) {
+            return Err(CodecError::InvalidData(
+                "duplicate SOF3 component ID".into(),
+            ));
+        }
+        let expected = g.width * g.height;
+        if len(c) != expected {
+            return Err(CodecError::DimensionMismatch {
+                expected,
+                actual: len(c),
+            });
+        }
+        if let Some(value) = (0..expected)
+            .map(|i| pixel(c, i))
+            .find(|&v| u32::from(v) >= sample_limit)
+        {
             return Err(CodecError::InvalidParameter {
                 name: "sample_value",
-                value: i64::from(max),
+                value: i64::from(value),
                 allowed: "< 2^precision",
             });
         }
     }
-
-    // Restart-interval math must fit in the 16-bit DRI field (T.81 H.1.1: the
-    // DRI value is `restart_interval_rows * width` MCUs, one MCU per sample).
-    let restart_interval: u16 = if opts.restart_interval_rows > 0 {
-        let dri = (opts.restart_interval_rows as u32) * (width_usize as u32);
-        if dri == 0 || dri > 65535 {
-            return Err(CodecError::InvalidData(format!(
-                "restart interval {} rows x {} width = {} does not fit in the 16-bit DRI field",
-                opts.restart_interval_rows, width_usize, dri
-            )));
-        }
-        dri as u16
+    // Validate every scan and DRI before emitting any bytes.
+    let defaults;
+    let specs = if opts.scans.is_empty() {
+        let size = if opts.separate_scans { 1 } else { ids.len() };
+        defaults = (0..ids.len())
+            .step_by(size)
+            .map(|start| ScanSpec {
+                components: (start..start + size).collect(),
+                predictor: opts.predictor,
+                point_transform: opts.point_transform,
+                restart_interval_rows: opts.restart_interval_rows,
+            })
+            .collect::<Vec<_>>();
+        &defaults
     } else {
-        0
+        &opts.scans
     };
+    let mut seen = [false; 256];
+    let mut scans = Vec::new();
+    for spec in specs {
+        if !(1..=7).contains(&spec.predictor) {
+            return Err(CodecError::InvalidParameter {
+                name: "predictor",
+                value: i64::from(spec.predictor),
+                allowed: "1..=7",
+            });
+        }
+        if spec.point_transform >= opts.precision {
+            return Err(CodecError::InvalidParameter {
+                name: "point_transform",
+                value: i64::from(spec.point_transform),
+                allowed: "< precision",
+            });
+        }
 
-    let ht = build_default_table();
+        if spec.components.windows(2).any(|pair| pair[0] >= pair[1]) {
+            return Err(CodecError::InvalidData(
+                "scan components must follow frame order".into(),
+            ));
+        }
+        for &c in &spec.components {
+            if c >= ids.len() || std::mem::replace(&mut seen[c], true) {
+                return Err(CodecError::InvalidData(
+                    "invalid or repeated scan component".into(),
+                ));
+            }
+        }
+        let layout = scan::Layout::new(&grids, spec.components.iter().copied())?;
+        let interval = u16::try_from(usize::from(spec.restart_interval_rows) * layout.columns)
+            .map_err(|_| {
+                CodecError::InvalidData(
+                    "restart interval does not fit in the 16-bit DRI field".into(),
+                )
+            })?;
+        let selectors = if let TableMode::Installed(installed) = &mode {
+            let histograms = scan::histograms(&pixel, &layout, opts.precision, spec)?;
+            installed.select_tables(&histograms)?
+        } else {
+            [0; 4]
+        };
+        scans.push((spec, layout, interval, selectors));
+    }
+    if seen[..ids.len()].contains(&false) {
+        return Err(CodecError::InvalidData("missing scan component".into()));
+    }
+
+    let mut tables = Vec::new();
 
     write_marker(w, MARKER_SOI)?;
-    write_app0(w)?;
-    write_sof3(w, width_usize, height_usize, opts.precision)?;
-    write_dht(w, &ht)?;
-    if restart_interval > 0 {
-        write_dri(w, restart_interval)?;
+    if ids.len() == 1 {
+        write_app0(w)?;
     }
-    write_sos_and_scan(
+    write_sof3(
         w,
-        &ht,
-        pixels,
         width_usize,
-        height_usize,
+        if opts.defer_height { 0 } else { height_usize },
         opts.precision,
-        opts.predictor,
-        opts.point_transform,
-        opts.restart_interval_rows as usize,
+        ids,
+        factors,
     )?;
+
+    let mut previous_interval = 0;
+    for (index, (spec, layout, interval, mut selectors)) in scans.into_iter().enumerate() {
+        let active = if let TableMode::Installed(installed) = &mode {
+            installed.dc.each_ref().map(Option::as_ref)
+        } else {
+            if opts.optimize_huffman {
+                let histograms = scan::histograms(&pixel, &layout, opts.precision, spec)?;
+                (tables, selectors) = crate::huffman::scan_tables(&histograms);
+            } else if index == 0 {
+                tables.push(build_default_table());
+            }
+            let slots = std::array::from_fn(|id| tables.get(id));
+            if let TableMode::Separate(target) = &mut mode {
+                write_table_stream(*target, slots)?;
+                mode = TableMode::Inline;
+            } else if index == 0 || opts.optimize_huffman {
+                write_dht(w, slots)?;
+            }
+            slots
+        };
+        if interval != previous_interval {
+            write_dri(w, interval)?;
+            previous_interval = interval;
+        }
+        write_marker(w, MARKER_SOS)?;
+        let count = spec.components.len() as u8;
+        w.write_all(&(6 + 2 * u16::from(count)).to_be_bytes())?;
+        w.write_all(&[count])?;
+        for (slot, &c) in spec.components.iter().enumerate() {
+            w.write_all(&[ids[c], selectors[slot] << 4])?;
+        }
+        w.write_all(&[spec.predictor, 0, spec.point_transform])?;
+        scan::encode_components(
+            &mut *w,
+            active,
+            &selectors,
+            &pixel,
+            &layout,
+            opts.precision,
+            spec,
+        )?;
+        if index == 0 && opts.defer_height {
+            write_marker(w, MARKER_DNL)?;
+            w.write_all(&4u16.to_be_bytes())?;
+            w.write_all(&(height as u16).to_be_bytes())?;
+        }
+    }
     write_marker(w, MARKER_EOI)?;
 
     Ok(())
@@ -218,36 +516,46 @@ fn write_sof3(
     width: usize,
     height: usize,
     precision: u8,
+    ids: &[u8],
+    factors: &[(u8, u8)],
 ) -> Result<(), CodecError> {
     write_marker(w, MARKER_SOF3)?;
-    // Length = 2(len) + 1(prec) + 2(height) + 2(width) + 1(ncomp) + 3(comp) = 11
-    let length: u16 = 11;
-    let mut data = [0u8; 11];
-    data[0..2].copy_from_slice(&length.to_be_bytes());
-    data[2] = precision;
-    data[3] = (height >> 8) as u8;
-    data[4] = height as u8;
-    data[5] = (width >> 8) as u8;
-    data[6] = width as u8;
-    data[7] = 1; // 1 component
-    data[8] = 1; // Component ID = 1
-    data[9] = 0x11; // H=1, V=1 sampling
-    data[10] = 0; // Quantization table (unused in lossless)
-    w.write_all(&data)?;
+    w.write_all(&(8 + 3 * ids.len() as u16).to_be_bytes())?;
+    w.write_all(&[precision])?;
+    w.write_all(&(height as u16).to_be_bytes())?;
+    w.write_all(&(width as u16).to_be_bytes())?;
+    w.write_all(&[ids.len() as u8])?;
+    for (&id, &(h, v)) in ids.iter().zip(factors) {
+        w.write_all(&[id, h << 4 | v, 0])?;
+    }
     Ok(())
 }
 
+fn write_table_stream(
+    w: &mut dyn Write,
+    tables: [Option<&HuffmanTable>; 4],
+) -> Result<(), CodecError> {
+    write_marker(w, MARKER_SOI)?;
+    write_dht(w, tables)?;
+    write_marker(w, MARKER_EOI)
+}
+
 /// Write DHT (Define Huffman Table) marker segment.
-fn write_dht(w: &mut dyn Write, ht: &HuffmanTable) -> Result<(), CodecError> {
+fn write_dht(w: &mut dyn Write, tables: [Option<&HuffmanTable>; 4]) -> Result<(), CodecError> {
     write_marker(w, MARKER_DHT)?;
-    // Length = 2(len) + 1(class|id) + 16(bits) + N(values)
-    let length: u16 = 2 + 1 + 16 + ht.values.len() as u16;
+    // Each DC table has a selector byte, 16 code counts and the symbols.
+    let length = 2 + tables
+        .iter()
+        .flatten()
+        .map(|t| 17 + t.values.len() as u16)
+        .sum::<u16>();
     w.write_all(&length.to_be_bytes())?;
-    w.write_all(&[0x00])?; // Table class 0 (DC), Table ID 0
-                           // Write BITS[1..=16]
-    w.write_all(&ht.bits[1..=16])?;
-    // Write HUFFVAL
-    w.write_all(&ht.values)?;
+    for (id, table) in tables.into_iter().enumerate() {
+        let Some(table) = table else { continue };
+        w.write_all(&[id as u8])?;
+        w.write_all(&table.bits[1..])?;
+        w.write_all(&table.values)?;
+    }
     Ok(())
 }
 
@@ -259,50 +567,6 @@ fn write_dri(w: &mut dyn Write, restart_interval: u16) -> Result<(), CodecError>
     data[0..2].copy_from_slice(&4u16.to_be_bytes());
     data[2..4].copy_from_slice(&restart_interval.to_be_bytes());
     w.write_all(&data)?;
-    Ok(())
-}
-
-/// Write SOS header and entropy-coded scan data.
-#[allow(clippy::too_many_arguments)]
-fn write_sos_and_scan(
-    w: &mut dyn Write,
-    ht: &HuffmanTable,
-    pixels: &[u16],
-    width: usize,
-    height: usize,
-    precision: u8,
-    predictor: u8,
-    point_transform: u8,
-    restart_interval_rows: usize,
-) -> Result<(), CodecError> {
-    write_marker(w, MARKER_SOS)?;
-    // Length = 2(len) + 1(ncomp) + 2(comp spec) + 3(Ss,Se,Ah|Al) = 8
-    let length: u16 = 8;
-    let header: [u8; 8] = [
-        (length >> 8) as u8,
-        length as u8,
-        1,               // 1 component
-        1,               // Component ID = 1
-        0x00,            // DC table 0, AC table 0
-        predictor,       // Ss = predictor selection
-        0,               // Se = 0 (lossless)
-        point_transform, // Ah=0, Al=point transform (Pt)
-    ];
-    w.write_all(&header)?;
-
-    // Write entropy-coded scan data
-    scan::encode_scan(
-        w,
-        ht,
-        pixels,
-        width,
-        height,
-        precision,
-        predictor,
-        point_transform,
-        restart_interval_rows,
-    )?;
-
     Ok(())
 }
 
@@ -376,7 +640,7 @@ mod tests {
     #[test]
     fn sof3_encodes_dimensions() {
         let mut buf = Vec::new();
-        write_sof3(&mut buf, 320, 240, 16).unwrap();
+        write_sof3(&mut buf, 320, 240, 16, &[1], &[(1, 1)]).unwrap();
         // write_sof3 writes: marker(2) + data(11) = 13 bytes
         // Marker: FF C3 at [0..2]
         assert_eq!(buf[0], 0xFF);
@@ -413,6 +677,10 @@ mod tests {
             point_transform,
             restart_interval_rows: 0,
             precision,
+            separate_scans: false,
+            scans: Vec::new(),
+            optimize_huffman: false,
+            defer_height: false,
         }
     }
 
@@ -525,6 +793,10 @@ mod tests {
             point_transform: 0,
             restart_interval_rows: 1,
             precision: 16,
+            separate_scans: false,
+            scans: Vec::new(),
+            optimize_huffman: false,
+            defer_height: false,
         };
         encode_with_options(&pixels, 4, 4, &o, &mut buf).unwrap();
 
@@ -562,6 +834,10 @@ mod tests {
             point_transform: 0,
             restart_interval_rows: 100,
             precision: 16,
+            separate_scans: false,
+            scans: Vec::new(),
+            optimize_huffman: false,
+            defer_height: false,
         };
         assert!(matches!(
             encode_with_options(&pixels, 1000, 1, &o, &mut buf),

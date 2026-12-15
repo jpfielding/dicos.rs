@@ -8,6 +8,10 @@ pub enum CodecError {
     #[error("invalid data: {0}")]
     InvalidData(String),
 
+    /// A reversible transform exceeded the maximum 37 magnitude planes.
+    #[error("JPEG 2000 coefficient exceeds 37 magnitude planes")]
+    CoefficientOverflow,
+
     #[error("unsupported: {0}")]
     Unsupported(String),
 

@@ -1,17 +1,20 @@
-//! JPEG-LS lossless codec (ISO/IEC 14495-1 / ITU-T T.87).
+//! JPEG-LS lossless and near-lossless codec (ITU-T T.87 and T.870).
 //!
 //! Implements the LOCO-I algorithm with context-based Golomb-Rice coding
 //! and run-length mode for uniform regions.
 //!
 //! # Conformance scope
 //!
-//! Conformant T.87 for **single-component** images and **multi-component
-//! planar** images (`ILV = 0`, one scan per component, e.g. RGB, through
-//! [`decode_image`] / [`encode_image`]), precision `2..=16`, with LSE ID=1
-//! presets, run mode, and near-lossless. Line- and sample-interleaved scans
-//! (`ILV ≠ 0`) and restart markers inside a scan are rejected as
-//! `Unsupported`; a `DRI` segment on its own is skipped. Verified against
-//! CharLS fixtures.
+//! T.87 images with 1 to 255 components through [`decode_image`] and [`encode_image`],
+//! with planar, line and sample interleave, precision `2..=16`, LSE ID=1
+//! presets, DNL heights, run mode and near-lossless coding. Restart intervals count MCU rows.
+//! Use [`decode_sampled_image`] and [`encode_sampled_image`] to retain native
+//! plane sizes. [`decode_image`] repeats subsampled values to fill the frame.
+//!
+//! Use [`decode_mapped_image`] to retain mapping tables and indices.
+//! [`EncodeOptions::uses_extensions`] reports whether the requested
+//! coding tools select a T.870 Part 2 stream. These include arithmetic
+//! coding, component lifting, visual quantization and mid-scan changes.
 //!
 //! # Profiles
 //!
@@ -20,6 +23,12 @@
 //! bitstream (T.81-style `0xFF00` stuffing, no run mode, uncapped Golomb) for
 //! reading and writing files produced by earlier releases.
 
+mod arithmetic;
+mod arithmetic_scan;
+mod color;
+mod lifting;
+pub use color::ColorTransform;
+pub use lifting::{LiftingStep, LiftingTransform};
 pub mod error;
 
 // Retains a few reader/writer helpers (write_byte/write_u16be/pending_marker/…)
@@ -27,20 +36,29 @@ pub mod error;
 #[allow(dead_code)]
 mod bitstream;
 mod context;
+pub use context::PresetParameters;
 mod decode;
 mod encode;
 // Frozen 1.0.0 coder. Retains verbatim helpers (write_byte/write_u16be/...)
 // that the public path no longer calls; see legacy.rs. DO NOT MODIFY.
 #[allow(dead_code)]
 mod legacy;
+mod mapping;
+pub use mapping::{encode_mapping_tables, MappedImage, MappingTable};
+mod packing;
 mod predictor;
 mod run_mode;
+mod sampling;
+mod scan;
+pub use sampling::Plane;
 
 pub use decode::{
-    decode, decode_image, decode_image_with_options, decode_with_options, DecodeImageOptions,
-    DecodedImage,
+    decode, decode_image, decode_image_with_options, decode_lossless,
+    decode_lossless_image_with_options, decode_mapped_image, decode_mapped_image_with_options,
+    decode_mapping_tables, decode_sampled_image, decode_sampled_image_with_options,
+    decode_standalone, decode_with_options, DecodeImageOptions, DecodedImage, SampledImage,
 };
-pub use encode::{encode, encode_image, encode_with_options};
+pub use encode::{encode, encode_image, encode_sampled_image, encode_with_options};
 pub use error::CodecError;
 
 /// DICOM Transfer Syntax UID for JPEG-LS Lossless.
@@ -61,11 +79,133 @@ pub enum Profile {
     LegacyGo,
 }
 
+/// T.87 scan order for multi-component images.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum InterleaveMode {
+    /// Separate entropy scan per plane.
+    #[default]
+    Planar = 0,
+    /// One line per component, then advance to the next row.
+    Line = 1,
+    /// Code component samples in pixel order.
+    Sample = 2,
+}
+
+/// A single T.87 scan in wire order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScanSpec {
+    /// Zero-based frame component indices in scan order.
+    pub components: Vec<usize>,
+    /// Planar for one component, line or sample for two through four.
+    pub interleave_mode: InterleaveMode,
+    /// Low bits discarded before coding (0..=15).
+    pub point_transform: u8,
+    /// NEAR in the transformed sample domain.
+    pub near: u8,
+}
+
+impl ScanSpec {
+    /// Worst-case absolute sample error before mapping, including discarded bits.
+    pub fn max_error(&self) -> u16 {
+        let scale = 1u32 << self.point_transform.min(15);
+        ((scale * (u32::from(self.near) + 1) - 1).min(u32::from(u16::MAX))) as u16
+    }
+}
+
+/// Coding parameters in force for one T.87 scan, independent of the scan's
+/// component order and NEAR. Default values cancel earlier overrides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ScanParameters {
+    /// Preset coding parameters (LSE ID 1).
+    pub presets: PresetParameters,
+    /// MCU rows per restart interval (DRI). Zero disables restart markers.
+    pub restart_interval_rows: u32,
+}
+
+/// JPEG-LS Part 2 error bounds taking effect at an MCU row (T.870 D.1.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NearChange {
+    /// Zero-based index within each scan.
+    pub row: u32,
+    /// Bound for regular samples, before visual quantization.
+    pub near: u8,
+    /// Independent bound for run mode.
+    pub near_run: u8,
+    /// Optional replacement presets and fourth gradient threshold.
+    /// Zero for the fourth threshold emits LSE 1, otherwise LSE 12.
+    pub presets: Option<(PresetParameters, u16)>,
+}
+
+/// JPEG-LS entropy coding method (T.870 Table G.1).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum EntropyCoding {
+    /// T.87 baseline Golomb coding.
+    #[default]
+    Golomb = 0,
+    /// T.870 Annex D Golomb code completion.
+    ExtendedGolomb = 1,
+    /// T.870 Annex A arithmetic coding.
+    Arithmetic = 2,
+}
+
+/// T.870 settings specific to one scan. Row indices count MCU rows in that scan.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ScanExtensions {
+    /// Enable T.870 extended prediction for this scan and all following scans.
+    /// False leaves the current setting unchanged. Decoding marks only the
+    /// first scan where prediction becomes active.
+    pub start_extended_prediction: bool,
+    /// Emit LSE 6 before SOS with the scan's NEAR and this run-mode bound.
+    /// Arithmetic scans retain the marker but ignore the run-mode bound.
+    pub initial_near_run: Option<u8>,
+    /// Override the frame visual threshold (0–13). Use 13 to disable
+    /// visual quantization and `None` to inherit the frame setting.
+    pub visual_threshold: Option<u8>,
+    /// Explicit fourth gradient threshold for arithmetic coding, or zero for the default.
+    pub fourth_threshold: u16,
+    /// Error tolerance changes in strictly increasing row order.
+    pub near_changes: Vec<NearChange>,
+    /// Nonempty, ordered, nonadjacent ranges for either Golomb method.
+    pub fixed_length_rows: Vec<std::ops::Range<u32>>,
+}
+
 /// Options controlling [`encode_with_options`].
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct EncodeOptions {
-    /// Near-lossless error bound (`0` = lossless). Bounded by
+    /// Unique wire identifiers in frame order. Empty assigns 1 through N.
+    /// Scan component indices and mapping table positions remain zero-based.
+    pub component_ids: Vec<u8>,
+    /// One coding method per scan, or empty to use the frame-wide flags.
+    /// Leave `arithmetic` and `extended_golomb` false when using this list.
+    pub scan_coding: Vec<EntropyCoding>,
+    /// One entry per scan, or empty to use the frame-wide settings.
+    /// Leave frame-wide row ranges, NEAR changes and fourth threshold at
+    /// their defaults when set. Visual thresholds can override the frame value.
+    pub scan_extensions: Vec<ScanExtensions>,
+    /// Use the T.870 Annex A arithmetic process.
+    pub arithmetic: bool,
+    /// Explicit T.870 fourth gradient threshold. Zero selects the default.
+    pub fourth_threshold: u16,
+    /// T.870 visual quantization threshold (0–13). Regular samples in
+    /// contexts meeting the threshold may differ by NEAR + 1.
+    pub visual_threshold: Option<u8>,
+    /// JPEG-LS Part 2 prediction correction and error symbol packing (T.870 D.2).
+    pub extended_prediction: bool,
+    /// T.870 error tolerance changes in strictly increasing MCU row order.
+    pub near_changes: Vec<NearChange>,
+    /// JPEG-LS Part 2 Golomb code completion (T.870 D.3).
+    pub extended_golomb: bool,
+    /// JPEG-LS Part 2 fixed-length coding, in zero-based MCU rows of each scan.
+    /// Ranges must be ordered, nonempty and nonadjacent. The Golomb encoder
+    /// also uses a fixed-length row when a smaller MAXVAL puts the previous
+    /// row outside the new predictor range and no restart clears it.
+    pub fixed_length_rows: Vec<std::ops::Range<u32>>,
+    /// Low bits discarded before coding (0..=15). T.87 only.
+    pub point_transform: u8,
+    /// Near-lossless error bound in the transformed domain. Bounded by
     /// `min(255, MAXVAL/2)`. Must be `0` for [`Profile::LegacyGo`].
     pub near: u8,
     /// Bitstream profile.
@@ -73,6 +213,121 @@ pub struct EncodeOptions {
     /// Explicit sample precision in bits (`2..=16`). `None` derives it from the
     /// data (at least 8), preserving legacy behavior.
     pub precision: Option<u8>,
+    /// Wire layout for multi-component scans. The in-memory buffer stays planar.
+    pub interleave_mode: InterleaveMode,
+    /// Explicit T.87 scans, overriding `interleave_mode`, `near` and `point_transform` when nonempty.
+    /// Every frame component must occur exactly once.
+    pub scans: Vec<ScanSpec>,
+    /// When nonempty, one entry per explicit or automatically generated scan,
+    /// replacing both frame-wide `presets` and `restart_interval_rows`.
+    pub scan_parameters: Vec<ScanParameters>,
+    /// Reset the T.87 predictor and statistics every N MCU rows (groups of Vi lines for line interleave). Zero disables restarts.
+    pub restart_interval_rows: u16,
+    /// Emit an LSE ID 1 segment with these coding parameters.
+    pub presets: Option<PresetParameters>,
+    /// Write the height in a Define Number of Lines (DNL) segment after
+    /// the first scan. Disabled by default. T.87 only.
+    pub defer_height: bool,
+    /// Write the width in an LSE ID 4 before the first scan and complete
+    /// the height in a second LSE immediately after it (T.87 Table C.5).
+    /// Mutually exclusive with [`Self::defer_height`].
+    pub defer_height_lse: bool,
+    /// One mapping table per component in frame order. None leaves a component
+    /// unmapped. An empty vector disables mapping. Input samples are indices.
+    /// Tables are sized at scan start. If lifting or later MAXVAL changes
+    /// can exceed a table's range, near-lossless encoding buffers the frame
+    /// to validate reconstructed indices before writing.
+    /// Embedded IDs may be redefined between scans. Within one scan, all
+    /// components selecting an ID must agree on its definition.
+    pub mapping_tables: Vec<Option<MappingTable>>,
+    /// Emit selectors only, for tables supplied separately (T.87 C.3).
+    pub external_mapping_tables: bool,
+    /// Supply only these IDs externally and embed the remaining definitions.
+    /// Leave empty when using `external_mapping_tables` for all IDs. Each
+    /// listed ID must be selected and have one definition across all scans.
+    pub external_mapping_table_ids: Vec<u8>,
+    /// Optional APP8 extension. Disabled by default.
+    pub color_transform: ColorTransform,
+    /// JPEG-LS Part 2 Annex F component transform, applied before entropy coding.
+    pub lifting_transform: Option<LiftingTransform>,
+}
+
+impl EncodeOptions {
+    /// Whether encoding requires a Part 2 (SOF57) frame.
+    pub fn uses_extensions(&self) -> bool {
+        self.arithmetic
+            || self
+                .scan_coding
+                .iter()
+                .any(|&coding| coding != EntropyCoding::Golomb)
+            || self.scan_extensions.iter().any(|ext| {
+                ext.start_extended_prediction
+                    || ext.initial_near_run.is_some()
+                    || ext.visual_threshold.is_some()
+                    || ext.fourth_threshold != 0
+                    || !ext.near_changes.is_empty()
+                    || !ext.fixed_length_rows.is_empty()
+            })
+            || self.fourth_threshold != 0
+            || !self.near_changes.is_empty()
+            || self.visual_threshold.is_some()
+            || self.extended_prediction
+            || self.extended_golomb
+            || !self.fixed_length_rows.is_empty()
+            || self.lifting_transform.is_some()
+    }
+
+    /// Whether all effective scans preserve every sample bit.
+    pub fn is_lossless(&self) -> bool {
+        self.max_near() == 0
+            && if self.scans.is_empty() {
+                self.point_transform == 0
+            } else {
+                self.scans.iter().all(|s| s.point_transform == 0)
+            }
+    }
+
+    pub(crate) fn scan_visual_threshold(&self, index: usize) -> Option<u8> {
+        self.scan_extensions
+            .get(index)
+            .and_then(|ext| ext.visual_threshold)
+            .or(self.visual_threshold)
+    }
+
+    /// Largest effective NEAR across all scans, excluding point transforms.
+    pub fn max_near(&self) -> u8 {
+        let count = self
+            .scans
+            .len()
+            .max(self.scan_extensions.len())
+            .max(self.scan_coding.len())
+            .max(1);
+        let mut bound = 0;
+        for index in 0..count {
+            let visual = u8::from(self.scan_visual_threshold(index).is_some_and(|t| t <= 12));
+            let initial = self.scans.get(index).map_or(self.near, |s| s.near);
+            bound = bound.max(initial.saturating_add(visual));
+            let arithmetic = self
+                .scan_coding
+                .get(index)
+                .map_or(self.arithmetic, |&c| c == EntropyCoding::Arithmetic);
+            let changes = if let Some(ext) = self.scan_extensions.get(index) {
+                if !arithmetic {
+                    bound = bound.max(ext.initial_near_run.unwrap_or(0));
+                }
+                &ext.near_changes
+            } else {
+                &self.near_changes
+            };
+            for change in changes {
+                bound = bound.max(change.near.saturating_add(visual));
+                if !arithmetic {
+                    bound = bound.max(change.near_run);
+                }
+            }
+        }
+        bound
+    }
 }
 
 /// Options controlling [`decode_with_options`].
@@ -81,4 +336,27 @@ pub struct EncodeOptions {
 pub struct DecodeOptions {
     /// Bitstream profile to decode with.
     pub profile: Profile,
+}
+
+/// Keep the sample plane and the two i32 predictor rows per scan component
+/// individually within 512 MiB, even with 32-bit LSE dimensions.
+fn image_area(width: usize, height: usize) -> Result<usize, CodecError> {
+    if width == 0 || height == 0 {
+        return Err(CodecError::InvalidData(
+            "missing or zero JPEG-LS dimensions".into(),
+        ));
+    }
+    let area = width.checked_mul(height).filter(|&n| n <= 1 << 28).ok_or(
+        CodecError::InvalidParameter {
+            name: "width*height",
+            value: (width as i64).saturating_mul(height as i64),
+            allowed: "product <= 268435456 pixels (1<<28)",
+        },
+    )?;
+    if width + 2 > 1 << 26 {
+        return Err(CodecError::InvalidData(
+            "JPEG-LS predictor rows exceed memory limit".into(),
+        ));
+    }
+    Ok(area)
 }

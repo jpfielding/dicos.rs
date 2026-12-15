@@ -220,6 +220,7 @@ impl<'a> ByteReader<'a> {
 // ---------------------------------------------------------------------------
 
 /// Writes big-endian primitives into a growable byte buffer.
+#[derive(Default)]
 pub struct ByteWriter {
     buf: Vec<u8>,
 }

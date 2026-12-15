@@ -84,7 +84,7 @@ fn dataset_to_json(ds: &Dataset) -> JsonValue {
 
     for elem in ds.iter() {
         let key = format_tag(&elem.tag);
-        let entry = element_to_json(elem);
+        let entry = element_to_json(ds, elem);
         map.insert(key, entry);
     }
 
@@ -100,7 +100,7 @@ fn format_tag(tag: &Tag) -> String {
     }
 }
 
-fn element_to_json(elem: &dicos::types::Element) -> JsonValue {
+fn element_to_json(ds: &Dataset, elem: &dicos::types::Element) -> JsonValue {
     let vr_str = format!("{}", elem.vr);
 
     match &elem.value {
@@ -120,18 +120,32 @@ fn element_to_json(elem: &dicos::types::Element) -> JsonValue {
             "vr": vr_str,
             "Value": vs,
         }),
+        Value::Tags(tags) => json!({
+            "vr": vr_str,
+            "Value": tags.iter().map(|t| format!("{:04X}{:04X}",t.group,t.element)).collect::<Vec<_>>(),
+        }),
+        Value::U32s(v) if elem.vr == dicos::Vr::OL => {
+            json!({ "vr": vr_str, "Length": std::mem::size_of_val(v.as_slice()) })
+        }
+        Value::U32s(v) => json!({ "vr": vr_str, "Value": v }),
         Value::U32(v) => json!({
             "vr": vr_str,
             "Value": v,
         }),
+        Value::I16s(v) => json!({ "vr": vr_str, "Value": v }),
         Value::I16(v) => json!({
             "vr": vr_str,
             "Value": v,
         }),
+        Value::I32s(v) => json!({ "vr": vr_str, "Value": v }),
         Value::I32(v) => json!({
             "vr": vr_str,
             "Value": v,
         }),
+        Value::I64(v) => json!({ "vr": vr_str, "Value": v }),
+        Value::U64(v) => json!({ "vr": vr_str, "Value": v }),
+        Value::I64s(v) => json!({ "vr": vr_str, "Value": v }),
+        Value::U64s(v) => json!({ "vr": vr_str, "Value": v }),
         Value::F32(v) => json!({
             "vr": vr_str,
             "Value": v,
@@ -140,6 +154,12 @@ fn element_to_json(elem: &dicos::types::Element) -> JsonValue {
             "vr": vr_str,
             "Value": v,
         }),
+        Value::F32s(vs) if elem.vr == dicos::Vr::OF => {
+            json!({ "vr": vr_str, "Length": std::mem::size_of_val(vs.as_slice()) })
+        }
+        Value::F64s(vs) if elem.vr == dicos::Vr::OD => {
+            json!({ "vr": vr_str, "Length": std::mem::size_of_val(vs.as_slice()) })
+        }
         Value::F32s(vs) => json!({
             "vr": vr_str,
             "Value": vs,
@@ -162,7 +182,7 @@ fn element_to_json(elem: &dicos::types::Element) -> JsonValue {
         Value::PixelData(pd) => json!({
             "vr": "OW",
             "Encapsulated": pd.is_compressed(),
-            "Frames": pd.num_frames(),
+            "Frames": if ds.transfer_syntax().is_jpeg_2000_mc() {ds.number_of_frames() as usize} else {pd.num_frames()},
         }),
         // `Value` is #[non_exhaustive]; future variants render generically.
         _ => json!({ "vr": vr_str }),
@@ -226,4 +246,21 @@ fn cmd_info(path: &str) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     Ok(())
+}
+
+#[test]
+fn bulk_metadata_reports_byte_lengths_without_expanding_arrays() {
+    use dicos::{Element, Vr};
+    let ds = Dataset::new();
+    for (vr, value) in [
+        (Vr::OF, Value::F32s(vec![f32::NAN, 1.0])),
+        (Vr::OD, Value::F64s(vec![f64::INFINITY])),
+        (Vr::OL, Value::U32s(vec![1, 2])),
+    ] {
+        let elem = Element::new(Tag::new(0x19, 0x1001), vr, value);
+        assert_eq!(
+            element_to_json(&ds, &elem),
+            json!({"vr":vr.to_string(),"Length":8})
+        );
+    }
 }

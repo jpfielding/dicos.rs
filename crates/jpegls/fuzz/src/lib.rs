@@ -60,9 +60,10 @@ pub fn samples_from(body: &[u8], n: usize, mask: u32) -> Vec<u16> {
 /// A valid `encode_image` request described by fuzz bytes. Every input maps to
 /// one, so a target built on it spends no time on rejected requests:
 ///
-/// - byte 0: component count (bit 0: 1 or 3);
+/// - byte 0: component count (1..=8), scan layout, restart interval;
 /// - byte 1: precision `2 + (b % 15)`, i.e. `2..=16`;
-/// - bytes 2, 3: width and height, `1 + (b % 64)`;
+/// - bytes 2, 3: width and height, `1 + (b % 64)`. Bit 7 of byte 3 selects DNL,
+///   otherwise bit 6 selects a deferred LSE height;
 /// - byte 4: NEAR — 0 unless the top bit is set, then bounded by
 ///   `min(255, MAXVAL / 2)`;
 /// - the rest: sample bytes (little-endian pairs, masked to MAXVAL), cycled to
@@ -70,6 +71,10 @@ pub fn samples_from(body: &[u8], n: usize, mask: u32) -> Vec<u16> {
 #[derive(Debug)]
 pub struct ImageSpec {
     pub components: u8,
+    pub interleave_mode: jpegls::InterleaveMode,
+    pub restart_interval_rows: u16,
+    pub defer_height: bool,
+    pub defer_height_lse: bool,
     pub precision: u8,
     pub width: u32,
     pub height: u32,
@@ -87,7 +92,15 @@ impl ImageSpec {
         if data.len() < Self::HEADER_LEN {
             return None;
         }
-        let components: u8 = if data[0] & 1 == 1 { 3 } else { 1 };
+        use jpegls::InterleaveMode::*;
+        let components = [1, 3, 2, 4, 5, 6, 7, 8][usize::from(data[0] & 7)];
+        let interleave_mode = match (components, (data[0] >> 3) & 3) {
+            (1, _) => Planar,
+            (_, 1) => Line,
+            (_, 2) => Sample,
+            _ => Planar,
+        };
+        let restart_interval_rows = u16::from(data[0] >> 5);
         let precision: u8 = 2 + data[1] % 15;
         let width = 1 + u32::from(data[2] % 64);
         let height = 1 + u32::from(data[3] % 64);
@@ -102,6 +115,10 @@ impl ImageSpec {
         let samples = samples_from(&data[Self::HEADER_LEN..], n, max_val);
         Some(Self {
             components,
+            interleave_mode,
+            restart_interval_rows,
+            defer_height: data[3] & 0x80 != 0,
+            defer_height_lse: data[3] & 0xc0 == 0x40,
             precision,
             width,
             height,
@@ -112,6 +129,10 @@ impl ImageSpec {
 
     pub fn encode_options(&self) -> jpegls::EncodeOptions {
         let mut opts = jpegls::EncodeOptions::default();
+        opts.interleave_mode = self.interleave_mode;
+        opts.restart_interval_rows = self.restart_interval_rows;
+        opts.defer_height = self.defer_height;
+        opts.defer_height_lse = self.defer_height_lse;
         opts.near = self.near;
         opts.precision = Some(self.precision);
         opts
@@ -134,16 +155,15 @@ impl ImageSpec {
 }
 
 /// Assert the [`jpegls::DecodedImage`] contract for a stream the decoder
-/// accepted: 1 or 3 components, interleave mode 0, precision `2..=16`, exactly
+/// accepted: one or more components, valid interleave mode, precision `2..=16`, exactly
 /// `width * height * components` samples, and no sample above `max_sample`
 /// (`2^P - 1`, or the LSE MAXVAL when the caller knows a preset applies).
 pub fn assert_image_contract(img: &jpegls::DecodedImage, max_sample: Option<u32>) {
-    assert!(
-        img.components == 1 || img.components == 3,
-        "components = {}",
-        img.components
-    );
-    assert_eq!(img.interleave_mode, 0);
+    assert!(img.components > 0);
+    assert!(img.interleave_mode <= 2);
+    if img.components == 1 {
+        assert_eq!(img.interleave_mode, 0);
+    }
     assert!(
         (2..=16).contains(&img.bits_per_sample),
         "bits_per_sample = {}",

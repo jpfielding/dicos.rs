@@ -1,15 +1,14 @@
 //! JPEG-LS decoder.
 //!
-//! Parses SOI, SOF55, LSE, SOS markers and then entropy-decodes the scan data
-//! to reconstruct a 16-bit grayscale image. The default [`Profile::T87`] path
-//! is ITU-T T.87 conformant; [`Profile::LegacyGo`] reads frozen 1.0.0 bytes.
+//! Handles SOF55 baseline and SOF57 extended scans over one or more
+//! component planes. [`Profile::LegacyGo`] preserves the grayscale
+//! bitstream used by the original Go implementation.
 
 use crate::bitstream::BitReader;
 use crate::context::ContextModel;
 use crate::error::CodecError;
-use crate::predictor::{clamp, predict_med};
-use crate::run_mode;
-use crate::{DecodeOptions, Profile};
+use crate::scan::Scan;
+use crate::{DecodeOptions, InterleaveMode, PresetParameters, Profile, ScanParameters, ScanSpec};
 
 use crate::legacy;
 
@@ -22,19 +21,8 @@ const MARKER_EOI: u16 = 0xFFD9;
 const MARKER_SOS: u16 = 0xFFDA;
 const MARKER_SOF55: u16 = 0xFFF7;
 const MARKER_LSE: u16 = 0xFFF8;
+const MARKER_DNL: u16 = 0xffdc;
 const MARKER_DRI: u16 = 0xFFDD;
-
-/// Default statistics reset threshold (T.87 A.2.1 RESET).
-const DEFAULT_RESET: i32 = 64;
-
-/// Hard cap on decoded image size (pixels), guarding the row-major
-/// `vec![0u16; width*height]` against untrusted SOF55 dimensions. Matches the
-/// `jpegli` / `jpegrle` decoders (`1 << 28` = 268 435 456 pixels ~= 512 MiB).
-const MAX_PIXELS: usize = 1 << 28;
-
-/// Minimum permitted LSE RESET value (T.87 C.2.4.1.1). A RESET below this
-/// would suppress statistics halving and risk i32 overflow on long scans.
-const MIN_RESET: i32 = 3;
 
 // ---------------------------------------------------------------------------
 // Frame / scan headers + LSE presets
@@ -44,35 +32,61 @@ struct FrameHeader {
     precision: u32,
     height: usize,
     width: usize,
-    /// Number of components (Nf). 1 (grayscale) or 3 (e.g. RGB); other counts
-    /// are rejected in [`Decoder::read_sof`].
+    /// Number of components (Nf), 1 through 255.
     components: usize,
     component_ids: Vec<u8>,
+    sampling: Vec<(u8, u8)>,
 }
 
 struct ScanHeader {
-    component_id: u8,
+    point_transform: u8,
+    selectors: Vec<u8>,
+    ids: Vec<u8>,
+    ilv: InterleaveMode,
     near: i32,
-}
-
-/// LSE ID=1 coding-parameter presets (T.87 C.2.4.1.1); `None` = spec default.
-#[derive(Default)]
-struct Presets {
-    maxval: Option<i32>,
-    t1: Option<i32>,
-    t2: Option<i32>,
-    t3: Option<i32>,
-    reset: Option<i32>,
+    initial_near_run: Option<u8>,
 }
 
 // ---------------------------------------------------------------------------
 // Public API
 // ---------------------------------------------------------------------------
 
+impl ScanHeader {
+    fn restore(&self, samples: &mut [u16], precision: u32) -> Result<(), CodecError> {
+        let pt = self.point_transform;
+        if pt == 0 {
+            return Ok(());
+        }
+        // NEAR applies to the shifted samples. At the upper endpoint a
+        // reconstruction can overshoot the largest possible shifted input.
+        let max = (1u32 << precision) - 1;
+        for sample in samples {
+            if u32::from(*sample) > (max >> pt) + self.near as u32 {
+                return Err(CodecError::InvalidData(
+                    "point transform exceeds frame precision".into(),
+                ));
+            }
+            *sample = (u32::from(*sample) << pt).min(max) as u16;
+        }
+        Ok(())
+    }
+}
+
+/// Decode a grayscale T.87 stream only if it preserves every bit.
+pub fn decode_lossless(
+    data: &[u8],
+    width: u32,
+    height: u32,
+) -> Result<(Vec<u16>, u32, u32), CodecError> {
+    let mut decoder = Decoder::new(data);
+    decoder.require_lossless = true;
+    decoder.decode(Some(width), Some(height), Profile::T87)
+}
+
 /// Decode a JPEG-LS compressed bitstream into a 16-bit grayscale pixel buffer.
 ///
 /// `width` and `height` are the *expected* image dimensions, cross-checked
-/// against the SOF55 marker. Uses [`DecodeOptions::default`] ([`Profile::T87`]).
+/// against the resolved frame dimensions. Uses [`DecodeOptions::default`] ([`Profile::T87`]).
 ///
 /// Returns `(pixels, width, height)` where pixels is a row-major `Vec<u16>`.
 pub fn decode(data: &[u8], width: u32, height: u32) -> Result<(Vec<u16>, u32, u32), CodecError> {
@@ -87,15 +101,27 @@ pub fn decode_with_options(
     opts: &DecodeOptions,
 ) -> Result<(Vec<u16>, u32, u32), CodecError> {
     let mut dec = Decoder::new(data);
-    dec.decode(width, height, opts.profile)
+    dec.decode(Some(width), Some(height), opts.profile)
+}
+
+/// Decode standalone grayscale JPEG-LS, inferring each zero dimension from
+/// the frame, including LSE and DNL markers. When inferring dimensions,
+/// apply the default [`DecodeImageOptions`] output limit before allocation.
+pub fn decode_standalone(
+    data: &[u8],
+    width: u32,
+    height: u32,
+) -> Result<(Vec<u16>, u32, u32), CodecError> {
+    Decoder::new(data).decode(
+        (width != 0).then_some(width),
+        (height != 0).then_some(height),
+        Profile::T87,
+    )
 }
 
 /// A decoded JPEG-LS image with the frame metadata a DICOM caller needs.
 ///
-/// Supports grayscale (`components == 1`) and 3-component **planar** (ILV 0)
-/// frames. Line- and sample-interleaved multi-component scans (ILV 1/2) are
-/// rejected with [`CodecError::Unsupported`], so `interleave_mode` is always
-/// `0` on success.
+/// Full-resolution samples, always returned in component-planar order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecodedImage {
     /// Samples in component-planar order — all of component 0, then component
@@ -107,19 +133,68 @@ pub struct DecodedImage {
     pub height: u32,
     /// Sample precision in bits (2..=16).
     pub bits_per_sample: u8,
-    /// Component count (1 or 3).
+    /// Component count (1 through 255).
     pub components: u8,
-    /// Interleave mode from the scan headers; `0` (none/planar) on success.
+    /// First scan layout, 0 planar, 1 line or 2 sample. For exact scan
+    /// boundaries and component order see [`SampledImage::scans`].
     pub interleave_mode: u8,
-    /// NEAR error bound (0 = lossless).
+    /// Maximum coded NEAR. Point transforms can discard bits even at zero NEAR.
     pub near: u8,
+}
+
+/// Original component planes without resampling.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SampledImage {
+    /// Original wire identifiers in frame component order.
+    pub component_ids: Vec<u8>,
+    /// APP8 HP transform already reversed in the returned samples.
+    pub color_transform: crate::ColorTransform,
+    /// Annex F transform already reversed in the returned samples.
+    pub lifting_transform: Option<crate::LiftingTransform>,
+    /// Stored samples concatenated in frame component order.
+    pub samples: Vec<u16>,
+    /// Component offsets, dimensions and sampling factors.
+    pub planes: Vec<crate::Plane>,
+    /// Reference image width.
+    pub width: u32,
+    /// Reference image height.
+    pub height: u32,
+    /// Sample precision.
+    pub bits_per_sample: u8,
+    /// First scan interleave mode (0 planar, 1 line, 2 sample).
+    pub interleave_mode: u8,
+    /// Scan configurations in codestream order.
+    pub scans: Vec<ScanSpec>,
+    /// Presets and restart intervals in the same order as [`Self::scans`].
+    pub scan_parameters: Vec<ScanParameters>,
+    /// Effective entropy coding method for each scan in wire order.
+    pub scan_coding: Vec<crate::EntropyCoding>,
+    /// Active thresholds and in-scan T.870 markers in scan order. Includes
+    /// fixed-length rows automatically inserted after MAXVAL reductions.
+    pub scan_extensions: Vec<crate::ScanExtensions>,
+    /// Maximum coded NEAR, excluding discarded low bits.
+    pub near: u8,
+}
+
+/// Decode native planes with the default 64 MiB sample buffer limit.
+pub fn decode_sampled_image(data: &[u8]) -> Result<SampledImage, CodecError> {
+    decode_sampled_image_with_options(data, &DecodeImageOptions::default())
+}
+
+/// Decode native planes with an explicit sample buffer limit.
+pub fn decode_sampled_image_with_options(
+    data: &[u8],
+    opts: &DecodeImageOptions,
+) -> Result<SampledImage, CodecError> {
+    Decoder::new(data).decode_planes(opts, false)
 }
 
 /// Decode a JPEG-LS bitstream, reading the geometry from the codestream.
 ///
 /// Unlike [`decode`], this takes no expected dimensions and returns the full
-/// frame metadata in [`DecodedImage`], including 3-component planar (ILV 0)
-/// frames. T.87 conformant path only (no `LegacyGo`).
+/// frame metadata in [`DecodedImage`], including multi-component frames. T.87 conformant path only (no `LegacyGo`).
+/// Subsampled planes are expanded by repeating samples on the reference grid.
+/// Use [`decode_sampled_image`] to retain native component dimensions.
 /// The output sample buffer is limited to 64 MiB; use
 /// [`decode_image_with_options`] to select a different budget.
 pub fn decode_image(data: &[u8]) -> Result<DecodedImage, CodecError> {
@@ -128,7 +203,7 @@ pub fn decode_image(data: &[u8]) -> Result<DecodedImage, CodecError> {
 
 /// Limits for decoding images whose geometry comes from the stream.
 /// The limit counts all output samples, including every component, at two
-/// bytes per sample. It excludes input bytes and small scan working buffers.
+/// bytes per sample. It excludes input bytes, scan metadata and working buffers.
 #[derive(Debug, Clone, Copy)]
 pub struct DecodeImageOptions {
     /// Maximum decoded sample-buffer size in bytes. Default: 64 MiB.
@@ -148,21 +223,172 @@ pub fn decode_image_with_options(
     data: &[u8],
     opts: &DecodeImageOptions,
 ) -> Result<DecodedImage, CodecError> {
-    Decoder::new(data).decode_image(opts)
+    expand_image(Decoder::new(data).decode_planes(opts, true)?)
+}
+
+/// Decode a full-resolution image, rejecting nonzero NEAR or point transforms in any scan.
+pub fn decode_lossless_image_with_options(
+    data: &[u8],
+    opts: &DecodeImageOptions,
+) -> Result<DecodedImage, CodecError> {
+    let mut decoder = Decoder::new(data);
+    decoder.require_lossless = true;
+    expand_image(decoder.decode_planes(opts, true)?)
+}
+
+fn expand_image(mut img: SampledImage) -> Result<DecodedImage, CodecError> {
+    let (w, h) = (img.width as usize, img.height as usize);
+    let area = w * h;
+    let count = area * img.planes.len();
+    if img.samples.len() != count {
+        // Every expanded sample is at or after its source in the packed
+        // buffer, so reverse traversal avoids a second image allocation.
+        img.samples.resize(count, 0);
+        let (mx, my) = img.planes.iter().fold((1, 1), |(x, y), p| {
+            (x.max(p.sampling.0), y.max(p.sampling.1))
+        });
+        for (c, p) in img.planes.iter().enumerate().rev() {
+            let (sx, sy) = p.sampling;
+            for y in (0..h).rev() {
+                let row = p.offset + (y * usize::from(sy) / usize::from(my)) * p.width;
+                for x in (0..w).rev() {
+                    img.samples[c * area + y * w + x] =
+                        img.samples[row + x * usize::from(sx) / usize::from(mx)];
+                }
+            }
+        }
+    }
+    Ok(DecodedImage {
+        samples: img.samples,
+        width: img.width,
+        height: img.height,
+        bits_per_sample: img.bits_per_sample,
+        components: img.planes.len() as u8,
+        interleave_mode: img.interleave_mode,
+        near: img.near,
+    })
 }
 
 // ---------------------------------------------------------------------------
 // Decoder state
 // ---------------------------------------------------------------------------
 
+#[derive(Default)]
+struct MappingState {
+    available: std::collections::BTreeMap<u8, crate::MappingTable>,
+    selected: Vec<Option<crate::MappingTable>>,
+}
+
+/// Decode native indices and resolve embedded mapping tables.
+pub fn decode_mapped_image(data: &[u8]) -> Result<crate::MappedImage, CodecError> {
+    decode_mapped_image_with_options(data, &DecodeImageOptions::default(), &[])
+}
+
+/// Decode with an explicit sample budget and optional external tables (T.87 C.3).
+/// In-stream definitions replace external tables with the same identifier.
+pub fn decode_mapped_image_with_options(
+    data: &[u8],
+    opts: &DecodeImageOptions,
+    external: &[crate::MappingTable],
+) -> Result<crate::MappedImage, CodecError> {
+    let mut decoder = Decoder::new(data);
+    let available = crate::mapping::unique(external.iter())?
+        .into_iter()
+        .map(|(id, table)| (id, table.clone()))
+        .collect();
+    decoder.mappings = Some(MappingState {
+        available,
+        selected: Vec::new(),
+    });
+    let image = decoder.decode_planes(opts, false)?;
+    let tables = decoder.mappings.unwrap().selected;
+    for (plane, table) in image.planes.iter().zip(&tables) {
+        if let Some(table) = table {
+            if image.samples[plane.offset..plane.end()]
+                .iter()
+                .any(|&index| table.entry(index).is_none())
+            {
+                return Err(CodecError::InvalidData("mapping index out of range".into()));
+            }
+        }
+    }
+    Ok(crate::MappedImage { image, tables })
+}
+
+/// Read standalone mapping tables (T.87 C.4), sorted by table ID.
+pub fn decode_mapping_tables(data: &[u8]) -> Result<Vec<crate::MappingTable>, CodecError> {
+    let mut decoder = Decoder::new(data);
+    decoder.expect_marker(MARKER_SOI)?;
+    let mut tables = std::collections::BTreeMap::new();
+    loop {
+        match decoder.read_marker_code()? {
+            MARKER_EOI if !tables.is_empty() => return Ok(tables.into_values().collect()),
+            MARKER_LSE => {
+                let length = usize::from(decoder.read_u16be()?);
+                if length < 6 || decoder.read_byte()? != 2 {
+                    return Err(CodecError::InvalidData(
+                        "expected mapping table definition".into(),
+                    ));
+                }
+                let table = decoder.read_mapping_table(length - 2)?;
+                tables.insert(table.id(), table);
+            }
+            0xffe0..=0xffef | 0xfffe => {
+                let length = usize::from(decoder.read_u16be()?);
+                decoder.skip(
+                    length
+                        .checked_sub(2)
+                        .ok_or_else(|| CodecError::InvalidData("invalid marker length".into()))?,
+                )?;
+            }
+            _ => {
+                return Err(CodecError::InvalidData(
+                    "invalid JPEG-LS table stream".into(),
+                ))
+            }
+        }
+    }
+}
+
 struct Decoder<'a> {
+    extended: bool,
+    pending_near: Option<(u8, u8)>,
+    visual_threshold: Option<u8>,
+    extended_prediction: bool,
+    t4: Option<u16>,
+    coding: Option<crate::EntropyCoding>,
+    fixed_start: bool,
+    lifting: Option<crate::LiftingTransform>,
     data: &'a [u8],
     pos: usize,
+    restart_rows: usize,
+    require_lossless: bool,
+    mappings: Option<MappingState>,
+    extended_dimensions: Option<(usize, usize)>,
+    height_marker: Option<std::ops::Range<usize>>,
+    transform: crate::ColorTransform,
 }
 
 impl<'a> Decoder<'a> {
     fn new(data: &'a [u8]) -> Self {
-        Self { data, pos: 0 }
+        Self {
+            data,
+            pos: 0,
+            restart_rows: 0,
+            extended: false,
+            pending_near: None,
+            visual_threshold: None,
+            extended_prediction: false,
+            t4: None,
+            coding: None,
+            fixed_start: false,
+            lifting: None,
+            require_lossless: false,
+            mappings: None,
+            extended_dimensions: None,
+            height_marker: None,
+            transform: crate::ColorTransform::None,
+        }
     }
 
     // -- byte-level helpers ------------------------------------------------
@@ -185,7 +411,7 @@ impl<'a> Decoder<'a> {
     }
 
     fn skip(&mut self, n: usize) -> Result<(), CodecError> {
-        if self.pos + n > self.data.len() {
+        if n > self.data.len() - self.pos {
             return Err(CodecError::InvalidData(
                 "unexpected end of data during skip".into(),
             ));
@@ -197,9 +423,7 @@ impl<'a> Decoder<'a> {
     // -- marker parsing ----------------------------------------------------
 
     fn expect_marker(&mut self, expected: u16) -> Result<(), CodecError> {
-        let b1 = self.read_byte()?;
-        let b2 = self.read_byte()?;
-        let marker = u16::from(b1) << 8 | u16::from(b2);
+        let marker = self.read_marker_code()?;
         if marker != expected {
             return Err(CodecError::InvalidData(format!(
                 "expected marker 0x{expected:04X}, got 0x{marker:04X}"
@@ -208,7 +432,7 @@ impl<'a> Decoder<'a> {
         Ok(())
     }
 
-    fn read_marker(&mut self) -> Result<(u16, usize), CodecError> {
+    fn read_marker_code(&mut self) -> Result<u16, CodecError> {
         let mut b = self.read_byte()?;
         if b != 0xFF {
             return Err(CodecError::InvalidData(format!(
@@ -220,11 +444,17 @@ impl<'a> Decoder<'a> {
         while b == 0xFF {
             b = self.read_byte()?;
         }
-        let marker = 0xFF00u16 | u16::from(b);
+        Ok(0xff00 | u16::from(b))
+    }
 
+    fn read_marker(&mut self) -> Result<(u16, usize), CodecError> {
+        let marker = self.read_marker_code()?;
         let length = self.read_u16be()? as usize;
         // Length field includes its own 2 bytes.
-        Ok((marker, length.saturating_sub(2)))
+        let payload = length
+            .checked_sub(2)
+            .ok_or_else(|| CodecError::InvalidData("invalid marker length".into()))?;
+        Ok((marker, payload))
     }
 
     fn read_sof(&mut self, payload_len: usize) -> Result<FrameHeader, CodecError> {
@@ -246,34 +476,16 @@ impl<'a> Decoder<'a> {
         let height = self.read_u16be()? as usize;
         let width = self.read_u16be()? as usize;
 
-        // Reject degenerate / oversized frames before any large allocation.
-        // T.87 permits 1..=65535 per axis; also cap the pixel product so a
-        // crafted 65535x65535 header cannot request an ~8 GiB buffer.
-        if width == 0 || height == 0 {
-            return Err(CodecError::InvalidData(
-                "SOF55 dimensions must be non-zero".into(),
-            ));
-        }
-        if width
-            .checked_mul(height)
-            .filter(|&n| n <= MAX_PIXELS)
-            .is_none()
-        {
-            return Err(CodecError::InvalidParameter {
-                name: "width*height",
-                value: (width as i64).saturating_mul(height as i64),
-                allowed: "product <= 268435456 pixels (1<<28)",
-            });
+        // LSE ID=4 may extend either dimension. DNL may supply the height.
+        if width != 0 && height != 0 {
+            crate::image_area(width, height)?;
         }
 
         let nf = self.read_byte()?;
-        // Grayscale (1) and 3-component (e.g. RGB) frames are supported. The
-        // single-scan `decode()` entry remains grayscale-only (it re-checks
-        // below); `decode_image()` handles 3-component planar (ILV 0) streams.
-        if nf != 1 && nf != 3 {
-            return Err(CodecError::Unsupported(format!(
-                "JPEG-LS component count {nf} not supported (only 1 or 3)"
-            )));
+        if nf == 0 {
+            return Err(CodecError::InvalidData(
+                "empty JPEG-LS component list".into(),
+            ));
         }
 
         // T.87 C.2.2: Lf = 8 + 3*Nf, i.e. the payload is exactly 6 + 3*Nf.
@@ -284,10 +496,7 @@ impl<'a> Decoder<'a> {
             )));
         }
         let mut component_ids = Vec::new();
-        // Component specs: [Ci, sampling (Hi<<4 | Vi), Tqi] per component.
-        // Require 1:1 sampling (no subsampling) and no per-component mapping
-        // table (Tq 0); otherwise the scan would be mis-decoded. CharLS
-        // enforces the same. Component IDs must be unique.
+        let mut factors = Vec::with_capacity(nf.into());
         for _ in 0..nf {
             let ci = self.read_byte()?;
             if component_ids.contains(&ci) {
@@ -298,11 +507,13 @@ impl<'a> Decoder<'a> {
             component_ids.push(ci);
             let sampling = self.read_byte()?;
             let tq = self.read_byte()?;
-            if sampling != 0x11 {
-                return Err(CodecError::Unsupported(format!(
-                    "JPEG-LS component sampling {sampling:#04x} not supported (must be 1:1 = 0x11)"
-                )));
+            let (h, v) = (sampling >> 4, sampling & 15);
+            if !(1..=4).contains(&h) || !(1..=4).contains(&v) {
+                return Err(CodecError::InvalidData(
+                    "invalid SOF55 sampling factor".into(),
+                ));
             }
+            factors.push((h, v));
             if tq != 0 {
                 return Err(CodecError::Unsupported(format!(
                     "JPEG-LS component mapping table {tq} not supported (must be 0)"
@@ -315,48 +526,194 @@ impl<'a> Decoder<'a> {
             width,
             components: nf as usize,
             component_ids,
+            sampling: factors,
         })
     }
 
-    /// Parse an LSE segment. Only ID=1 (coding parameters) is supported.
-    fn read_lse(&mut self, payload_len: usize, presets: &mut Presets) -> Result<(), CodecError> {
+    fn read_unsigned(&mut self, size: usize) -> Result<usize, CodecError> {
+        let mut value = 0;
+        for _ in 0..size {
+            value = (value << 8) | usize::from(self.read_byte()?);
+        }
+        Ok(value)
+    }
+
+    // T.87 C.2.4.1.4. ID 4 has already been consumed.
+    fn read_dimensions(&mut self, payload_len: usize) -> Result<(usize, usize), CodecError> {
+        let size = usize::from(self.read_byte()?);
+        if !(2..=4).contains(&size) || payload_len != 2 + 2 * size {
+            return Err(CodecError::InvalidData("invalid LSE dimension size".into()));
+        }
+        let height = self.read_unsigned(size)?;
+        let width = self.read_unsigned(size)?;
+        if width == 0 {
+            return Err(CodecError::InvalidData("zero LSE width".into()));
+        }
+        Ok((width, height))
+    }
+
+    fn read_mapping_table(&mut self, payload: usize) -> Result<crate::MappingTable, CodecError> {
+        let mut bytes = Vec::new();
+        let (id, width) = self.mapping_segments(payload, |chunk| bytes.extend_from_slice(chunk))?;
+        crate::MappingTable::new(id, width, bytes)
+    }
+
+    // ID=2 has already been consumed. ID=3 segments must immediately
+    // follow and preserve TID and Wt. CharLS fills the entire 65530-byte
+    // data field even when an entry straddles that boundary. Validate
+    // alignment at shorter segments and again on the complete table.
+    fn mapping_segments(
+        &mut self,
+        mut payload: usize,
+        mut consume: impl FnMut(&[u8]),
+    ) -> Result<(u8, u8), CodecError> {
+        if payload <= 3 {
+            return Err(CodecError::InvalidData("short mapping table".into()));
+        }
+        let id = self.read_byte()?;
+        let width = self.read_byte()?;
+        let size = usize::from(width);
+        if id == 0 || size == 0 {
+            return Err(CodecError::InvalidData(
+                "invalid mapping table header".into(),
+            ));
+        }
+        let mut total = 0;
+        loop {
+            total += payload - 3;
+            if (payload != 65533 && total % size != 0) || total > 65536 * size {
+                return Err(CodecError::InvalidData(
+                    "invalid mapping table segment".into(),
+                ));
+            }
+            let start = self.pos;
+            self.skip(payload - 3)?;
+            consume(&self.data[start..self.pos]);
+            let end = self.pos;
+            if self.read_marker_code()? != MARKER_LSE {
+                self.pos = end;
+                break;
+            }
+            let len = usize::from(self.read_u16be()?);
+            if self.read_byte()? != 3 {
+                self.pos = end;
+                break;
+            }
+            if len < 6 || self.read_byte()? != id || self.read_byte()? != width {
+                return Err(CodecError::InvalidData(
+                    "invalid mapping table continuation".into(),
+                ));
+            }
+            payload = len - 2;
+        }
+        if total % size != 0 {
+            return Err(CodecError::InvalidData(
+                "incomplete mapping table entry".into(),
+            ));
+        }
+        Ok((id, width))
+    }
+
+    fn read_lse(
+        &mut self,
+        payload_len: usize,
+        presets: &mut PresetParameters,
+    ) -> Result<(), CodecError> {
         if payload_len < 1 {
             return Err(CodecError::InvalidData("empty LSE segment".into()));
         }
         let id = self.read_byte()?;
         match id {
-            1 => {
-                if payload_len < 11 {
-                    return Err(CodecError::InvalidData("LSE ID=1 segment too short".into()));
+            1 | 12 => {
+                let expected = if id == 12 { 13 } else { 11 };
+                if payload_len < expected || (id == 12 && payload_len != expected) {
+                    return Err(CodecError::InvalidData(
+                        "invalid JPEG-LS preset length".into(),
+                    ));
                 }
-                let maxval = self.read_u16be()? as i32;
-                let t1 = self.read_u16be()? as i32;
-                let t2 = self.read_u16be()? as i32;
-                let t3 = self.read_u16be()? as i32;
-                let reset = self.read_u16be()? as i32;
-                // A field of 0 means "use the default" for MAXVAL/T1/T2/T3.
-                presets.maxval = (maxval > 0).then_some(maxval);
-                presets.t1 = (t1 > 0).then_some(t1);
-                presets.t2 = (t2 > 0).then_some(t2);
-                presets.t3 = (t3 > 0).then_some(t3);
-                // RESET must be an explicit, valid halving threshold
-                // (T.87 C.2.4.1.1: RESET >= 3). A crafted RESET of 0/1/2 could
-                // suppress statistics halving and overflow the A/B accumulators
-                // on a long scan, so reject it outright rather than treating 0
-                // as a "use default" sentinel.
-                if reset < MIN_RESET {
-                    return Err(CodecError::InvalidData(format!(
-                        "LSE RESET={reset} invalid (must be >= {MIN_RESET})"
-                    )));
+                presets.max_value = self.read_u16be()?;
+                presets.thresholds = [self.read_u16be()?, self.read_u16be()?, self.read_u16be()?];
+                self.t4 = if id == 12 {
+                    Some(self.read_u16be()?)
+                } else {
+                    None
+                };
+                presets.reset = self.read_u16be()?;
+                self.skip(payload_len - expected)
+            }
+            4 => {
+                let (width, height) = self.read_dimensions(payload_len)?;
+                // Table C.5 allows a later LSE to complete a zero Ye.
+                if self
+                    .extended_dimensions
+                    .is_some_and(|(x, y)| x != width || y != 0 || height == 0)
+                {
+                    return Err(CodecError::InvalidData("conflicting LSE dimensions".into()));
                 }
-                presets.reset = Some(reset);
-                // Skip any trailing bytes in an over-long segment.
-                self.skip(payload_len - 11)?;
+                self.extended_dimensions = Some((width, height));
                 Ok(())
             }
-            2..=4 => Err(CodecError::Unsupported(format!(
-                "LSE ID={id} (mapping tables) not supported"
-            ))),
+            5 if payload_len == 2 => {
+                self.coding = Some(match self.read_byte()? {
+                    0 => crate::EntropyCoding::Golomb,
+                    1 => crate::EntropyCoding::ExtendedGolomb,
+                    2 => crate::EntropyCoding::Arithmetic,
+                    _ => return Err(CodecError::Unsupported("JPEG-LS entropy coder".into())),
+                });
+                Ok(())
+            }
+            6 if payload_len == 7 => {
+                let near = self.read_byte()?;
+                let run = self.read_byte()?;
+                if self.read_unsigned(4)? != 0 {
+                    return Err(CodecError::InvalidData(
+                        "nonzero MCU count before scan".into(),
+                    ));
+                }
+                // T.870 G.1.2.2 resets thresholds. A subsequent LSE may
+                // override them again before the scan begins.
+                presets.thresholds = [0; 3];
+                self.t4 = None;
+                self.pending_near = Some((near, run));
+                Ok(())
+            }
+            7 if payload_len == 2 => {
+                let tq = self.read_byte()?;
+                if tq > 13 {
+                    return Err(CodecError::InvalidData("invalid visual threshold".into()));
+                }
+                self.visual_threshold = Some(tq);
+                Ok(())
+            }
+            8 if payload_len == 1 => {
+                self.extended_prediction = true;
+                Ok(())
+            }
+            9 | 10 if payload_len == 5 && self.read_unsigned(4)? == 0 => {
+                self.fixed_start = id == 9;
+                Ok(())
+            }
+            13 if self.lifting.is_none() => {
+                let start = self.pos;
+                self.skip(payload_len - 1)?;
+                self.lifting = Some(crate::LiftingTransform::parse(&self.data[start..self.pos])?);
+                Ok(())
+            }
+            2 if self.mappings.is_some() => {
+                let table = self.read_mapping_table(payload_len)?;
+                self.mappings
+                    .as_mut()
+                    .unwrap()
+                    .available
+                    .insert(table.id(), table);
+                Ok(())
+            }
+            3 => Err(CodecError::InvalidData(
+                "orphan mapping table continuation".into(),
+            )),
+            // An unused definition does not change sample interpretation.
+            // read_sos rejects any nonzero selector on this path.
+            2 => self.mapping_segments(payload_len, |_| {}).map(|_| ()),
             other => Err(CodecError::InvalidData(format!("unknown LSE ID={other}"))),
         }
     }
@@ -371,6 +728,18 @@ impl<'a> Decoder<'a> {
         if payload_len < 6 {
             return Err(CodecError::InvalidData("SOS segment too short".into()));
         }
+        if !self.extended
+            && (self.t4.is_some()
+                || self.visual_threshold.is_some()
+                || self.pending_near.is_some()
+                || self.extended_prediction
+                || self.coding.is_some()
+                || self.fixed_start)
+        {
+            return Err(CodecError::InvalidData(
+                "JPEG-LS extensions require SOF57".into(),
+            ));
+        }
         let ns = self.read_byte()?;
         // T.87 C.2.3: 1 <= Ns <= 4, and a scan cannot cover more components
         // than the frame has. Such a header is malformed, not merely a scan
@@ -382,63 +751,69 @@ impl<'a> Decoder<'a> {
                 "SOS component count Ns = {ns} is invalid{frame}"
             )));
         }
-        if ns != 1 {
-            // This decoder codes one component per scan (ILV 0); a scan over
-            // several components (ILV 1/2) is unsupported.
-            return Err(CodecError::Unsupported(
-                "multi-component scan (Ns != 1) not supported".into(),
-            ));
-        }
-        if payload_len != 6 {
+        if payload_len != 4 + 2 * usize::from(ns) {
             return Err(CodecError::InvalidData(
-                "SOS length does not match component count".into(),
+                "SOS length or component count mismatch".into(),
             ));
         }
-        // A non-zero mapping selector references an LSE mapping table this decoder does not apply,
-        // so reject it rather than silently mis-decode.
-        let component_id = self.read_byte()?;
-        let mapping = self.read_byte()?;
-        if mapping != 0 {
-            return Err(CodecError::Unsupported(format!(
-                "SOS mapping-table selector {mapping} not supported (must be 0)"
-            )));
+        let mut ids = Vec::with_capacity(ns.into());
+        let mut selectors = Vec::with_capacity(ns.into());
+        for _ in 0..ns {
+            ids.push(self.read_byte()?);
+            let selector = self.read_byte()?;
+            selectors.push(selector);
+            if selector != 0 && self.mappings.is_none() {
+                return Err(CodecError::Unsupported(
+                    "use decode_mapped_image for mapping tables".into(),
+                ));
+            }
         }
-
         let near = self.read_byte()?;
+        let (near, initial_near_run) = match self.pending_near.take() {
+            Some((near, run)) => (near, Some(run)),
+            None => (near, None),
+        };
         let ilv = self.read_byte()?;
         let al_ah = self.read_byte()?;
 
-        if ilv != 0 {
-            return Err(CodecError::Unsupported(
-                "interleaved scan (ILV != 0) not supported".into(),
+        let ilv = match (ns, ilv) {
+            (1, 0) => InterleaveMode::Planar,
+            (2..=4, 1) => InterleaveMode::Line,
+            (2..=4, 2) => InterleaveMode::Sample,
+            _ => {
+                return Err(CodecError::InvalidData(
+                    "invalid interleave mode for scan".into(),
+                ))
+            }
+        };
+        // T.87 C.2.3 retains Al from T.81. Ah must be zero.
+        if al_ah > 15
+            || (al_ah != 0
+                && (selectors.iter().any(|&v| v != 0)
+                    || self.transform != crate::ColorTransform::None))
+        {
+            return Err(CodecError::InvalidData(
+                "invalid JPEG-LS point transform or incompatible mapping".into(),
             ));
         }
-        // Point transform (the Ah/Al byte) must be 0: a non-zero value shifts
-        // the samples, which this decoder does not apply.
-        if al_ah != 0 {
-            return Err(CodecError::InvalidData(format!(
-                "SOS point-transform byte {al_ah:#04x} must be 0"
-            )));
+        if self.require_lossless && (near != 0 || al_ah != 0) {
+            return Err(CodecError::InvalidData(
+                "lossless JPEG-LS requires zero NEAR and point transform".into(),
+            ));
         }
 
         Ok(ScanHeader {
-            component_id,
+            point_transform: al_ah,
+            selectors,
+            ids,
+            ilv,
             near: i32::from(near),
+            initial_near_run,
         })
     }
 
     fn expect_eoi(&mut self) -> Result<(), CodecError> {
-        let b1 = self.read_byte()?;
-        let mut b2 = self.read_byte()?;
-        // As in `read_marker`, 0xFF fill bytes may precede the EOI (T.81
-        // B.1.1.2). DCMTK pads an odd-length stream to even this way by
-        // default (`FF FF D9`); skip them. The first non-0xFF byte is the code.
-        if b1 == 0xFF {
-            while b2 == 0xFF {
-                b2 = self.read_byte()?;
-            }
-        }
-        let marker = u16::from(b1) << 8 | u16::from(b2);
+        let marker = self.read_marker_code()?;
         if marker != MARKER_EOI {
             return Err(CodecError::InvalidData(format!(
                 "expected EOI (0xFFD9) after scan, got 0x{marker:04X}"
@@ -447,27 +822,144 @@ impl<'a> Decoder<'a> {
         Ok(())
     }
 
-    fn read_headers(&mut self) -> Result<(FrameHeader, Presets, ScanHeader), CodecError> {
+    /// Resolve a zero Y before allocating. JPEG-LS stuffs a zero high bit
+    /// after entropy FF bytes. RST markers are part of the current scan.
+    fn deferred_height(&mut self, width: usize) -> Result<usize, CodecError> {
+        let mut reader = Self::new(self.data);
+        reader.pos = self.pos;
+        loop {
+            let Some(offset) = self.data[reader.pos..].iter().position(|&v| v == 0xff) else {
+                return Err(CodecError::InvalidData(
+                    "missing JPEG-LS height marker".into(),
+                ));
+            };
+            reader.pos += offset;
+            let start = reader.pos;
+            let height = match reader.read_marker_code()? {
+                0xff00..=0xff7f | 0xffd0..=0xffd7 => continue,
+                MARKER_LSE
+                    if self.extended
+                        && matches!(reader.data.get(reader.pos..), Some([0, 9, 6, ..])) =>
+                {
+                    reader.skip(9)?;
+                    let mut presets = BitReader::new(&reader.data[reader.pos..]);
+                    presets.near_presets()?;
+                    reader.skip(presets.pos())?;
+                    continue;
+                }
+                MARKER_LSE
+                    if self.extended
+                        && matches!(reader.data.get(reader.pos..), Some([0, 7, 9 | 10, ..])) =>
+                {
+                    reader.skip(7)?;
+                    continue;
+                }
+                MARKER_DNL => {
+                    let length = usize::from(reader.read_u16be()?);
+                    if !(4..=6).contains(&length) {
+                        return Err(CodecError::InvalidData("invalid JPEG-LS DNL length".into()));
+                    }
+                    reader.read_unsigned(length - 2)?
+                }
+                MARKER_LSE => {
+                    let length = usize::from(reader.read_u16be()?);
+                    if length < 4 || reader.read_byte()? != 4 {
+                        return Err(CodecError::InvalidData("expected LSE dimensions".into()));
+                    }
+                    let (x, y) = reader.read_dimensions(length - 2)?;
+                    if x != width {
+                        return Err(CodecError::InvalidData("LSE changes scan width".into()));
+                    }
+                    y
+                }
+                _ => {
+                    return Err(CodecError::InvalidData(
+                        "expected DNL or LSE dimensions at end of first scan".into(),
+                    ))
+                }
+            };
+            self.height_marker = Some(start..reader.pos);
+            return Ok(height);
+        }
+    }
+
+    fn finish_scan(&mut self, end: usize) -> Result<(), CodecError> {
+        self.pos = end;
+        if let Some(marker) = self.height_marker.take() {
+            if end != marker.start {
+                return Err(CodecError::InvalidData(
+                    "height marker does not follow decoded scan".into(),
+                ));
+            }
+            self.pos = marker.end;
+        }
+        Ok(())
+    }
+
+    fn read_dri(&mut self, length: usize) -> Result<(), CodecError> {
+        if !(2..=4).contains(&length) {
+            return Err(CodecError::InvalidData("invalid JPEG-LS DRI length".into()));
+        }
+        self.restart_rows = self.read_unsigned(length)?;
+        Ok(())
+    }
+
+    fn next_scan(
+        &mut self,
+        components: usize,
+        presets: &mut PresetParameters,
+    ) -> Result<ScanHeader, CodecError> {
+        loop {
+            let (marker, length) = self.read_marker()?;
+            match marker {
+                MARKER_SOS => return self.read_sos(length, Some(components)),
+                MARKER_DRI => self.read_dri(length)?,
+                MARKER_LSE if self.data.get(self.pos) != Some(&4) => {
+                    self.read_lse(length, presets)?
+                }
+                0xffe0..=0xffef | 0xfffe => self.skip(length)?,
+                _ => {
+                    return Err(CodecError::InvalidData(format!(
+                        "unexpected marker 0x{marker:04X} between scans"
+                    )))
+                }
+            }
+        }
+    }
+
+    fn read_headers(&mut self) -> Result<(FrameHeader, PresetParameters, ScanHeader), CodecError> {
         self.expect_marker(MARKER_SOI)?;
 
         let mut frame: Option<FrameHeader> = None;
-        let mut presets = Presets::default();
+        let mut presets = PresetParameters::default();
         let scan: ScanHeader;
 
         loop {
             let (marker, length) = self.read_marker()?;
             match marker {
-                MARKER_SOF55 => frame = Some(self.read_sof(length)?),
-                MARKER_LSE => self.read_lse(length, &mut presets)?,
-                MARKER_DRI => {
-                    // Tolerate and skip DRI, as CharLS does: a zero restart
-                    // interval is a no-op. A non-zero interval that actually
-                    // emits RSTn markers in the scan is rejected by the entropy
-                    // decoder (scan_error), so restarts are still unsupported —
-                    // but a benign DRI segment no longer fails an otherwise
-                    // decodable stream.
-                    self.skip(length)?;
+                MARKER_DNL => return Err(CodecError::InvalidData("DNL before first scan".into())),
+                MARKER_SOF55 | 0xfff9 if frame.is_some() => {
+                    return Err(CodecError::InvalidData("duplicate SOF55".into()))
                 }
+                MARKER_SOF55 | 0xfff9 => {
+                    self.extended = marker == 0xfff9;
+                    frame = Some(self.read_sof(length)?);
+                }
+                MARKER_LSE => self.read_lse(length, &mut presets)?,
+                0xffe8 if length >= 4 && self.data[self.pos..].starts_with(b"mrfx") => {
+                    if length != 5 {
+                        return Err(CodecError::InvalidData("invalid mrfx length".into()));
+                    }
+                    self.skip(4)?;
+                    self.transform = match self.read_byte()? {
+                        0 => crate::ColorTransform::None,
+                        1 => crate::ColorTransform::Hp1,
+                        2 => crate::ColorTransform::Hp2,
+                        3 => crate::ColorTransform::Hp3,
+                        _ => return Err(CodecError::Unsupported("unknown mrfx transform".into())),
+                    };
+                }
+                MARKER_DRI => self.read_dri(length)?,
                 MARKER_SOS => {
                     scan = self.read_sos(length, frame.as_ref().map(|f| f.components))?;
                     break;
@@ -479,30 +971,70 @@ impl<'a> Decoder<'a> {
             }
         }
 
-        let frame = frame.ok_or_else(|| CodecError::InvalidData("missing SOF55 marker".into()))?;
+        let mut frame =
+            frame.ok_or_else(|| CodecError::InvalidData("missing SOF55 marker".into()))?;
+        if let Some((width, height)) = self.extended_dimensions {
+            if (frame.width != 0 && frame.width != width)
+                || (frame.height != 0 && frame.height != height)
+                || (frame.width != 0 && frame.height != 0)
+            {
+                return Err(CodecError::InvalidData(
+                    "LSE redefines SOF55 dimensions".into(),
+                ));
+            }
+            frame.width = frame.width.max(width);
+            frame.height = frame.height.max(height);
+        }
+        if frame.height == 0 {
+            frame.height = self.deferred_height(frame.width)?;
+        }
+        crate::image_area(frame.width, frame.height)?;
 
         Ok((frame, presets, scan))
+    }
+
+    fn context(
+        &mut self,
+        presets: PresetParameters,
+        max: i32,
+        scan: &ScanHeader,
+    ) -> Result<ContextModel, CodecError> {
+        let mut ctx = presets.context(max, scan.near);
+        ctx.t4 = self.t4.unwrap_or(0);
+        ctx.visual_threshold = self.visual_threshold;
+        ctx.extended = self.extended;
+        ctx.arithmetic = self.coding == Some(crate::EntropyCoding::Arithmetic);
+        ctx.extended_golomb = self.coding == Some(crate::EntropyCoding::ExtendedGolomb);
+        ctx.start_scan(scan.initial_near_run, self.extended_prediction)?;
+        ctx.require_lossless =
+            self.require_lossless || self.transform != crate::ColorTransform::None;
+        // A pre-SOS start belongs to this scan. Its end can occur inside
+        // the entropy data, where the header parser never sees it.
+        ctx.fixed_start = std::mem::take(&mut self.fixed_start);
+        Ok(ctx)
     }
 
     // -- main decode flow --------------------------------------------------
 
     fn decode(
         &mut self,
-        exp_width: u32,
-        exp_height: u32,
+        width: Option<u32>,
+        height: Option<u32>,
         profile: Profile,
     ) -> Result<(Vec<u16>, u32, u32), CodecError> {
         let (frame, presets, scan) = self.read_headers()?;
 
+        let exp_width = width.unwrap_or(frame.width as u32);
+        let exp_height = height.unwrap_or(frame.height as u32);
         if frame.width != exp_width as usize || frame.height != exp_height as usize {
             return Err(CodecError::DimensionMismatch {
-                expected: (exp_width as usize) * (exp_height as usize),
+                expected: (exp_width as usize).saturating_mul(exp_height as usize),
                 actual: frame.width * frame.height,
             });
         }
 
-        // Grayscale-only contract for this entry; 3-component streams go
-        // through `decode_image` (which handles planar ILV 0).
+        // Grayscale-only contract for this entry; multi-component streams go
+        // through `decode_image` (which handles all three scan layouts).
         if frame.components != 1 {
             return Err(CodecError::Unsupported(format!(
                 "decode() is grayscale-only; {}-component frames need decode_image()",
@@ -510,53 +1042,91 @@ impl<'a> Decoder<'a> {
             )));
         }
 
-        if scan.component_id != frame.component_ids[0] {
+        if scan.ids[0] != frame.component_ids[0] {
             return Err(CodecError::InvalidData(
                 "unknown SOS component selector".into(),
             ));
         }
-        let (max_val, reset) = validate_params(&frame, &presets, scan.near)?;
+        if profile == Profile::T87 {
+            // Only an explicitly confirmed size authorizes a larger buffer.
+            let mut opts = DecodeImageOptions::default();
+            if width.is_some() && height.is_some() {
+                opts.max_decoded_bytes = frame.width * frame.height * size_of::<u16>();
+            }
+            let image = self.decode_frame_planes(frame, presets, scan, &opts, true)?;
+            return Ok((image.samples, image.width, image.height));
+        }
+
+        if self.lifting.is_some() || self.extended {
+            return Err(CodecError::Unsupported(
+                "use decode_image for JPEG-LS extensions".into(),
+            ));
+        }
+        if scan.point_transform != 0 {
+            return Err(CodecError::Unsupported(
+                "legacy JPEG-LS point transform".into(),
+            ));
+        }
+        if self.height_marker.is_some() {
+            return Err(CodecError::Unsupported(
+                "legacy JPEG-LS deferred height".into(),
+            ));
+        }
+        let max_val = presets.validate(frame.precision, scan.near)?;
+        self.transform
+            .validate(1, max_val, scan.near, scan.ilv as u8)?;
 
         let w = exp_width as usize;
         let h = exp_height as usize;
         let mut pixels = vec![0u16; w * h];
 
-        match profile {
-            Profile::LegacyGo => {
-                let scan_data = &self.data[self.pos..];
-                legacy::decode_scan(scan_data, &mut pixels, w, h, max_val, scan.near)?;
-            }
-            Profile::T87 => {
-                let ctx = ContextModel::with_presets(
-                    max_val, scan.near, reset, presets.t1, presets.t2, presets.t3,
-                );
-                let scan_start = self.pos;
-                let scan_data = &self.data[scan_start..];
-                let consumed = decode_scan_t87(scan_data, &mut pixels, w, h, ctx, scan_start)?;
-                self.pos = scan_start + consumed;
-                self.expect_eoi()?;
-            }
-        }
-
+        legacy::decode_scan(
+            &self.data[self.pos..],
+            &mut pixels,
+            w,
+            h,
+            max_val,
+            scan.near,
+        )?;
         Ok((pixels, exp_width, exp_height))
     }
 
-    /// Decode a full image (grayscale or 3-component planar), reading geometry
+    /// Decode a full image, reading geometry
     /// from the codestream. T.87 path only.
-    fn decode_image(&mut self, opts: &DecodeImageOptions) -> Result<DecodedImage, CodecError> {
+    fn decode_planes(
+        &mut self,
+        opts: &DecodeImageOptions,
+        expand: bool,
+    ) -> Result<SampledImage, CodecError> {
         let (frame, presets, first_scan) = self.read_headers()?;
-        let near = first_scan.near;
-        let (max_val, reset) = validate_params(&frame, &presets, near)?;
+        self.decode_frame_planes(frame, presets, first_scan, opts, expand)
+    }
+
+    fn decode_frame_planes(
+        &mut self,
+        frame: FrameHeader,
+        mut presets: PresetParameters,
+        first_scan: ScanHeader,
+        opts: &DecodeImageOptions,
+        expand: bool,
+    ) -> Result<SampledImage, CodecError> {
+        let mut near = first_scan.near;
+        let mut max_val = presets.validate(frame.precision, near)?;
 
         let w = frame.width;
         let h = frame.height;
         let components = frame.components;
-        // w*h*components cannot overflow: read_sof caps w*h at MAX_PIXELS
-        // (1<<28) and components <= 3.
-        let plane = w * h;
-        let count = plane
-            .checked_mul(components)
-            .ok_or_else(|| CodecError::InvalidData("sample count overflow".into()))?;
+        self.transform
+            .validate(components, max_val, near, first_scan.ilv as u8)?;
+        let planes = crate::sampling::layout(w, h, &frame.sampling, self.transform)?;
+        let stored = planes[components - 1].end();
+        let count = if expand {
+            (w * h)
+                .checked_mul(components)
+                .ok_or_else(|| CodecError::InvalidData("sample count overflow".into()))?
+        } else {
+            stored
+        };
         let bytes = count
             .checked_mul(std::mem::size_of::<u16>())
             .ok_or_else(|| CodecError::InvalidData("decoded size overflow".into()))?;
@@ -570,107 +1140,164 @@ impl<'a> Decoder<'a> {
         samples
             .try_reserve_exact(count)
             .map_err(|_| CodecError::InvalidData("decoded image allocation failed".into()))?;
-        samples.resize(count, 0u16);
-        let mut seen = [false; 3];
+        samples.resize(stored, 0u16);
+        if let Some(state) = &mut self.mappings {
+            state.selected.resize(components, None);
+        }
+        let mut maxima = vec![0; components];
+        let mut seen = vec![false; components];
         let mut scan = first_scan;
 
-        // ILV 0 codes one component per scan; the first SOS is already read.
-        for c in 0..components {
-            if c > 0 {
-                let (marker, length) = self.read_marker()?;
-                if marker != MARKER_SOS {
-                    return Err(CodecError::InvalidData(format!(
-                        "expected SOS for component {c}, got marker 0x{marker:04X}"
-                    )));
+        let ilv = scan.ilv as u8;
+        let mut scans = Vec::new();
+        let mut scan_parameters = Vec::new();
+        let mut scan_coding = Vec::new();
+        let mut scan_extensions = Vec::new();
+        let mut prediction_active = false;
+        let mut decoded = 0;
+        while decoded < components {
+            if decoded > 0 {
+                scan = self.next_scan(components, &mut presets)?;
+                let next_max = presets.validate(frame.precision, scan.near)?;
+                if self.transform != crate::ColorTransform::None && next_max != max_val {
+                    return Err(CodecError::InvalidData(
+                        "HP transform requires consistent MAXVAL".into(),
+                    ));
                 }
-                scan = self.read_sos(length, Some(components))?;
-                if scan.near != near {
-                    return Err(CodecError::InvalidData(format!(
-                        "per-scan NEAR differs across components ({near} then {})",
-                        scan.near
-                    )));
-                }
+                max_val = next_max;
+                self.transform
+                    .validate(components, max_val, scan.near, scan.ilv as u8)?;
+                near = near.max(scan.near);
             }
-            let index = frame
-                .component_ids
-                .iter()
-                .position(|&id| id == scan.component_id)
-                .ok_or_else(|| CodecError::InvalidData("unknown SOS component selector".into()))?;
-            if seen[index] {
+            let mut spec = ScanSpec {
+                point_transform: scan.point_transform,
+                components: Vec::with_capacity(scan.ids.len()),
+                interleave_mode: scan.ilv,
+                near: scan.near as u8,
+            };
+            for (&id, &selector) in scan.ids.iter().zip(&scan.selectors) {
+                let index = frame
+                    .component_ids
+                    .iter()
+                    .position(|&v| v == id)
+                    .ok_or_else(|| {
+                        CodecError::InvalidData("unknown SOS component selector".into())
+                    })?;
+                if selector != 0 {
+                    let state = self.mappings.as_mut().unwrap();
+                    let table = state.available.get(&selector).ok_or_else(|| {
+                        CodecError::InvalidData(format!("undefined mapping table {selector}"))
+                    })?;
+                    table.validate(max_val)?;
+                    state.selected[index] = Some(table.clone());
+                }
+                spec.components.push(index);
+            }
+            let order = spec.planes(&planes, &mut seen)?;
+            scan_coding.push(self.coding.unwrap_or_default());
+            scan_parameters.push(ScanParameters {
+                presets,
+                restart_interval_rows: self.restart_rows as u32,
+            });
+            let mut ctx = self.context(presets, max_val, &scan)?;
+            ctx.precision = frame.precision;
+            let metadata = if expand {
+                None
+            } else {
+                scan_extensions.push(crate::ScanExtensions {
+                    start_extended_prediction: self.extended_prediction && !prediction_active,
+                    initial_near_run: scan.initial_near_run,
+                    visual_threshold: ctx.visual_threshold,
+                    fourth_threshold: ctx.t4,
+                    ..Default::default()
+                });
+                prediction_active = self.extended_prediction;
+                scan_extensions.last_mut()
+            };
+            let scan_start = self.pos;
+            let (consumed, bound) = if ctx.arithmetic {
+                crate::arithmetic_scan::decode(
+                    &self.data[scan_start..],
+                    &mut samples,
+                    &order,
+                    ctx,
+                    scan.ilv as u8,
+                    self.restart_rows,
+                    metadata,
+                )?
+            } else {
+                let mut br = BitReader::new(&self.data[scan_start..]);
+                let bound = Scan::Decode(&mut br, &mut samples)
+                    .process(&order, ctx, scan.ilv as u8, self.restart_rows, metadata)
+                    .map_err(|e| scan_error(e, scan_start + br.pos()))?;
+                (br.marker_pos(), bound)
+            };
+            if self.transform != crate::ColorTransform::None && bound.max_val_changed {
                 return Err(CodecError::InvalidData(
-                    "duplicate SOS component selector".into(),
+                    "HP transform requires consistent MAXVAL".into(),
                 ));
             }
-            seen[index] = true;
-            let plane_slot = &mut samples[index * plane..(index + 1) * plane];
-            let ctx = ContextModel::with_presets(
-                max_val, near, reset, presets.t1, presets.t2, presets.t3,
-            );
-            let scan_start = self.pos;
-            let consumed =
-                decode_scan_t87(&self.data[scan_start..], plane_slot, w, h, ctx, scan_start)?;
-            self.pos = scan_start + consumed;
+            for &index in &spec.components {
+                maxima[index] = bound.max_val;
+            }
+            scans.push(spec);
+            scan.near = i32::from(bound.near);
+            near = near.max(scan.near);
+            self.finish_scan(scan_start + consumed)?;
+            for plane in &order {
+                scan.restore(&mut samples[plane.offset..plane.end()], frame.precision)?;
+            }
+            decoded += order.len();
         }
         self.expect_eoi()?;
 
-        Ok(DecodedImage {
+        if let Some(lifting) = &self.lifting {
+            if !self.extended || self.transform != crate::ColorTransform::None {
+                return Err(CodecError::InvalidData(
+                    "invalid JPEG-LS transform combination".into(),
+                ));
+            }
+            for scan in &scans {
+                if scan.point_transform != 0
+                    && scan.components.iter().any(|&c| {
+                        lifting
+                            .steps
+                            .iter()
+                            .any(|s| s.component == frame.component_ids[c])
+                    })
+                {
+                    return Err(CodecError::InvalidData(
+                        "point transform on a lifted JPEG-LS component".into(),
+                    ));
+                }
+            }
+            lifting.apply(
+                &mut samples,
+                &planes,
+                &frame.component_ids,
+                &maxima,
+                frame.precision,
+                true,
+            )?;
+        }
+        self.transform.apply(&mut samples, max_val, true);
+        Ok(SampledImage {
+            component_ids: frame.component_ids,
+            color_transform: self.transform,
+            lifting_transform: self.lifting.take(),
             samples,
+            planes,
             width: w as u32,
             height: h as u32,
             bits_per_sample: frame.precision as u8,
-            components: components as u8,
-            interleave_mode: 0,
+            interleave_mode: ilv,
+            scans,
+            scan_parameters,
+            scan_coding,
+            scan_extensions,
             near: near as u8,
         })
     }
-}
-
-/// Validate MAXVAL / NEAR / threshold ordering (T.87 C.2.4.1.1) for a scan and
-/// return the effective `(max_val, reset)`. Shared by [`Decoder::decode`] and
-/// [`Decoder::decode_image`]. `near` is the scan's NEAR; `presets` carries any
-/// LSE ID=1 overrides (a `None` field means "use the spec default").
-fn validate_params(
-    frame: &FrameHeader,
-    presets: &Presets,
-    near: i32,
-) -> Result<(i32, i32), CodecError> {
-    let sof_max_val = (1i32 << frame.precision) - 1;
-    let max_val = presets.maxval.unwrap_or(sof_max_val);
-
-    // Effective MAXVAL must be positive and fit the SOF precision range; a
-    // preset MAXVAL above (1<<precision)-1 would desync context arithmetic.
-    if max_val <= 0 || max_val > sof_max_val {
-        return Err(CodecError::InvalidData(format!(
-            "LSE MAXVAL={max_val} outside 1..={sof_max_val} for precision {}",
-            frame.precision
-        )));
-    }
-
-    // NEAR validity depends on the effective MAXVAL.
-    let near_max = (max_val / 2).min(255);
-    if near < 0 || near > near_max {
-        return Err(CodecError::InvalidParameter {
-            name: "near",
-            value: i64::from(near),
-            allowed: "0..=min(255, MAXVAL/2)",
-        });
-    }
-
-    // Thresholds must satisfy NEAR < T1 <= T2 <= T3 <= MAXVAL. Preset fields
-    // left at their default fall back to the spec defaults (already valid).
-    let (dt1, dt2, dt3) = ContextModel::default_thresholds(max_val, near);
-    let t1 = presets.t1.unwrap_or(dt1);
-    let t2 = presets.t2.unwrap_or(dt2);
-    let t3 = presets.t3.unwrap_or(dt3);
-    if !(near < t1 && t1 <= t2 && t2 <= t3 && t3 <= max_val) {
-        return Err(CodecError::InvalidData(format!(
-            "LSE thresholds violate NEAR<T1<=T2<=T3<=MAXVAL \
-             (NEAR={near}, T1={t1}, T2={t2}, T3={t3}, MAXVAL={max_val})"
-        )));
-    }
-
-    let reset = presets.reset.unwrap_or(DEFAULT_RESET);
-    Ok((max_val, reset))
 }
 
 // ---------------------------------------------------------------------------
@@ -681,7 +1308,7 @@ fn validate_params(
 fn scan_error(e: CodecError, offset: usize) -> CodecError {
     match e {
         CodecError::Marker(m) if (0xFFD0..=0xFFD7).contains(&m) => {
-            CodecError::Unsupported("JPEG-LS restart markers (RSTn) in scan not supported".into())
+            CodecError::Unsupported("unexpected JPEG-LS restart marker".into())
         }
         CodecError::Marker(_) | CodecError::InvalidData(_) => CodecError::Truncated {
             offset,
@@ -689,88 +1316,6 @@ fn scan_error(e: CodecError, offset: usize) -> CodecError {
         },
         other => other,
     }
-}
-
-/// Decode the entropy-coded scan (T.87 A.4-A.7); returns bytes consumed.
-pub(crate) fn decode_scan_t87(
-    scan_data: &[u8],
-    pixels: &mut [u16],
-    width: usize,
-    height: usize,
-    mut ctx: ContextModel,
-    base_offset: usize,
-) -> Result<usize, CodecError> {
-    let mut br = BitReader::new(scan_data);
-    let near = ctx.near;
-    let max_val = ctx.max_val;
-    let range = ctx.range;
-
-    let mut prev = vec![0i32; width + 2];
-    let mut cur = vec![0i32; width + 2];
-
-    for y in 0..height {
-        cur[0] = prev[1];
-        prev[width + 1] = prev[width];
-
-        let mut x = 0usize;
-        while x < width {
-            let ra = cur[x];
-            let rb = prev[x + 1];
-            let rc = prev[x];
-            let rd = prev[x + 2];
-
-            let d1 = rd - rb;
-            let d2 = rb - rc;
-            let d3 = rc - ra;
-
-            if d1.abs() <= near && d2.abs() <= near && d3.abs() <= near {
-                let before = x;
-                x = match run_mode::decode_run(&mut br, &mut ctx, &mut cur, &prev, x, width) {
-                    Ok(v) => v,
-                    Err(e) => return Err(scan_error(e, base_offset + br.pos())),
-                };
-                for (xi, slot) in (before..x).zip(&cur[before + 1..x + 1]) {
-                    pixels[y * width + xi] = *slot as u16;
-                }
-                continue;
-            }
-
-            let (q, sign) = ctx.get_context_index(d1, d2, d3);
-            let k = ctx.compute_k(q);
-            let mut px = predict_med(ra, rb, rc);
-            px += sign * ctx.c[q];
-            px = clamp(px, 0, max_val);
-
-            let correction = if k == 0 && near == 0 && 2 * ctx.b[q] <= -ctx.n[q] {
-                -1
-            } else {
-                0
-            };
-            let mapped = match br.read_limited_golomb(k, ctx.limit, ctx.qbpp) {
-                Ok(v) => v,
-                Err(e) => return Err(scan_error(e, base_offset + br.pos())),
-            };
-            let err_q = run_mode::unmap_error(mapped, correction);
-            if let Err(e) = run_mode::check_errval(err_q, range) {
-                return Err(scan_error(e, base_offset + br.pos()));
-            }
-            ctx.update_stats(q, err_q);
-
-            let recon = run_mode::fix_reconstructed(
-                px + sign * err_q * (2 * near + 1),
-                near,
-                range,
-                max_val,
-            );
-            cur[x + 1] = recon;
-            pixels[y * width + x] = recon as u16;
-            x += 1;
-        }
-
-        std::mem::swap(&mut prev, &mut cur);
-    }
-
-    Ok(br.marker_pos())
 }
 
 // ---------------------------------------------------------------------------
@@ -841,7 +1386,7 @@ mod tests {
         out.extend_from_slice(&[1, 1, 0x00, 0, 0, 0]);
         // scan encoded with the same presets
         let ctx = ContextModel::with_presets(maxval, 0, reset, Some(t1), Some(t2), Some(t3));
-        encode_scan_t87(&mut out, &pixels, w, h, ctx).unwrap();
+        encode_scan_t87(&mut out, &pixels, w, h, ctx, 0).unwrap();
         out.extend_from_slice(&[0xFF, 0xD9]); // EOI
 
         let (decoded, _, _) = decode(&out, w as u32, h as u32).expect("LSE decode");
@@ -964,9 +1509,8 @@ mod tests {
     }
 
     #[test]
-    fn lse_reset_zero_rejected() {
-        // RESET below the T.87 minimum (3) is rejected in read_lse.
-        let out = lse_preset_stream(8, 4, 4, 0, 0, 0, 0, 0, 0);
+    fn lse_reset_below_three_except_zero_rejected() {
+        let out = lse_preset_stream(8, 4, 4, 0, 0, 0, 0, 2, 0);
         assert!(matches!(
             decode(&out, 4, 4),
             Err(CodecError::InvalidData(_))
@@ -974,8 +1518,8 @@ mod tests {
     }
 
     #[test]
-    fn lse_id2_unsupported() {
-        // SOI, SOF55, LSE ID=2 -> Unsupported.
+    fn reject_short_mapping_definition() {
+        // SOI, SOF55, LSE ID=2 without width or entries.
         let mut out: Vec<u8> = vec![0xFF, 0xD8, 0xFF, 0xF7];
         out.extend_from_slice(&11u16.to_be_bytes());
         out.push(8);
@@ -988,7 +1532,7 @@ mod tests {
         out.push(0);
         assert!(matches!(
             decode(&out, 4, 4),
-            Err(CodecError::Unsupported(_))
+            Err(CodecError::InvalidData(_))
         ));
     }
 
@@ -1075,7 +1619,7 @@ mod tests {
     }
 
     #[test]
-    fn sos_mapping_table_and_point_transform_rejected() {
+    fn unresolved_mapping_and_nonzero_ah_rejected() {
         // SOS: FF DA | Ls(2) | Ns | Csj | mapping | NEAR | ILV | Ah/Al.
         let (buf, _) = encode_mono_4x4();
         let sos = buf.windows(2).position(|p| p == [0xFF, 0xDA]).unwrap();
@@ -1086,7 +1630,7 @@ mod tests {
             Err(CodecError::Unsupported(_))
         ));
         let mut point = buf.clone();
-        point[sos + 9] = 3; // non-zero point transform
+        point[sos + 9] = 0x10; // reserved Ah nibble
         assert!(matches!(
             decode(&point, 4, 4),
             Err(CodecError::InvalidData(_))
@@ -1096,7 +1640,7 @@ mod tests {
     #[test]
     fn sos_component_count_is_validated_against_the_frame() {
         // An impossible Ns (0, > 4, or more than the frame's Nf) is malformed;
-        // a legal multi-component scan (ILV 1/2) is merely unsupported.
+        // changing Ns alone leaves the scan length inconsistent.
         let (mono, _) = encode_mono_4x4();
         let sos = mono.windows(2).position(|p| p == [0xFF, 0xDA]).unwrap();
         for ns in [0u8, 2, 5, 7] {
@@ -1115,7 +1659,7 @@ mod tests {
         interleaved[sos + 4] = 3;
         assert!(matches!(
             decode_image(&interleaved),
-            Err(CodecError::Unsupported(_))
+            Err(CodecError::InvalidData(_))
         ));
         let mut too_many = rgb.clone();
         too_many[sos + 4] = 4;
@@ -1126,16 +1670,17 @@ mod tests {
     }
 
     #[test]
-    fn sof_subsampling_and_component_mapping_rejected() {
+    fn sof_sampling_and_component_mapping_validation() {
         // SOF55: FF F7 | Ls(2) | P | H(2) | W(2) | Nf | [Ci, sampling, Tq]...
         let (buf, _) = encode_mono_4x4();
         let sof = buf.windows(2).position(|p| p == [0xFF, 0xF7]).unwrap();
         let mut sub = buf.clone();
-        sub[sof + 11] = 0x22; // 2:2 subsampling, not 1:1
-        assert!(matches!(
-            decode(&sub, 4, 4),
-            Err(CodecError::Unsupported(_))
-        ));
+        sub[sof + 11] = 0x22; // One component is always full resolution.
+        assert_eq!(decode(&sub, 4, 4).unwrap(), decode(&buf, 4, 4).unwrap());
+        for invalid in [0, 0x01, 0x10, 0x51, 0x15] {
+            sub[sof + 11] = invalid;
+            assert!(decode(&sub, 4, 4).is_err());
+        }
         let mut tq = buf.clone();
         tq[sof + 12] = 1; // per-component mapping table
         assert!(matches!(decode(&tq, 4, 4), Err(CodecError::Unsupported(_))));
@@ -1164,8 +1709,8 @@ mod tests {
             out.push(1); // Ns = 1
             out.extend_from_slice(&[(c as u8) + 1, 0x00]); // Csj, mapping table 0
             out.extend_from_slice(&[0x00, 0x00, 0x00]); // NEAR = 0, ILV = 0, point transform 0
-            let ctx = ContextModel::new(max_val, 0, DEFAULT_RESET);
-            encode_scan_t87(&mut out, plane, w, h, ctx).unwrap();
+            let ctx = PresetParameters::default().context(max_val, 0);
+            encode_scan_t87(&mut out, plane, w, h, ctx, 0).unwrap();
         }
         out.extend_from_slice(&[0xFF, 0xD9]); // EOI
         out
@@ -1222,7 +1767,7 @@ mod tests {
         assert_eq!((img.components, img.width, img.height), (1, 7, 5));
         assert_eq!(img.samples, mono);
 
-        // 3-component planar (ILV 0).
+        // 3-component RGB.
         let (w, h) = (5u32, 3u32);
         let n = (w * h) as u16;
         let mut planar: Vec<u16> = Vec::new();
@@ -1299,6 +1844,7 @@ mod tests {
             near: 0,
             profile: Profile::LegacyGo,
             precision: None,
+            ..Default::default()
         };
         encode_with_options(&pixels, 8, 8, &opts, &mut legacy).unwrap();
         assert_ne!(t87, legacy, "default profile must differ from legacy bytes");

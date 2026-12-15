@@ -3,11 +3,11 @@ use std::io::Write;
 use crate::error::CodecError;
 use crate::img::GrayImage;
 
-/// Trait for lossless image codecs used in DICOS/DICOM.
+/// Trait for grayscale image codecs used in DICOS/DICOM.
 ///
-/// Implementors provide encode/decode for 16-bit grayscale frames.
-/// All DICOS codecs are lossless -- decoded output must be pixel-identical
-/// to the original input.
+/// Samples are carried in 16-bit words. The transfer syntax determines the
+/// supported precision and whether compression is lossless. JPEG Baseline and Extended
+/// are lossy and accept samples up to 255 and 4095 respectively.
 pub trait Codec: Send + Sync {
     /// Encode a 16-bit grayscale image to the codec's compressed format.
     fn encode(&self, img: &GrayImage<u16>, w: &mut dyn Write) -> Result<(), CodecError>;

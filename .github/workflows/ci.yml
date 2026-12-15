@@ -15,6 +15,27 @@ env:
   RUSTFLAGS: "-D warnings"
 
 jobs:
+  msrv:
+    name: dicos / Rust ${{ matrix.rust }}
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        rust: ["1.85.0", "1.88.0"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.rust }}
+      - if: matrix.rust == '1.85.0'
+        run: |
+          cargo check --locked -p dicos --no-default-features
+          cargo check --locked -p dicos --features color-jpeg,jpeg-extended
+      - if: matrix.rust == '1.88.0'
+        run: |
+          cargo check --locked -p dicos --features jpeg-xl
+          cargo check --locked -p dicos --features all-codecs
+          cargo check --locked -p dicos --features cli
+
   test:
     name: fmt / clippy / test
     runs-on: ubuntu-latest
@@ -101,14 +122,105 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       # Provides opj_compress / opj_decompress for the jpeg2k round-trip.
-      - name: Install OpenJPEG CLI tools
-        run: sudo apt-get update && sudo apt-get install -y libopenjp2-tools
+      - name: Install OpenJPEG and JPEG XL CLI tools
+        run: sudo apt-get update && sudo apt-get install -y libopenjp2-tools libjxl-tools
+
+      - name: Arithmetic and hierarchical JPEG against JPEG XT 1.70
+        run: |
+          mkdir -p "$RUNNER_TEMP/jpeg-xt"
+          curl -fsSL --retry 3 https://codeload.github.com/thorfdbg/libjpeg/tar.gz/c719010a26ce0c666e98b2acf924ad5fc24b4f5d -o "$RUNNER_TEMP/jpeg-xt.tar.gz"
+          echo "62e8c8b1898a7e9195c90b673e6db0090b474372b4e7f485e471f37a08852e18  $RUNNER_TEMP/jpeg-xt.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/jpeg-xt.tar.gz" --strip-components=1 -C "$RUNNER_TEMP/jpeg-xt"
+          (cd "$RUNNER_TEMP/jpeg-xt" && ./configure && make -j2)
+          DICOS_JPEG_XT="$RUNNER_TEMP/jpeg-xt/jpeg" cargo test --locked -p dicos --features jpeg-extended --test jpeg_legacy --test jpeg_sampling --test jpeg_hierarchy_variants
+
+      - name: DICOM interop against public images
+        run: |
+          python3 -m pip install --no-deps --target "$RUNNER_TEMP/fixtures" pydicom==2.4.4 pydicom-data==1.0.0
+          for file in parametric_map_float parametric_map_double_float; do
+            curl -fsSL --retry 3 "https://raw.githubusercontent.com/pydicom/pydicom-data/abc42b90985fb6cf385aa4af766d2c9c94a257a4/data_store/data/$file.dcm" -o "$RUNNER_TEMP/fixtures/data_store/data/$file.dcm"
+          done
+          mkdir -p "$RUNNER_TEMP/fixtures/libjpeg"
+          curl -fsSL --retry 3 "https://raw.githubusercontent.com/libjpeg-turbo/libjpeg-turbo/3.1.3/testimages/testimgari.jpg" -o "$RUNNER_TEMP/fixtures/libjpeg/testimgari.jpg"
+          for file in mozilla/jpg-progressive.jpg progressive3.jpg; do
+            curl -fsSL --retry 3 "https://raw.githubusercontent.com/image-rs/jpeg-decoder/eb2d7c0f6a2d0298aba7a7f8b9ca1440353e8f8c/tests/reftest/images/$file" -o "$RUNNER_TEMP/fixtures/libjpeg/${file##*/}"
+          done
+          echo "4672c7f08864cd0a8c73a4fa4b66ca32b635d38464551c1ecf06564ae8c89b38  $RUNNER_TEMP/fixtures/libjpeg/testimgari.jpg" | sha256sum -c -
+          echo "1cbff16cd9651840f660914eb8cd0cb29d248cf113081d75bd4476b4d18a5460  $RUNNER_TEMP/fixtures/libjpeg/jpg-progressive.jpg" | sha256sum -c -
+          echo "d19ebc7245629cc1e55cd0876fe671bde324893e73a75f3c467b8b4991214837  $RUNNER_TEMP/fixtures/libjpeg/progressive3.jpg" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/fixtures/icc"
+          curl -fsSL --retry 3 "https://registry.color.org/rgb-registry/profiles/sRGB_v4_ICC_preference.icc" -o "$RUNNER_TEMP/fixtures/icc/sRGB_v4_ICC_preference.icc"
+          echo "83174717332326ddc198d9df188a4daec27b8979ba152cebbfc470c793d0bb11  $RUNNER_TEMP/fixtures/icc/sRGB_v4_ICC_preference.icc" | sha256sum -c -
+          curl -fsSL --retry 3 "https://raw.githubusercontent.com/saucecontrol/Compact-ICC-Profiles/bdd84663061bc4ae95ca70decff54f581e27f702/profiles/DisplayP3-v4.icc" -o "$RUNNER_TEMP/fixtures/icc/DisplayP3-v4.icc"
+          echo "cb51de38e482ee974c0c76b9689e16aad04bad16e226fed2f30c842d15ff3a3d  $RUNNER_TEMP/fixtures/icc/DisplayP3-v4.icc" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/fixtures/gdcm"
+          for file in D_CLUNIE_CT1_JLSL D_CLUNIE_CT1_JLSN GE_RHAPSODE-16-MONO2-JPEG-Fragments \
+              SIEMENS_GBS_III-16-ACR_NEMA_1-ULis2Bytes PHILIPS_Brilliance_ExtraBytesInOverlay \
+              HardcopyColor_YBR_RCT_J2K_PC1 TOSHIBA_J2K_SIZ0_PixRep1 TOSHIBA_J2K_SIZ1_PixRep0 \
+              DCMTK_JPEGExt_12Bits KODAK_CompressedIcon FUJI-ffff-MONO1-J2K JPEGDefinedLengthSequenceOfFragments \
+              GE_CT_With_Private_compressed-icon MR_GE_with_Private_Compressed_Icon_0009_1110 Bug_Siemens_PrivateIconNoItem; do
+            curl -fsSL --retry 3 "https://raw.githubusercontent.com/malaterre/GDCMData/9b38ac7a8baee4e943505ab3c56fb7d19d54754f/$file.dcm" -o "$RUNNER_TEMP/fixtures/gdcm/$file.dcm"
+          done
+          mkdir -p "$RUNNER_TEMP/fixtures/jxl"
+          for file in grayscale grayscale_jpeg delta_palette bicycles bike animation_spline alpha_triangles spot cmyk_layers; do
+            curl -fsSL --retry 3 "https://raw.githubusercontent.com/libjxl/conformance/b1d0f990b03e57bf6d137c365cd5dc8b470b9191/testcases/$file/input.jxl" -o "$RUNNER_TEMP/fixtures/jxl/$file.jxl"
+          done
+          while read -r file sha; do
+            curl -fsSL --retry 3 "https://storage.googleapis.com/jxl-conformance/objects/$sha" -o "$RUNNER_TEMP/fixtures/jxl/$file.npy"
+            echo "$sha  $RUNNER_TEMP/fixtures/jxl/$file.npy" | sha256sum -c -
+          done <<'JXL_REFERENCES'
+          alpha_triangles 1d8471e3b7f0768f408b5e5bf5fee0de49ad6886d846712b1aaa702379722e2b
+          animation_spline a571c5cbba58affeeb43c44c13f81e2b1962727eb9d4e017e4f25d95c7388f10
+          spot 82de72e756db992792b8e3eb5eac5194ef83e9ab4dc03e846492fbedde7b58da
+          cmyk_layers a01913d4e4b1a89bd96e5de82a5dfb9925c7827ee6380ad60c0b1c4becb53880
+          JXL_REFERENCES
+          for ext in jpg jxl; do
+            curl -fsSL --retry 3 "https://raw.githubusercontent.com/libjxl/testdata/73695d303670c90e4d506ea89d9901b081385089/jxl/jpeg_reconstruction/1x1_exif_xmp.$ext" -o "$RUNNER_TEMP/fixtures/jxl/1x1_exif_xmp.$ext"
+          done
+          for file in flower.png.im_q85_{420_progr,420_R13B,422,440,444,gray,rgb} flower_small.q85_420_{non_interleaved,partially_interleaved}; do
+            base="$RUNNER_TEMP/fixtures/jxl/$file"
+            curl -fsSL --retry 3 "https://raw.githubusercontent.com/libjxl/testdata/73695d303670c90e4d506ea89d9901b081385089/jxl/flower/$file.jpg" -o "$base.jpg"
+            cjxl "$base.jpg" "$base.jxl" --lossless_jpeg=1
+          done
+          mkdir -p "$RUNNER_TEMP/fixtures/openjpeg"
+          for file in input/conformance/g{1,2,3,4}_colr.j2c input/conformance/e1_colr.j2c \
+            input/nonregression/htj2k/{Bretagne1_ht.j2k,Bretagne1_ht_lossy.j2k,byte_causal.jhc} \
+            input/conformance/p0_03.j2k input/conformance/p0_15.j2k input/conformance/file{1..9}.jp2 \
+            input/conformance/{a1_mono,b2_mono,c1_mono,c2_mono,a4_colr,e2_colr}.j2c \
+            input/conformance/{p0_06,p1_07}.j2k baseline/conformance/c1p1_07_{0,1}.pgx \
+            baseline/conformance/c1p0_06_{0,1,2,3}.pgx baseline/nonregression/opj_c1p0_06_{0,1,2,3}.pgx \
+            baseline/conformance/{g2_colr.ppm,e1_colr.ppm,c1p0_03_0.pgx}; do
+            curl -fsSL --retry 3 "https://raw.githubusercontent.com/uclouvain/openjpeg-data/39524bd3a601d90ed8e0177559400d23945f96a9/$file" -o "$RUNNER_TEMP/fixtures/openjpeg/${file##*/}"
+          done
+          opj_decompress -i "$RUNNER_TEMP/fixtures/openjpeg/Bretagne1_ht_lossy.j2k" -o "$RUNNER_TEMP/fixtures/openjpeg/Bretagne1_ht_lossy.ppm"
+          mkdir -p "$RUNNER_TEMP/fixtures/pillow"
+          for file in 00r1_graya_la.jp2 rgb_trns_ycbc.jp2 icc_profile_big.jpg icc-after-SOF.jpg pil_sample_cmyk.jpg; do
+            curl -fsSL --retry 3 "https://raw.githubusercontent.com/python-pillow/Pillow/97c0da75f1807971ba90b17e032fc0678d202b23/Tests/images/$file" -o "$RUNNER_TEMP/fixtures/pillow/$file"
+          done
+          mkdir -p "$RUNNER_TEMP/fixtures/charls"
+          for file in conformance/test8.ppm conformance/test16.pgm \
+            conformance/test8r.pgm conformance/test8gr4.pgm conformance/test8bs2.pgm \
+            conformance/t8sse0.jls conformance/t8sse3.jls \
+            conformance/t8nde0.jls conformance/t8nde3.jls \
+            conformance/t8c1e0.jls conformance/t8c1e3.jls conformance/t8c2e0.jls conformance/t8c2e3.jls \
+            test8_ilv_none_rm_7.jls test8_ilv_line_rm_7.jls test8_ilv_sample_rm_7.jls \
+            test8_ilv_sample_rm_300.jls test16_rm_5.jls \
+            banny.ppm banny-hp1.jls banny-hp2.jls banny-hp3.jls; do
+            curl -fsSL --retry 3 "https://raw.githubusercontent.com/team-charls/charls/71019a64997c74654b2f5f6100a5ebb4ae270c69/test/data/$file" -o "$RUNNER_TEMP/fixtures/charls/${file##*/}"
+          done
+          PYDICOM_FIXTURES="$RUNNER_TEMP/fixtures" \
+            cargo test --release -p dicos --features all-codecs,jpeg-xl-encode --test pydicom --test jxl --test jxl_encode -- --ignored
+
+      - name: HTJ2K progressive encoder interoperability
+        run: |
+          DICOS_INTEROP=1 cargo test --locked -p dicos --features htj2k,jpeg2k --test htj2k
+          DICOS_INTEROP=1 cargo test --locked -p pure_jpeg2k --features htj2k --test htwide
 
       # jpeg2k: both directions. With libopenjp2-tools present, DICOS_INTEROP=1
       # runs decode_openjpeg_fixtures (checked-in .j2k) AND the encode round-trip
       # through opj_decompress.
       - name: jpeg2k interop (decode + encode via opj_decompress)
-        run: DICOS_INTEROP=1 cargo test -p pure_jpeg2k --test interop -- --nocapture
+        run: DICOS_INTEROP=1 cargo test -p pure_jpeg2k --test interop --test wide -- --nocapture
 
       # jpegli: DECODE DIRECTION ONLY. The encode round-trip (encode_roundtrip_via_djpeg)
       # needs djpeg from libjpeg-turbo >= 3.0 for JPEG-lossless; ubuntu ships
@@ -118,6 +230,20 @@ jobs:
       # and needs no external tool.
       - name: jpegli interop (fixture decode only; encode needs libjpeg-turbo >= 3.0)
         run: cargo test -p pure_jpegli --test interop -- --nocapture
+
+      # Ubuntu's djpeg supports 8-bit Baseline. Install after the lossless tests.
+      - name: Verify JPEG Baseline RGB output with djpeg
+        run: |
+          sudo apt-get install -y libjpeg-turbo-progs
+          DICOS_INTEROP=1 cargo test -p dicos --no-default-features --features color-jpeg --test color baseline_direct_rgb_preserves_independent_channels -- --exact
+
+      - name: JPEG-LS Part 2 conformance (ITU-T T.870 Annex I)
+        run: |
+          archive="$RUNNER_TEMP/t870.zip"
+          curl -fsSL --retry 3 'https://www.itu.int/rec/dologin_pub.asp?lang=e&id=T-REC-T.870-200203-I!!SOFT-ZST-E&type=items' -o "$archive"
+          echo "4f2afc5872e389c0a217fa9a5149f6febcbce85baf46ff6b5ed4db609f53696e  $archive" | sha256sum -c -
+          unzip -q "$archive" 'Sofware/*' -d "$RUNNER_TEMP/t870"
+          T870_FIXTURES="$RUNNER_TEMP/t870/Sofware" cargo test --locked --release -p pure_jpegls --test extended_scans --test lifting --test visual --test arithmetic -- --ignored
 
       - name: Install CharLS reference decoder
         run: sudo apt-get install -y libcharls-dev

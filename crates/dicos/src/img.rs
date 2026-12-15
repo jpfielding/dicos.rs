@@ -1,15 +1,40 @@
-/// Row-major grayscale image buffer.
+/// Single-channel image with one sample per pixel.
+pub type GrayImage<T> = Image<T>;
+
+/// RGB triplets in row-major order. Samples retain their original precision.
+pub type RgbImage = Image<[u16; 3]>;
+
+/// RGB triplets with 32 bits per channel.
+pub type RgbImage32 = Image<[u32; 3]>;
+
+/// RGB triplets with 40–64 bits allocated per channel.
+pub type RgbImage64 = Image<[u64; 3]>;
+
+/// Full-range Y, Cb, Cr samples with no chroma subsampling.
+pub type YbrImage<T = u16> = Image<[T; 3]>;
+
+/// Row-major image buffer.
 ///
 /// Stores pixel data in row-major order (left-to-right, top-to-bottom).
 /// Native format is `u16` little-endian for DICOS 16-bit images.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GrayImage<T: Copy> {
+pub struct Image<T: Copy> {
     width: u32,
     height: u32,
     data: Vec<T>,
 }
 
-impl<T: Copy> GrayImage<T> {
+impl<T: Copy> Image<[T; 1]> {
+    pub(crate) fn into_gray(self) -> GrayImage<T> {
+        Image {
+            width: self.width,
+            height: self.height,
+            data: self.data.into_flattened(),
+        }
+    }
+}
+
+impl<T: Copy> Image<T> {
     /// Creates a new image with the given dimensions, filled with the specified value.
     pub fn new(width: u32, height: u32, fill: T) -> Self {
         let len = (width as usize) * (height as usize);
@@ -24,7 +49,7 @@ impl<T: Copy> GrayImage<T> {
     ///
     /// Returns `None` if `data.len() != width * height`.
     pub fn from_data(width: u32, height: u32, data: Vec<T>) -> Option<Self> {
-        let expected = (width as usize) * (height as usize);
+        let expected = (width as usize).checked_mul(height as usize)?;
         if data.len() != expected {
             return None;
         }

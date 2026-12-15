@@ -232,10 +232,10 @@ proptest! {
 }
 
 #[test]
-fn encode_rejects_zero_and_oversize_dims() {
+fn encode_rejects_zero_and_overflowing_dims() {
     let pixels = vec![0u16; 4];
     let mut buf = Vec::new();
     assert!(encode_with_options(&pixels, 0, 2, &EncodeOptions::default(), &mut buf).is_err());
     assert!(encode_with_options(&pixels, 2, 0, &EncodeOptions::default(), &mut buf).is_err());
-    assert!(encode_with_options(&[], 65536, 1, &EncodeOptions::default(), &mut buf).is_err());
+    assert!(encode_with_options(&[], u32::MAX, 2, &EncodeOptions::default(), &mut buf).is_err());
 }

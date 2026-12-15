@@ -1,6 +1,6 @@
 [package]
 name = "pure_jpeg2k"
-description = "Pure-Rust JPEG 2000 Part-1 lossless codec (ITU-T T.800)"
+description = "Pure-Rust JPEG 2000 Part-1 lossless and lossy codec (ITU-T T.800)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -17,12 +17,17 @@ categories = ["compression", "multimedia::images"]
 name = "jpeg2k"
 
 [features]
+htj2k = ["dep:htj2k"]
+icc = ["dep:rusty_icc"]
 default = ["legacy-decode"]
 # Decode v1.0.0 / Go raw-DWT "legacy" codestreams. On by default; with it off,
 # `LegacyPolicy::Auto` behaves as `StandardOnly` and `LegacyOnly` errors.
 legacy-decode = []
 
 [dependencies]
+half = { version = "2.7", default-features = false }
+htj2k = { version = "0.1.1", optional = true, default-features = false }
+rusty_icc = { workspace = true, optional = true }
 thiserror.workspace = true
 
 [dev-dependencies]

@@ -4,12 +4,14 @@
 /// - Header byte n >= 0: literal run of (n + 1) bytes follows
 /// - Header byte n < 0 (and n != -128): repeat next byte (-n + 1) times
 /// - Header byte -128: no-op (reserved)
-pub fn encode_packbits(data: &[u8]) -> Vec<u8> {
-    if data.is_empty() {
-        return Vec::new();
-    }
+#[cfg(test)]
+fn encode_packbits(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    encode_row(data, &mut out);
+    out
+}
 
-    let mut out = Vec::with_capacity(data.len());
+pub fn encode_row(data: &[u8], out: &mut Vec<u8>) {
     let mut i = 0;
 
     while i < data.len() {
@@ -49,17 +51,24 @@ pub fn encode_packbits(data: &[u8]) -> Vec<u8> {
             i += lit_len;
         }
     }
-
-    out
 }
 
 /// Decode PackBits compressed data.
 ///
 /// `expected_len` is the expected decompressed size. If nonzero, decoding
 /// stops once that many bytes have been produced.
-pub fn decode_packbits(data: &[u8], expected_len: usize) -> Result<Vec<u8>, PackBitsError> {
+#[cfg(test)]
+fn decode_packbits(data: &[u8], expected_len: usize) -> Result<Vec<u8>, PackBitsError> {
+    decode_segment(data, expected_len, 0)
+}
+
+pub(crate) fn decode_segment(
+    data: &[u8],
+    expected_len: usize,
+    row_width: usize,
+) -> Result<Vec<u8>, PackBitsError> {
     let mut out = if expected_len > 0 {
-        Vec::with_capacity(expected_len)
+        Vec::with_capacity(expected_len.min(data.len().saturating_mul(64)))
     } else {
         Vec::new()
     };
@@ -80,9 +89,12 @@ pub fn decode_packbits(data: &[u8], expected_len: usize) -> Result<Vec<u8>, Pack
             continue;
         }
 
+        let count = usize::from(n.unsigned_abs()) + 1;
+        if row_width != 0 && count > row_width - out.len() % row_width {
+            return Err(PackBitsError::RowOverflow);
+        }
         if n >= 0 {
             // Literal run: read (n + 1) bytes
-            let count = (n as usize) + 1;
             if i + count > data.len() {
                 return Err(PackBitsError::TruncatedLiteral {
                     offset: i,
@@ -94,7 +106,6 @@ pub fn decode_packbits(data: &[u8], expected_len: usize) -> Result<Vec<u8>, Pack
             i += count;
         } else {
             // Replicate run: repeat next byte (-n + 1) times
-            let count = (-n as usize) + 1;
             if i >= data.len() {
                 return Err(PackBitsError::TruncatedRun { offset: i });
             }
@@ -104,12 +115,19 @@ pub fn decode_packbits(data: &[u8], expected_len: usize) -> Result<Vec<u8>, Pack
         }
     }
 
+    if row_width != 0 && !matches!(&data[i..], [] | [0]) {
+        return Err(PackBitsError::TrailingData);
+    }
     Ok(out)
 }
 
 /// Errors from PackBits decoding.
 #[derive(Debug, thiserror::Error)]
 pub enum PackBitsError {
+    #[error("RLE run crosses a row boundary")]
+    RowOverflow,
+    #[error("unexpected trailing bytes after RLE segment")]
+    TrailingData,
     #[error("compressed data truncated in literal run at offset {offset}: need {count} bytes, have {remaining}")]
     TruncatedLiteral {
         offset: usize,
@@ -238,7 +256,7 @@ mod tests {
                 let mut v = Vec::new();
                 for i in 0..20u8 {
                     if i % 2 == 0 {
-                        v.extend(std::iter::repeat(i).take(10));
+                        v.extend(std::iter::repeat_n(i, 10));
                     } else {
                         v.extend((0..10).map(|j| i.wrapping_mul(10).wrapping_add(j)));
                     }

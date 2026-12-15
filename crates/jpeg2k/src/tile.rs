@@ -1,25 +1,21 @@
-//! Conformant T.800 tile-component pipeline (Workstream 1 step 8).
+//! T.800 tile-component pipeline.
 //!
-//! Encodes/decodes a single tile-component through the full lossless pipeline:
-//! reversible 5/3 DWT ⇄ resolution/band/code-block geometry ⇄ EBCOT tier-1 ⇄
-//! LRCP tier-2 packets. For our profile (1 tile, 1 component, 1 layer, 1
-//! precinct per band, LRCP progression) the packet order is simply resolution
-//! `r` ascending, one packet per resolution covering that resolution's bands.
+//! LRCP and RLCP differ in the order of layers and resolutions. Each component
+//! has independent code-block and tag-tree state, per precinct and band.
 //!
 //! `Mb` (the maximum number of magnitude bit-planes for a band, `Mb = εb + G −
 //! 1`) is supplied per band by the `mb_for(kind, level)` closure, where `level`
 //! is the band's *decomposition level* (`NL` for the LL band, `NL..=1` for the
 //! detail bands) — the same key the QCD marker uses to order its step sizes.
-//! Step 9 (codestream) will pass a closure computed from the parsed `QcdMarker`;
-//! the tests here use a constant.
-//!
-//! This module is not yet wired into the public `encode`/`decode` (still the
-//! frozen `legacy` path) — that is Workstream 1 step 9.
+
+use std::collections::BTreeMap;
+use std::ops::ControlFlow;
 
 use crate::dwt;
-use crate::ebcot::{decode_code_block, encode_code_block, CodedBlock};
+use crate::ebcot::{decode_code_block_with, encode_code_block, BlockInput, CodedBlock};
 use crate::error::CodecError;
-use crate::geometry::{build_geometry, Band, BandKind, CodeBlockGeom, TileGeometry};
+use crate::geometry::{tile_geometry, Band, BandKind, CodeBlockGeom, Rect};
+use crate::markers::{CodMarker, ProgressionOrder, CODING_STYLE_EPH, CODING_STYLE_SOP};
 use crate::packet::{read_packet, write_packet, PrecinctState};
 
 /// Maximum tile area (samples) we will allocate for, guarding against hostile
@@ -53,45 +49,67 @@ fn checked_area(w: u32, h: u32) -> Result<usize, CodecError> {
     Ok(n)
 }
 
-/// Reject geometries that span more than one precinct per resolution.
-///
-/// The tier-2 pipeline emits exactly one packet per resolution and holds one
-/// [`PrecinctState`] per band, so it only handles the single-precinct case
-/// (every realistic tile with the default PPx=PPy=15 precinct exponent). A
-/// dimension large enough to cross the 2^15 precinct span (e.g. > 32768 in a
-/// resolution) would be silently mispacked; reject it loudly instead, matching
-/// the crate's "legal-but-unsupported is rejected" contract.
-fn ensure_single_precinct(geom: &TileGeometry) -> Result<(), CodecError> {
-    for res in &geom.resolutions {
-        if res.num_precincts_w as u64 * res.num_precincts_h as u64 > 1 {
-            return Err(CodecError::Unsupported(
-                "multi-precinct images not supported".into(),
-            ));
-        }
-    }
-    Ok(())
-}
-
 /// Gather a code-block's coefficients out of the packed Mallat tile buffer.
 ///
 /// The block rectangle is band-native; its physical position in the full tile
 /// buffer is `band.placement + cb.rect.(x0, y0)`, indexed at the full tile
 /// `stride`.
-fn gather(buf: &[i32], stride: usize, band: &Band, cb: &CodeBlockGeom) -> Vec<i32> {
+fn gather<T: dwt::Coefficient>(
+    buf: &Plane<T>,
+    stride: usize,
+    band: &Band,
+    cb: &CodeBlockGeom,
+    quantization: (u32, f32),
+    mask: &[bool],
+    shift: u8,
+) -> Result<Vec<i128>, CodecError> {
+    let (mb, step) = quantization;
     let bw = cb.rect.width() as usize;
     let bh = cb.rect.height() as usize;
     let x_off = band.placement.x_off as usize + cb.rect.x0 as usize;
     let y_off = band.placement.y_off as usize + cb.rect.y0 as usize;
-    let mut v = vec![0i32; bw * bh];
+    let mut v = vec![0i128; bw * bh];
     for yy in 0..bh {
         let src = (y_off + yy) * stride + x_off;
-        v[yy * bw..yy * bw + bw].copy_from_slice(&buf[src..src + bw]);
+        let row = &mut v[yy * bw..yy * bw + bw];
+        match buf {
+            Plane::Integer(samples) => {
+                for (dst, &value) in row.iter_mut().zip(&samples[src..src + bw]) {
+                    *dst = i128::from(value.into());
+                }
+            }
+            Plane::Float(samples) => {
+                // T.800 E.1 dead-zone quantizer truncates toward zero.
+                for (dst, &value) in row.iter_mut().zip(&samples[src..src + bw]) {
+                    *dst = (value / step) as i128;
+                }
+            }
+        }
+        // Check the unscaled width too. A background coefficient with
+        // an extra bit could otherwise be mistaken for a selected one.
+        if row.iter().any(|v| v.unsigned_abs() >= (1u128 << mb)) {
+            if mb == 37 {
+                return Err(CodecError::CoefficientOverflow);
+            }
+            return Err(CodecError::InvalidData(format!(
+                "coefficient exceeds Mb {mb} (band {:?})",
+                band.kind
+            )));
+        }
+        if !mask.is_empty() {
+            for (value, &selected) in row.iter_mut().zip(&mask[src..src + bw]) {
+                if selected {
+                    // Mb and the encoder's shift are each at most 37.
+                    *value <<= shift;
+                }
+            }
+        }
     }
-    v
+    Ok(v)
 }
 
 /// Scatter a code-block's decoded coefficients back into the Mallat buffer.
-fn scatter(buf: &mut [i32], stride: usize, band: &Band, cb: &CodeBlockGeom, coeffs: &[i32]) {
+fn scatter<T: Copy>(buf: &mut [T], stride: usize, band: &Band, cb: &CodeBlockGeom, coeffs: &[T]) {
     let bw = cb.rect.width() as usize;
     let bh = cb.rect.height() as usize;
     let x_off = band.placement.x_off as usize + cb.rect.x0 as usize;
@@ -102,11 +120,7 @@ fn scatter(buf: &mut [i32], stride: usize, band: &Band, cb: &CodeBlockGeom, coef
     }
 }
 
-/// Encode one tile-component (`w × h` samples, row-major) to a concatenation of
-/// LRCP packets.
-///
-/// `mb_for(kind, level)` supplies `Mb` per band. An `Err` is returned if any
-/// code-block needs more magnitude bit-planes than its band's `Mb` allows.
+#[cfg(test)]
 pub fn encode_tile(
     component: &[i32],
     w: u32,
@@ -116,70 +130,378 @@ pub fn encode_tile(
     ycb: u8,
     mb_for: impl Fn(BandKind, u8) -> u32,
 ) -> Result<Vec<u8>, CodecError> {
-    let n = checked_area(w, h)?;
-    if component.len() != n {
-        return Err(CodecError::DimensionMismatch {
-            expected: n,
-            actual: component.len(),
-        });
+    let cod = crate::markers::build_cod(num_levels, xcb, ycb);
+    encode_components(
+        vec![Plane::Integer(component.to_vec())],
+        Rect::origin(w, h),
+        &cod,
+        &[full_resolution(&cod)],
+        &crate::Jpeg2kOptions::default(),
+        None,
+        |_, k, l| (mb_for(k, l), 1.0),
+    )
+    .map(|v| v.0)
+}
+
+pub(crate) struct TileStyle<'a> {
+    pub cod: &'a CodMarker,
+    pub kernel: Option<&'a crate::codestream::atk::Kernel>,
+    pub reversible: bool,
+    pub step: (u8, u8),
+    pub roi: u8,
+}
+
+#[cfg(test)]
+fn full_resolution(cod: &CodMarker) -> TileStyle<'_> {
+    TileStyle {
+        cod,
+        kernel: None,
+        reversible: cod.transform == crate::markers::TransformType::Reversible53,
+        step: (1, 1),
+        roi: 0,
     }
-    let stride = w as usize;
+}
 
-    let geom = build_geometry(w, h, num_levels, xcb, ycb);
-    ensure_single_precinct(&geom)?;
+/// Visit (resolution, component, precinct, layer) in wire order. Position
+/// progressions merge resolution grids without allocating a full packet list.
+fn visit_packets(
+    tile: Rect,
+    geom: &[Vec<crate::geometry::PrecinctGrid>],
+    styles: &[TileStyle],
+    progression: ProgressionOrder,
+    layers: u16,
+    changes: &[crate::ProgressionChange],
+    mut visit: impl FnMut(usize, usize, u32, usize) -> Result<ControlFlow<()>, CodecError>,
+) -> Result<(), CodecError> {
+    use std::cmp::Reverse;
+    use ProgressionOrder::*;
+    let default = [crate::ProgressionChange {
+        resolutions: 0..33,
+        components: 0..geom.len() as u16,
+        layer_end: layers,
+        order: progression,
+    }];
+    let changes = if changes.is_empty() {
+        &default[..]
+    } else {
+        changes
+    };
+    // Each progression starts at layer zero and includes every precinct
+    // for its (component,resolution) pairs. One high-water mark per pair
+    // therefore suffices to skip all earlier packets, even with overlap.
+    let mut covered = vec![[0usize; 33]; geom.len()];
+    let mut remaining = geom.iter().flatten().filter(|g| g.count > 0).count();
+    for change in changes {
+        if remaining == 0 {
+            break;
+        }
+        let end = usize::from(change.layer_end.min(layers));
+        let mut active = Vec::new();
+        for c in
+            usize::from(change.components.start)..usize::from(change.components.end).min(geom.len())
+        {
+            for r in usize::from(change.resolutions.start)
+                ..usize::from(change.resolutions.end).min(geom[c].len())
+            {
+                if geom[c][r].count > 0 && covered[c][r] < end {
+                    active.push((c, r, covered[c][r]));
+                    covered[c][r] = end;
+                    if end == usize::from(layers) {
+                        remaining -= 1;
+                    }
+                }
+            }
+        }
+        match change.order {
+            Lrcp | Rlcp => {
+                // Merge only active grids, ordered by layer then resolution
+                // (or vice versa), then component and precinct.
+                let key = |c, r, l| {
+                    Reverse(if change.order == Lrcp {
+                        (l, r, c)
+                    } else {
+                        (r, l, c)
+                    })
+                };
+                let mut queue = std::collections::BinaryHeap::new();
+                for (c, r, start) in active {
+                    queue.push(key(c, r, start));
+                }
+                while let Some(Reverse((a, b, c))) = queue.pop() {
+                    let (l, r) = if change.order == Lrcp { (a, b) } else { (b, a) };
+                    for p in 0..geom[c][r].count {
+                        if visit(r, c, p, l)?.is_break() {
+                            return Ok(());
+                        }
+                    }
+                    if l + 1 < end {
+                        queue.push(key(c, r, l + 1));
+                    }
+                }
+            }
+            Rpcl | Pcrl | Cprl => {
+                let key = |c: usize, r: usize, p: u32, start| {
+                    let outer = match change.order {
+                        Rpcl => r,
+                        Cprl => c,
+                        _ => 0,
+                    };
+                    let levels = (geom[c].len() - 1) as u8;
+                    Reverse((
+                        outer,
+                        geom[c][r].position(p, levels, tile, styles[c].step),
+                        c,
+                        r,
+                        p,
+                        start,
+                    ))
+                };
+                let mut queue = std::collections::BinaryHeap::new();
+                for (c, r, start) in active {
+                    queue.push(key(c, r, 0, start));
+                }
+                while let Some(Reverse((_, _, c, r, p, start))) = queue.pop() {
+                    for l in start..end {
+                        if visit(r, c, p, l)?.is_break() {
+                            return Ok(());
+                        }
+                    }
+                    if p + 1 < geom[c][r].count {
+                        queue.push(key(c, r, p + 1, start));
+                    }
+                }
+            }
+        }
+    }
+    if remaining != 0 {
+        return Err(CodecError::InvalidData(
+            "POC does not cover all packet layers".into(),
+        ));
+    }
+    Ok(())
+}
 
-    // Forward DWT into a packed Mallat buffer.
-    let mut buf = component.to_vec();
-    dwt::forward_multi_level_conformant(&mut buf, stride, h as usize, num_levels as usize);
+/// Convert image-relative rectangles to a tile-component mask. Sampling
+/// rounds absolute endpoints only after adding the reference-grid origin.
+fn region_mask(
+    options: &crate::Jpeg2kOptions,
+    c: usize,
+    rect: Rect,
+    style: &TileStyle,
+) -> Vec<bool> {
+    let mut mask = Vec::new();
+    if style.roi == 0 || rect.is_empty() {
+        return mask;
+    }
+    let (ox, oy) = options.image_origin;
+    let stride = rect.width() as usize;
+    for region in &options.regions_of_interest {
+        if region
+            .component
+            .is_some_and(|index| usize::from(index) != c)
+        {
+            continue;
+        }
+        let area = Rect {
+            x0: ox + region.x.start,
+            x1: ox + region.x.end,
+            y0: oy + region.y.start,
+            y1: oy + region.y.end,
+        }
+        .sampled(style.step);
+        let x0 = area.x0.max(rect.x0);
+        let x1 = area.x1.min(rect.x1);
+        if x1 <= x0 {
+            continue;
+        }
+        for y in area.y0.max(rect.y0)..area.y1.min(rect.y1) {
+            if mask.is_empty() {
+                mask.resize(rect.area() as usize, false);
+            }
+            let row = (y - rect.y0) as usize * stride;
+            mask[row + (x0 - rect.x0) as usize..row + (x1 - rect.x0) as usize].fill(true);
+        }
+    }
+    if !mask.is_empty() {
+        synthesis_mask(&mut mask, rect, style, style.cod.decomp_levels);
+    }
+    mask
+}
+
+/// Encode each code-block once and emit its contributions in packet order.
+pub fn encode_components<T: dwt::Coefficient>(
+    mut planes: Vec<Plane<T>>,
+    tile: Rect,
+    cod: &CodMarker,
+    styles: &[TileStyle],
+    options: &crate::Jpeg2kOptions,
+    mut packed: Option<&mut crate::packed::Writer>,
+    quantization: impl Fn(usize, BandKind, u8) -> (u32, f32),
+) -> Result<(Vec<u8>, Vec<usize>), CodecError> {
+    checked_area(tile.width(), tile.height())?;
+    let mut geom = Vec::with_capacity(styles.len());
+    let mut masks = Vec::with_capacity(styles.len());
+    for (c, (buf, style)) in planes.iter().zip(styles).enumerate() {
+        let rect = tile.sampled(style.step);
+        let n = rect.area() as usize;
+        let len = match buf {
+            Plane::Integer(v) => v.len(),
+            Plane::Float(v) => v.len(),
+        };
+        if len != n {
+            return Err(CodecError::DimensionMismatch {
+                expected: n,
+                actual: len,
+            });
+        }
+        geom.push(tile_geometry(rect, style.cod));
+        masks.push(region_mask(options, c, rect, style));
+    }
+    if cod.mct == 1 {
+        match planes.as_mut_slice() {
+            [Plane::Integer(r), Plane::Integer(g), Plane::Integer(b), ..] => {
+                crate::rct::forward_rct_in_place(r, g, b)
+            }
+            [Plane::Float(r), Plane::Float(g), Plane::Float(b), ..] => {
+                crate::rct::forward_ict_in_place(r, g, b)
+            }
+            _ => {
+                return Err(CodecError::InvalidData(
+                    "MCT requires three matching transforms".into(),
+                ))
+            }
+        }
+    }
+    for (plane, style) in planes.iter_mut().zip(styles) {
+        let rect = tile.sampled(style.step);
+        if rect.area() == 0 {
+            continue;
+        }
+        if let Some(kernel) = style.kernel {
+            kernel.spatial(plane, rect, style.cod.decomp_levels, false)?;
+            continue;
+        }
+        match plane {
+            Plane::Integer(buf) => dwt::transform_53(buf, rect, style.cod.decomp_levels, false),
+            Plane::Float(buf) => dwt::forward_97(buf, rect, style.cod.decomp_levels),
+        }
+    }
 
     let mut out = Vec::new();
 
-    for res in &geom.resolutions {
-        let level = decomposition_level(res.r, num_levels);
-        let bands: Vec<Band> = res.bands.clone();
-        let mut states: Vec<PrecinctState> = bands
-            .iter()
-            .map(|b| PrecinctState::new(b.cb_grid_w, b.cb_grid_h))
-            .collect();
-        let mut mbs: Vec<u32> = Vec::with_capacity(bands.len());
-        let mut all_blocks: Vec<Vec<Option<CodedBlock>>> = Vec::with_capacity(bands.len());
-
-        for band in &bands {
-            let mb = mb_for(band.kind, level);
-            mbs.push(mb);
-            let mut blocks: Vec<Option<CodedBlock>> = Vec::with_capacity(band.cbs.len());
-            for cb in &band.cbs {
-                let bw = cb.rect.width() as usize;
-                let bh = cb.rect.height() as usize;
-                let coeffs = gather(&buf, stride, band, cb);
-                let coded = encode_code_block(&coeffs, bw, bh, band.kind);
-                // `mb` is caller-supplied (from QCD at step 9), so a too-small
-                // Mb is a runtime error, not an internal invariant — no
-                // debug_assert here, which would mask the clean Err in tests.
-                if coded.num_bitplanes > mb {
-                    return Err(CodecError::InvalidData(format!(
-                        "code-block needs {} bit-planes but Mb is {mb} (band {:?})",
-                        coded.num_bitplanes, band.kind
-                    )));
-                }
-                blocks.push(if coded.num_bitplanes == 0 {
-                    None
-                } else {
-                    Some(coded)
-                });
+    let split = options.high_throughput
+        && cod.progression == ProgressionOrder::Rpcl
+        && options.progression_changes.is_empty()
+        && packed.is_none();
+    let mut boundaries = Vec::new();
+    let mut last_resolution = None;
+    let mut sequence = 0u16;
+    let mut pending = std::collections::HashMap::new();
+    visit_packets(
+        tile,
+        &geom,
+        styles,
+        cod.progression,
+        cod.num_layers,
+        &options.progression_changes,
+        |r, c, p, layer| {
+            if split && last_resolution.replace(r) != Some(r) {
+                boundaries.push(out.len());
             }
-            all_blocks.push(blocks);
-        }
+            let res = &geom[c][r];
+            let buf = &planes[c];
+            let stride = tile.sampled(styles[c].step).width() as usize;
+            let level = decomposition_level(res.r, styles[c].cod.decomp_levels);
+            if cod.scod & CODING_STYLE_SOP != 0 {
+                out.extend_from_slice(&[0xff, 0x91, 0, 4]);
+                out.extend_from_slice(&sequence.to_be_bytes());
+                sequence = sequence.wrapping_add(1);
+            }
+            let key = (r, c, p);
+            let (bands, mut states, mbs, all_blocks) = if let Some(saved) = pending.remove(&key) {
+                saved
+            } else {
+                let bands = res.bands(p);
+                let states: Vec<PrecinctState> = bands
+                    .iter()
+                    .map(|b| PrecinctState::new(b.cb_grid_w, b.cb_grid_h))
+                    .collect();
+                let mut mbs: Vec<u32> = Vec::with_capacity(bands.len());
+                let mut all_blocks: Vec<Vec<Option<CodedBlock>>> = Vec::with_capacity(bands.len());
 
-        let block_refs: Vec<&[Option<CodedBlock>]> =
-            all_blocks.iter().map(|v| v.as_slice()).collect();
-        write_packet(&mut states, &bands, &block_refs, &mbs, &mut out)?;
-    }
+                for band in &bands {
+                    let (mb, step) = quantization(c, band.kind, level);
+                    mbs.push(mb + u32::from(styles[c].roi));
+                    let mut blocks: Vec<Option<CodedBlock>> = Vec::with_capacity(band.cbs.len());
+                    for cb in &band.cbs {
+                        let bw = cb.rect.width() as usize;
+                        let bh = cb.rect.height() as usize;
+                        let coeffs =
+                            gather(buf, stride, band, cb, (mb, step), &masks[c], styles[c].roi)?;
+                        let mq = || {
+                            encode_code_block(
+                                &coeffs,
+                                bw,
+                                bh,
+                                band.kind,
+                                styles[c].cod.cb_style,
+                                cod.num_layers > 1,
+                            )
+                        };
+                        #[cfg(feature = "htj2k")]
+                        if styles[c].cod.block_coding != crate::markers::BlockCoding::Part1 {
+                            let ht = crate::ht::encode(
+                                &coeffs,
+                                bw,
+                                bh,
+                                mb + u32::from(styles[c].roi),
+                                &options.preview_layers,
+                            );
+                            if styles[c].cod.block_coding != crate::markers::BlockCoding::Mixed {
+                                blocks.push(ht?);
+                                continue;
+                            }
+                            blocks.push(crate::ht::choose_mixed(ht, mq, &options.preview_layers)?);
+                            continue;
+                        }
+                        let coded = mq();
+                        blocks.push(if coded.num_bitplanes == 0 {
+                            None
+                        } else {
+                            Some(coded)
+                        });
+                    }
+                    all_blocks.push(blocks);
+                }
 
-    Ok(out)
+                (bands, states, mbs, all_blocks)
+            };
+            let block_refs: Vec<&[Option<CodedBlock>]> =
+                all_blocks.iter().map(|v| v.as_slice()).collect();
+            write_packet(
+                &mut states,
+                &bands,
+                &block_refs,
+                &mbs,
+                crate::packet::Layer {
+                    index: layer,
+                    previews: &options.preview_layers,
+                    eph: cod.scod & CODING_STYLE_EPH != 0,
+                },
+                packed.as_deref_mut(),
+                &mut out,
+            )?;
+            if layer + 1 < usize::from(cod.num_layers) {
+                pending.insert(key, (bands, states, mbs, all_blocks));
+            }
+            Ok(ControlFlow::Continue(()))
+        },
+    )?;
+    Ok((out, boundaries))
 }
 
-/// Decode a tile-component from a concatenation of LRCP packets.
+/// Decode a tile-component from a concatenation of packets in any progression order.
+#[cfg(test)]
 pub fn decode_tile(
     bitstream: &[u8],
     w: u32,
@@ -189,79 +511,485 @@ pub fn decode_tile(
     ycb: u8,
     mb_for: impl Fn(BandKind, u8) -> u32,
 ) -> Result<Vec<i32>, CodecError> {
-    let n = checked_area(w, h)?;
-    let stride = w as usize;
+    let cod = crate::markers::build_cod(num_levels, xcb, ycb);
+    let mut decoded = decode_subbands(
+        TilePackets {
+            jpt_prefix: false,
+            reduce: 0,
+            max_layers: None,
+            bitstream,
+            packed: None,
+            precincts: None,
+            window: None,
+            changes: &[],
+        },
+        Rect::origin(w, h),
+        &cod,
+        &[full_resolution(&cod)],
+        |_, kind, level| mb_for(kind, level),
+        |_, _, _| unreachable!(),
+    )?;
+    let Plane::Integer(mut buf) = decoded.pop().unwrap() else {
+        unreachable!()
+    };
+    dwt::inverse_multi_level_conformant(&mut buf, w as usize, h as usize, num_levels as usize);
+    Ok(buf)
+}
 
-    let geom = build_geometry(w, h, num_levels, xcb, ycb);
-    ensure_single_precinct(&geom)?;
-    let mut buf = vec![0i32; n];
-    let mut pos = 0usize;
+pub(crate) enum Plane<T> {
+    Integer(Vec<T>),
+    Float(Vec<f32>),
+}
 
-    for res in &geom.resolutions {
-        let level = decomposition_level(res.r, num_levels);
-        let bands: Vec<Band> = res.bands.clone();
-        let mut states: Vec<PrecinctState> = bands
-            .iter()
-            .map(|b| PrecinctState::new(b.cb_grid_w, b.cb_grid_h))
-            .collect();
-        let mbs: Vec<u32> = bands.iter().map(|b| mb_for(b.kind, level)).collect();
+pub(crate) struct PrecinctBin {
+    pub data: Vec<u8>,
+    pub complete: bool,
+}
 
-        if pos > bitstream.len() {
-            return Err(CodecError::InvalidData("tile bitstream truncated".into()));
-        }
-        let (contribs, header_len) = read_packet(&mut states, &bands, &mbs, &bitstream[pos..])?;
-        let mut body_pos = pos
-            .checked_add(header_len)
-            .ok_or_else(|| CodecError::InvalidData("packet offset overflow".into()))?;
+fn synthesis_mask(mask: &mut [bool], rect: Rect, style: &TileStyle, levels: u8) {
+    if let Some(kernel) = style.kernel {
+        kernel.mask(mask, rect, levels);
+    } else {
+        dwt::forward_mask(
+            mask,
+            rect,
+            levels,
+            style.cod.transform == crate::markers::TransformType::Irreversible97,
+        );
+    }
+}
 
-        for (bi, band) in bands.iter().enumerate() {
-            let mb = mbs[bi];
-            for (k, cb) in band.cbs.iter().enumerate() {
-                let bw = cb.rect.width() as usize;
-                let bh = cb.rect.height() as usize;
-                let coeffs = match &contribs[bi][k] {
-                    None => vec![0i32; bw * bh],
-                    Some(c) => {
-                        if c.zero_bitplanes > mb {
-                            return Err(CodecError::InvalidData(format!(
-                                "zero-bit-planes {} exceed Mb {mb}",
-                                c.zero_bitplanes
-                            )));
-                        }
-                        let num_bitplanes = mb - c.zero_bitplanes;
-                        if num_bitplanes == 0 {
-                            return Err(CodecError::InvalidData(
-                                "included block with zero magnitude bit-planes".into(),
-                            ));
-                        }
-                        let max_passes = 3 * num_bitplanes - 2;
-                        if c.num_passes > max_passes {
-                            return Err(CodecError::InvalidData(format!(
-                                "num_passes {} exceeds 3*{num_bitplanes}-2 = {max_passes}",
-                                c.num_passes
-                            )));
-                        }
-                        let end = body_pos.checked_add(c.len).ok_or_else(|| {
-                            CodecError::InvalidData("body offset overflow".into())
-                        })?;
-                        if end > bitstream.len() {
-                            return Err(CodecError::InvalidData(
-                                "code-block body truncated".into(),
-                            ));
-                        }
-                        let data = &bitstream[body_pos..end];
-                        body_pos = end;
-                        decode_code_block(data, bw, bh, band.kind, num_bitplanes, c.num_passes)?
+type PacketKey = (usize, usize, u32);
+
+fn window_mask(rect: Rect, area: Rect, style: &TileStyle, levels: u8) -> Vec<bool> {
+    let area = area.sampled(style.step);
+    let stride = rect.width() as usize;
+    let mut mask = vec![false; rect.area() as usize];
+    for y in area.y0..area.y1 {
+        let start = (y - rect.y0) as usize * stride + (area.x0 - rect.x0) as usize;
+        mask[start..start + area.width() as usize].fill(true);
+    }
+    synthesis_mask(&mut mask, rect, style, levels);
+    mask
+}
+
+// All progression orders visit a component-resolution's precincts in raster
+// order. Its final contributing precinct in the requested layer is a proof
+// that the prefix covers that grid, even with interleaved progression changes.
+fn last_precincts(
+    geom: &[Vec<crate::geometry::PrecinctGrid>],
+    styles: &[TileStyle],
+    output: Rect,
+    window: Option<Rect>,
+    reduce: u8,
+) -> Vec<Vec<Option<u32>>> {
+    geom.iter()
+        .zip(styles)
+        .map(|(grids, style)| {
+            let rect = output.sampled(style.step);
+            let levels = style.cod.decomp_levels - reduce;
+            let mask = window.map(|area| window_mask(rect, area, style, levels));
+            grids
+                .iter()
+                .map(|grid| {
+                    if grid.r > levels {
+                        return None;
                     }
-                };
-                scatter(&mut buf, stride, band, cb, &coeffs);
+                    match &mask {
+                        None => grid.count.checked_sub(1),
+                        Some(mask) => (0..grid.count)
+                            .rev()
+                            .find(|&p| grid.contributes(p, mask, rect.width() as usize)),
+                    }
+                })
+                .collect()
+        })
+        .collect()
+}
+
+// Trace the requested samples through the inverse lifting steps. A precinct
+// just beyond a window can still supply coefficients needed at its edge.
+fn select_precincts<'a>(
+    source: &'a BTreeMap<u64, PrecinctBin>,
+    geom: &[Vec<crate::geometry::PrecinctGrid>],
+    styles: &[TileStyle],
+    output: Rect,
+    window: Option<Rect>,
+    reduce: u8,
+    require_complete: bool,
+) -> Result<BTreeMap<PacketKey, &'a [u8]>, CodecError> {
+    let mut selected = BTreeMap::new();
+    let components = geom.len() as u64;
+    let mut totals = Vec::with_capacity(geom.len());
+    for (c, (grids, style)) in geom.iter().zip(styles).enumerate() {
+        let rect = output.sampled(style.step);
+        let levels = style.cod.decomp_levels - reduce;
+        let stride = rect.width() as usize;
+        let mask = window.map(|area| window_mask(rect, area, style, levels));
+        let mut prior = 0u64;
+        for grid in grids {
+            if grid.r <= levels {
+                for p in 0..grid.count {
+                    if mask
+                        .as_ref()
+                        .is_some_and(|m| !grid.contributes(p, m, stride))
+                    {
+                        continue;
+                    }
+                    // T.808 A.3, after removing the tile index.
+                    let id = (prior + u64::from(p)) * components + c as u64;
+                    let bin = source
+                        .get(&id)
+                        .ok_or_else(|| CodecError::InvalidData("missing JPP precinct".into()))?;
+                    if require_complete && !bin.complete {
+                        return Err(CodecError::InvalidData("incomplete JPP precinct".into()));
+                    }
+                    selected.insert((usize::from(grid.r), c, p), bin.data.as_slice());
+                }
+            }
+            prior += u64::from(grid.count);
+        }
+        totals.push(prior);
+    }
+    if source
+        .keys()
+        .any(|&id| id / components >= totals[(id % components) as usize])
+    {
+        return Err(CodecError::InvalidData("unknown JPP precinct".into()));
+    }
+    Ok(selected)
+}
+
+pub(crate) struct TilePackets<'a> {
+    pub jpt_prefix: bool,
+    pub window: Option<Rect>,
+    pub reduce: u8,
+    pub max_layers: Option<std::num::NonZeroU16>,
+    pub bitstream: &'a [u8],
+    pub packed: Option<crate::packed::Cursor<'a>>,
+    pub precincts: Option<&'a BTreeMap<u64, PrecinctBin>>,
+    pub changes: &'a [crate::ProgressionChange],
+}
+
+/// Tier 2 and tier 1 are common to the integer and floating-point transforms.
+pub fn decode_subbands<'a, T: dwt::Coefficient>(
+    input: TilePackets<'a>,
+    tile: Rect,
+    cod: &CodMarker,
+    styles: &[TileStyle],
+    mb_for: impl Fn(usize, BandKind, u8) -> u32,
+    step_for: impl Fn(usize, BandKind, u8) -> f32,
+) -> Result<Vec<Plane<T>>, CodecError> {
+    checked_area(tile.width(), tile.height())?;
+    let TilePackets {
+        jpt_prefix,
+        reduce,
+        max_layers,
+        bitstream,
+        mut packed,
+        precincts,
+        window,
+        changes,
+    } = input;
+    let geom: Vec<_> = styles
+        .iter()
+        .map(|s| tile_geometry(tile.sampled(s.step), s.cod))
+        .collect();
+    let layers = max_layers.map_or(cod.num_layers, |n| n.get().min(cod.num_layers));
+    let limit = usize::from(layers);
+    // Inline JPP bins are independent. Packed headers share one cursor, so
+    // even skipped packets must advance their tag trees in codestream order.
+    let inline_jpp = precincts.is_some() && packed.is_none();
+    let visit_layers = if inline_jpp { layers } else { cod.num_layers };
+    let nl = usize::from(visit_layers);
+    // A partial tile may end before the final coded layer. Reconstruct at
+    // the quality limit but retain header state for any intervening packets.
+    let finish = if jpt_prefix { limit } else { nl };
+    let output = tile.reduced(reduce.into());
+    let mut bins = precincts
+        .map(|source| {
+            select_precincts(
+                source,
+                &geom,
+                styles,
+                output,
+                window,
+                reduce,
+                layers == cod.num_layers,
+            )
+        })
+        .transpose()?;
+    let inline_keys = bins
+        .as_ref()
+        .filter(|_| inline_jpp && (window.is_some() || reduce != 0))
+        .map(|b| b.keys().copied().collect::<Vec<_>>());
+    let count: u64 = if let Some(keys) = &inline_keys {
+        keys.len() as u64
+    } else {
+        geom.iter().flatten().map(|g| u64::from(g.count)).sum()
+    };
+    let available = if let Some(headers) = &packed {
+        headers.len()
+    } else if let Some(bins) = &bins {
+        bins.values().map(|bytes| bytes.len() as u64).sum()
+    } else {
+        bitstream.len() as u64
+    };
+    if !jpt_prefix && available < count * u64::from(visit_layers) {
+        return Err(CodecError::InvalidData("missing packet headers".into()));
+    }
+    struct Packet<'a> {
+        bands: Vec<Band>,
+        states: Vec<PrecinctState>,
+        mbs: Vec<u32>,
+        blocks: Vec<Vec<Option<BlockInput<'a>>>>,
+    }
+    let mut planes: Vec<_> = styles
+        .iter()
+        .map(|style| {
+            let n = output.sampled(style.step).area() as usize;
+            if style.reversible {
+                Plane::Integer(vec![T::default(); n])
+            } else {
+                Plane::Float(vec![0.; n])
+            }
+        })
+        .collect();
+    // Only retain precincts that have contributed data and need another layer.
+    let mut pending = std::collections::HashMap::new();
+    let mut stream = bitstream;
+    let after_header = |data: &'a [u8]| -> Result<&'a [u8], CodecError> {
+        if cod.scod & CODING_STYLE_EPH == 0 {
+            return Ok(data);
+        }
+        data.strip_prefix(&[0xff, 0x92])
+            .ok_or_else(|| CodecError::InvalidData("missing EPH marker".into()))
+    };
+    let mut visit = |r: usize, component: usize, p: u32, layer: usize| -> Result<(), CodecError> {
+        let grid = &geom[component][r];
+        let num_levels = styles[component].cod.decomp_levels;
+        let level = decomposition_level(grid.r, num_levels);
+        let buf = &mut planes[component];
+        let shift = u32::from(styles[component].roi);
+        let stride = output.sampled(styles[component].step).width() as usize;
+        let consumed = bitstream.len() - stream.len();
+        let key = (r, component, p);
+        let mut absent = &[][..];
+        let (rest, skip_body) = match &mut bins {
+            None => (&mut stream, false),
+            Some(bins) => match bins.get_mut(&key) {
+                Some(bytes) if layer < limit => (bytes, false),
+                _ => (&mut absent, true),
+            },
+        };
+        if cod.scod & CODING_STYLE_SOP != 0 && rest.starts_with(&[0xff, 0x91]) {
+            *rest = rest
+                .strip_prefix(&[0xff, 0x91, 0, 4])
+                .and_then(|b| b.get(2..))
+                .ok_or_else(|| CodecError::InvalidData("invalid SOP marker".into()))?;
+        }
+        let headers = match packed.as_mut() {
+            Some(cursor) => cursor.next(consumed)?,
+            None => &mut *rest,
+        };
+        let empty = headers.first() == Some(&0);
+        if empty {
+            *headers = after_header(&headers[1..])?;
+            if (layer + 1 < nl && layer + 1 != finish) || !pending.contains_key(&key) {
+                return Ok(());
             }
         }
-        pos = body_pos;
+        let mut packet = pending.remove(&key).unwrap_or_else(|| {
+            let bands = grid.bands(p);
+            Packet {
+                states: bands
+                    .iter()
+                    .map(|b| {
+                        let mut state = PrecinctState::new(b.cb_grid_w, b.cb_grid_h);
+                        state.style = styles[component].cod.cb_style;
+                        state.coding = styles[component].cod.block_coding;
+                        state
+                    })
+                    .collect(),
+                mbs: bands
+                    .iter()
+                    .map(|b| mb_for(component, b.kind, level) + shift)
+                    .collect(),
+                blocks: bands
+                    .iter()
+                    .map(|b| (0..b.cbs.len()).map(|_| None).collect())
+                    .collect(),
+                bands,
+            }
+        });
+        if !empty {
+            let (contribs, header) = read_packet(
+                layer as u32,
+                &mut packet.states,
+                &packet.bands,
+                &packet.mbs,
+                headers,
+            )?;
+            *headers = after_header(&headers[header..])?;
+            for (bi, band) in contribs.into_iter().enumerate() {
+                if skip_body {
+                    break;
+                }
+                for (slot, c) in packet.blocks[bi].iter_mut().zip(band) {
+                    let Some(c) = c else { continue };
+                    let data = rest.get(..c.len).ok_or_else(|| {
+                        CodecError::InvalidData("code-block body truncated".into())
+                    })?;
+                    *rest = &rest[c.len..];
+                    // Keep parsing packet headers and checking body lengths.
+                    // Later layers can precede other precincts in wire order.
+                    if layer >= limit || grid.r > num_levels - reduce {
+                        continue;
+                    }
+                    let block = slot.get_or_insert_with(|| BlockInput {
+                        #[cfg(feature = "htj2k")]
+                        ht_mb: c.ht.then_some(packet.mbs[bi]),
+                        style: styles[component].cod.cb_style,
+                        roi: styles[component].roi,
+                        segments: Vec::new(),
+                        planes: packet.mbs[bi].saturating_sub(c.zero_bitplanes),
+                        passes: 0,
+                        bytes: std::borrow::Cow::Borrowed(data),
+                    });
+                    if block.passes != 0 {
+                        block.bytes.to_mut().extend_from_slice(data);
+                    }
+                    #[cfg(feature = "htj2k")]
+                    if !c.ht && block.ht_mb.take().is_some() {
+                        // The first nonempty contribution resolved an
+                        // ambiguous zero-byte prefix to MQ.
+                        block.segments = vec![(block.passes, 0)];
+                    }
+                    if !c.ht && !block.style.starts_segment(block.passes) {
+                        // The first contribution continues the previous layer's last segment.
+                        let (count, len) = block.segments.last_mut().unwrap();
+                        *count += c.segments[0].0;
+                        *len += c.segments[0].1;
+                        block.segments.extend_from_slice(&c.segments[1..]);
+                    } else if block.passes == 0 {
+                        block.segments = c.segments;
+                    } else {
+                        block.segments.extend(c.segments);
+                    }
+                    block.passes += c.num_passes;
+                    if block.planes == 0 || block.passes > 3 * block.planes - 2 {
+                        return Err(CodecError::InvalidData(
+                            "invalid code-block bit-plane or pass count".into(),
+                        ));
+                    }
+                }
+            }
+        }
+        if layer + 1 == finish {
+            for (band, blocks) in packet.bands.iter().zip(&mut packet.blocks) {
+                for (cb, slot) in band.cbs.iter().zip(blocks) {
+                    let Some(block) = slot.take() else { continue };
+                    let w = cb.rect.width() as usize;
+                    let h = cb.rect.height() as usize;
+                    match buf {
+                        Plane::Integer(dst) => {
+                            let coeffs = decode_code_block_with(
+                                &block,
+                                w,
+                                h,
+                                band.kind,
+                                T::MAGNITUDE_BITS,
+                                |v, _| T::from_i64(v),
+                            )?;
+                            scatter(dst, stride, band, cb, &coeffs);
+                        }
+                        Plane::Float(dst) => {
+                            let step = step_for(component, band.kind, level);
+                            let coeffs = decode_code_block_with(
+                                &block,
+                                w,
+                                h,
+                                band.kind,
+                                T::MAGNITUDE_BITS,
+                                |v, half| {
+                                    let doubled = v * 2 + if half { v.signum() } else { 0 };
+                                    doubled as f32 * 0.5 * step
+                                },
+                            )?;
+                            scatter(dst, stride, band, cb, &coeffs);
+                        }
+                    }
+                }
+            }
+        }
+        if layer + 1 < nl {
+            pending.insert(key, packet);
+        }
+        Ok(())
+    };
+    if let Some(keys) = inline_keys {
+        // Independent bins need no global progression walk. Visit only
+        // supplied dependencies, completing one precinct before the next.
+        for (r, c, p) in keys {
+            for layer in 0..nl {
+                visit(r, c, p, layer)?;
+            }
+        }
+    } else {
+        let last = jpt_prefix.then(|| last_precincts(&geom, styles, output, window, reduce));
+        let mut remaining = last
+            .iter()
+            .flatten()
+            .flatten()
+            .filter(|p| p.is_some())
+            .count();
+        visit_packets(
+            tile,
+            &geom,
+            styles,
+            cod.progression,
+            visit_layers,
+            changes,
+            |r, c, p, layer| {
+                if let Some(last) = &last {
+                    if remaining == 0 {
+                        return Ok(ControlFlow::Break(()));
+                    }
+                    if layer + 1 == limit && last[c][r] == Some(p) {
+                        remaining -= 1;
+                    }
+                }
+                visit(r, c, p, layer)?;
+                Ok(if jpt_prefix && remaining == 0 {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                })
+            },
+        )?;
+        if jpt_prefix {
+            if remaining != 0 {
+                return Err(CodecError::InvalidData("incomplete JPT packets".into()));
+            }
+            return Ok(planes);
+        }
     }
-
-    dwt::inverse_multi_level_conformant(&mut buf, stride, h as usize, num_levels as usize);
-    Ok(buf)
+    if let Some(mut cursor) = packed {
+        if !cursor.next(bitstream.len() - stream.len())?.is_empty() {
+            return Err(CodecError::InvalidData(
+                "extra packed packet headers".into(),
+            ));
+        }
+    }
+    if !stream.is_empty()
+        || (layers == cod.num_layers
+            && bins.is_some_and(|b| b.values().any(|data| !data.is_empty())))
+    {
+        return Err(CodecError::InvalidData(
+            "unexpected bytes after tile packets".into(),
+        ));
+    }
+    Ok(planes)
 }
 
 // ---------------------------------------------------------------------------

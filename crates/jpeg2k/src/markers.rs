@@ -11,6 +11,12 @@
 pub const MARKER_SOC: u16 = 0xFF4F;
 /// Image and tile size.
 pub const MARKER_SIZ: u16 = 0xFF51;
+/// Extended capabilities.
+pub const MARKER_CAP: u16 = 0xff50;
+/// Corresponding profile.
+pub const MARKER_CPF: u16 = 0xff59;
+/// Part 2 non-linear point transformation.
+pub const MARKER_NLT: u16 = 0xff76;
 /// Coding style default.
 pub const MARKER_COD: u16 = 0xFF52;
 /// Coding style component.
@@ -95,14 +101,24 @@ pub enum TransformType {
     Irreversible97 = 0,
     /// 5/3 reversible (lossless).
     Reversible53 = 1,
+    /// T.801 A.2.3 index in the main or tile header.
+    Custom(u8),
 }
 
 impl TransformType {
-    pub fn from_byte(b: u8) -> Option<Self> {
+    pub fn from_byte(b: u8) -> Self {
         match b {
-            0 => Some(Self::Irreversible97),
-            1 => Some(Self::Reversible53),
-            _ => None,
+            0 => Self::Irreversible97,
+            1 => Self::Reversible53,
+            index => Self::Custom(index),
+        }
+    }
+
+    pub fn byte(self) -> u8 {
+        match self {
+            Self::Irreversible97 => 0,
+            Self::Reversible53 => 1,
+            Self::Custom(index) => index,
         }
     }
 }
@@ -185,9 +201,19 @@ impl SizMarker {
 // COD marker (ITU-T T.800 A.6.1)
 // ---------------------------------------------------------------------------
 
+/// T.814 A.4, high two bits of the code-block style byte.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum BlockCoding {
+    Part1 = 0,
+    Ht = 0x40,
+    Mixed = 0xc0,
+}
+
 /// Coding style default parameters.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CodMarker {
+    pub block_coding: BlockCoding,
     /// Coding style byte (Scod).
     pub scod: u8,
     /// Progression order.
@@ -203,7 +229,7 @@ pub struct CodMarker {
     /// Code-block height exponent offset (actual exp = value + 2).
     pub cb_height_exp: u8,
     /// Code-block style flags.
-    pub cb_style: u8,
+    pub cb_style: crate::CodeBlockStyle,
     /// Wavelet transform type.
     pub transform: TransformType,
     /// Precinct sizes (if `scod & 0x01`).
@@ -235,6 +261,8 @@ pub struct QcdMarker {
     pub guard_bits: u8,
     /// Quantization step sizes / exponents.
     pub step_sizes: Vec<i16>,
+    /// Eleven-bit mantissas for scalar expounded quantization (style 2).
+    pub mantissas: Vec<u16>,
 }
 
 // ---------------------------------------------------------------------------
@@ -296,6 +324,7 @@ pub fn build_siz(
 /// `cb_style = 0`, reversible 5/3 transform.
 pub fn build_cod(num_decomp_levels: u8, cb_width_exp: u8, cb_height_exp: u8) -> CodMarker {
     CodMarker {
+        block_coding: BlockCoding::Part1,
         scod: 0,
         progression: ProgressionOrder::Lrcp,
         num_layers: 1,
@@ -303,7 +332,7 @@ pub fn build_cod(num_decomp_levels: u8, cb_width_exp: u8, cb_height_exp: u8) -> 
         decomp_levels: num_decomp_levels,
         cb_width_exp: cb_width_exp.saturating_sub(2),
         cb_height_exp: cb_height_exp.saturating_sub(2),
-        cb_style: 0,
+        cb_style: crate::CodeBlockStyle::default(),
         transform: TransformType::Reversible53,
         precinct_sizes: Vec::new(),
     }
@@ -396,14 +425,8 @@ mod tests {
 
     #[test]
     fn transform_type_roundtrip() {
-        assert_eq!(
-            TransformType::from_byte(0),
-            Some(TransformType::Irreversible97)
-        );
-        assert_eq!(
-            TransformType::from_byte(1),
-            Some(TransformType::Reversible53)
-        );
-        assert!(TransformType::from_byte(2).is_none());
+        for b in 0..=255 {
+            assert_eq!(TransformType::from_byte(b).byte(), b);
+        }
     }
 }

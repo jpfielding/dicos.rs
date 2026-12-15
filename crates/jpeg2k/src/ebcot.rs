@@ -1,11 +1,10 @@
 //! EBCOT (Embedded Block Coding with Optimal Truncation) -- ITU-T T.800 Annex D.
 //!
-//! Conformant tier-1 coder for lossless (reversible) code-blocks. A single
+//! Tier-1 coder for quantized or reversible code-blocks. A single
 //! shared [`Tier1`] state machine drives BOTH encoding and decoding: the scan
 //! order, flag grid, and all context-formation logic (zero-coding,
 //! sign-coding, magnitude-refinement) are written exactly once and dispatch to
-//! the MQ arithmetic coder through one `code()` primitive. This kills the
-//! former encoder/decoder duplication that could silently drift out of sync.
+//! the MQ or raw coder through one `code()` primitive.
 //!
 //! Coding is organized in 4-row stripes (Figure D.2). Within a stripe the scan
 //! visits every column left-to-right and, within a column, every row
@@ -21,17 +20,53 @@ use crate::mq::{
     setup_default_contexts, MqDecoder, MqEncoder, MqState, CTX_MR_START, CTX_RUN_LENGTH,
     CTX_SC_START, CTX_UNIFORM, CTX_ZC_START,
 };
+use crate::packet::{PacketBitReader, PacketBitWriter};
+use crate::CodeBlockStyle;
 
 // ---------------------------------------------------------------------------
 // Public API
 // ---------------------------------------------------------------------------
 
-/// A tier-1 coded code-block: the MQ codeword segment plus the metadata a
-/// tier-2 packet header must signal to make it decodable.
+impl CodeBlockStyle {
+    fn raw(self, pass: u32) -> bool {
+        self.bypass && pass >= 10 && pass % 3 != 0
+    }
+
+    pub(crate) fn starts_segment(self, pass: u32) -> bool {
+        pass == 0 || self.terminate_each_pass || (self.bypass && pass >= 10 && pass % 3 != 2)
+    }
+
+    /// Ranges of passes in each codeword segment contributed by a packet.
+    pub(crate) fn segments(
+        self,
+        first: u32,
+        count: u32,
+        ht: bool,
+    ) -> impl Iterator<Item = std::ops::Range<u32>> {
+        let mut start = first;
+        let end = first + count;
+        std::iter::from_fn(move || {
+            if start == end {
+                return None;
+            }
+            let from = start;
+            start += 1;
+            while start < end && (!ht || start % 3 == 2) && !self.starts_segment(start) {
+                start += 1;
+            }
+            Some(from..start)
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CodedBlock {
-    /// The single MQ codeword segment (empty for an all-zero block).
+    pub mixed_ht: bool,
     pub data: Vec<u8>,
+    /// (passes, bytes) for each codeword segment.
+    pub segments: Vec<(u32, usize)>,
+    /// Cumulative byte counts after each cleanup pass, MSB first.
+    pub plane_ends: Vec<usize>,
     /// Total number of coding passes emitted (`3*num_bitplanes - 2`, or 0).
     pub num_passes: u32,
     /// Number of magnitude bit-planes (0 for an all-zero block).
@@ -41,22 +76,31 @@ pub struct CodedBlock {
 /// Encode a single code-block of signed subband samples.
 ///
 /// `coeffs` holds `w * h` samples in row-major order. Sign-magnitude coding is
-/// internal. An all-zero block returns `CodedBlock { data: vec![], num_passes:
-/// 0, num_bitplanes: 0 }`.
-pub fn encode_code_block(coeffs: &[i32], w: usize, h: usize, band: BandKind) -> CodedBlock {
+/// internal. An all-zero block produces no passes or segments.
+pub fn encode_code_block(
+    coeffs: &[i128],
+    w: usize,
+    h: usize,
+    band: BandKind,
+    style: CodeBlockStyle,
+    layered: bool,
+) -> CodedBlock {
     debug_assert_eq!(coeffs.len(), w * h, "coeffs length must equal w*h");
 
     let max_mag = coeffs.iter().map(|v| v.unsigned_abs()).max().unwrap_or(0);
     if max_mag == 0 {
         return CodedBlock {
+            mixed_ht: false,
             data: Vec::new(),
+            segments: Vec::new(),
+            plane_ends: Vec::new(),
             num_passes: 0,
             num_bitplanes: 0,
         };
     }
-    let nb = 32 - max_mag.leading_zeros();
+    let nb = u128::BITS - max_mag.leading_zeros();
 
-    let mut t = Tier1::new_encoder(w, h, band);
+    let mut t = Tier1::new(Mq::Enc(MqEncoder::new()), w, h, band, style);
     // Pre-populate magnitudes and sign flags. `sc_context` only ever consults
     // the SIGN of a *significant* neighbour, and a neighbour's sign is coded at
     // the exact moment it becomes significant, so pre-seeding every negative
@@ -72,24 +116,71 @@ pub fn encode_code_block(coeffs: &[i32], w: usize, h: usize, band: BandKind) -> 
         }
     }
 
-    let mut passes = 0u32;
-    // Most-significant plane: cleanup only.
-    t.cleanup_pass(nb - 1);
-    passes += 1;
-    // Remaining planes: SPP, MRP, CU.
-    for p in (0..nb - 1).rev() {
-        t.sig_prop_pass(p);
-        t.mag_ref_pass(p);
-        t.cleanup_pass(p);
-        passes += 3;
+    let passes = 3 * nb - 2;
+    let mut data = Vec::new();
+    let mut segments = Vec::new();
+    let mut plane_ends = Vec::new();
+    for range in style.segments(0, passes, false) {
+        let first_plane = plane_ends.len();
+        let end = range.end;
+        if style.raw(range.start) {
+            t.mq = Mq::RawEnc(PacketBitWriter::new());
+        } else if range.start != 0 {
+            if let Mq::Enc(encoder) = &mut t.mq {
+                encoder.reset();
+            } else {
+                t.mq = Mq::Enc(MqEncoder::new());
+            }
+        }
+        let count = range.len() as u32;
+        for pass in range {
+            t.pass(pass, nb);
+            if layered && pass % 3 == 0 {
+                // Only cleanup passes end a bit plane. They always use MQ.
+                let Mq::Enc(coder) = &t.mq else {
+                    unreachable!()
+                };
+                plane_ends.push(data.len() + coder.prefix_len());
+            }
+        }
+        let start = data.len();
+        t.finish_encoder(&mut data);
+        segments.push((count, data.len() - start));
+        if layered {
+            // Never spill into the next codeword or end a prefix on FF.
+            // A terminated cleanup pass contributes the whole segment.
+            if (end - 1) % 3 == 0 {
+                *plane_ends.last_mut().unwrap() = data.len();
+            }
+            for offset in &mut plane_ends[first_plane..] {
+                *offset = (*offset).min(data.len());
+                if *offset > start && data[*offset - 1] == 0xff {
+                    *offset -= 1;
+                }
+            }
+        }
     }
-
-    let data = t.finish_encoder();
     CodedBlock {
+        mixed_ht: false,
         data,
+        segments,
+        plane_ends,
         num_passes: passes,
         num_bitplanes: nb,
     }
+}
+
+pub struct BlockInput<'a> {
+    /// HT cleanup needs the original band magnitude budget as well as the
+    /// remaining planes after subtracting the zero-bit-plane tag.
+    #[cfg(feature = "htj2k")]
+    pub ht_mb: Option<u32>,
+    pub bytes: std::borrow::Cow<'a, [u8]>,
+    pub segments: Vec<(u32, usize)>,
+    pub planes: u32,
+    pub roi: u8,
+    pub passes: u32,
+    pub style: CodeBlockStyle,
 }
 
 /// Decode a single code-block back into signed subband samples.
@@ -98,34 +189,35 @@ pub fn encode_code_block(coeffs: &[i32], w: usize, h: usize, band: BandKind) -> 
 /// encoder always emits all `3*nb - 2` passes, but the decoder honours any
 /// prefix `1..=3*nb-2` (tier-2 truncation) and never panics on malformed input:
 /// the MQ decoder feeds synthetic 1-bits past end-of-data.
-pub fn decode_code_block(
-    data: &[u8],
+pub fn decode_code_block_with<T: Default + Copy>(
+    block: &BlockInput<'_>,
     w: usize,
     h: usize,
     band: BandKind,
-    num_bitplanes: u32,
-    num_passes: u32,
-) -> Result<Vec<i32>, CodecError> {
+    magnitude_bits: u32,
+    reconstruct: impl Fn(i64, bool) -> T,
+) -> Result<Vec<T>, CodecError> {
+    #[cfg(feature = "htj2k")]
+    if let Some(mb) = block.ht_mb {
+        return crate::ht::decode(block, w, h, mb, magnitude_bits, reconstruct);
+    }
+    let (num_bitplanes, num_passes) = (block.planes, block.passes);
     if num_bitplanes == 0 {
         if num_passes != 0 {
             return Err(CodecError::InvalidData(
                 "num_bitplanes == 0 but num_passes != 0".into(),
             ));
         }
-        return Ok(vec![0i32; w * h]);
+        return Ok(vec![T::default(); w * h]);
     }
 
     let nb = num_bitplanes;
-    // Defensive shift guard: the coding passes shift `1 << (nb - 1)` down to
-    // `1 << 0`. With `nb >= 32` the most-significant plane shift is `1 << 31`
-    // or worse (a debug panic / release corruption), and a magnitude with bit
-    // 31 set overflows the signed i32 reconstruction. Callers (the codestream
-    // QCD validator) already reject this, but re-check here so no path can
-    // reach the shift with an out-of-range plane count.
-    if nb >= 32 {
-        return Err(CodecError::InvalidData(format!(
-            "num_bitplanes {nb} >= 32 exceeds the i32 coefficient range"
-        )));
+    // Five exponent bits and three guard bits allow Mb up to 37.
+    // Maxshift can raise the coded width to 74 before realignment.
+    if nb > 74 || nb > magnitude_bits + u32::from(block.roi) {
+        return Err(CodecError::InvalidData(
+            "coefficient bit-plane count exceeds supported range".into(),
+        ));
     }
     let max_passes = 3 * nb - 2;
     if num_passes == 0 || num_passes > max_passes {
@@ -134,37 +226,63 @@ pub fn decode_code_block(
         )));
     }
 
-    let mut t = Tier1::new_decoder(data, w, h, band);
-
-    let mut done = 0u32;
-    // Pass 0 is always the most-significant-plane cleanup.
-    t.cleanup_pass(nb - 1);
-    done += 1;
-    for p in (0..nb - 1).rev() {
-        if done >= num_passes {
-            break;
+    let mut t = Tier1::new(Mq::Dec(MqDecoder::new(&[])), w, h, band, block.style);
+    let mut data = block.bytes.as_ref();
+    let mut done = 0;
+    for &(count, len) in &block.segments {
+        let (segment, rest) = data.split_at(len);
+        data = rest;
+        t.mq = if block.style.raw(done) {
+            Mq::RawDec(PacketBitReader::new(segment))
+        } else {
+            Mq::Dec(MqDecoder::new(segment))
+        };
+        for pass in done..done + count {
+            if !t.pass(pass, nb) {
+                return Err(CodecError::InvalidData(
+                    "invalid code-block segmentation symbol".into(),
+                ));
+            }
         }
-        t.sig_prop_pass(p);
-        done += 1;
-        if done >= num_passes {
-            break;
-        }
-        t.mag_ref_pass(p);
-        done += 1;
-        if done >= num_passes {
-            break;
-        }
-        t.cleanup_pass(p);
-        done += 1;
+        done += count;
     }
+    debug_assert_eq!(done, num_passes);
 
-    let mut out = vec![0i32; w * h];
+    // A packet can omit trailing passes. Reconstruct significant coefficients
+    // at the midpoint of the remaining interval, not its lower edge. Each
+    // magnitude-refinement pass (pass count divisible by 3) resolves one bit.
+    let missing = nb - 1 - num_passes / 3;
+    let mut out = vec![T::default(); w * h];
     for y in 0..h {
         for x in 0..w {
             let ci = y * w + x;
-            let m = t.mag[ci] as i32;
             let idx = t.flags.idx(x, y);
-            out[ci] = if t.flags.get(idx, SIGN) { -m } else { m };
+            let mut m = t.mag[ci];
+            // If the last pass was propagation, newly significant samples
+            // already have the bit that older samples still lack.
+            let new = num_passes % 3 == 2 && t.flags.get(idx, VISITED);
+            let remaining = missing - u32::from(new);
+            if m != 0 && remaining > 0 {
+                m |= 1 << (remaining - 1);
+            }
+            // H.1: realign the quantized magnitude before applying
+            // the sign. Preserve the half-step used by 9/7 synthesis.
+            let shift = block.roi;
+            let half = if shift > 0 && shift < 128 && m >= 1u128 << shift {
+                let half = m & (1u128 << (shift - 1)) != 0;
+                m >>= shift;
+                half
+            } else {
+                remaining == 0
+            };
+            if m >= (1u128 << magnitude_bits) {
+                return Err(CodecError::InvalidData(
+                    "Maxshift background coefficient overflow".into(),
+                ));
+            }
+            let m = m as i64;
+            let value = if t.flags.get(idx, SIGN) { -m } else { m };
+            out[ci] = reconstruct(value, half);
         }
     }
     Ok(out)
@@ -299,42 +417,32 @@ fn zc_context(h: u32, v: u32, d: u32, band: BandKind) -> u8 {
 // ---------------------------------------------------------------------------
 
 enum Mq<'d> {
+    RawEnc(PacketBitWriter),
+    RawDec(PacketBitReader<'d>),
     Enc(MqEncoder),
     Dec(MqDecoder<'d>),
 }
 
 struct Tier1<'d> {
     mq: Mq<'d>,
-    contexts: Vec<MqState>,
+    style: CodeBlockStyle,
+    contexts: [MqState; crate::mq::NUM_MQ_CONTEXTS],
     flags: BlockFlags,
     /// Accumulated magnitudes: source data on encode, reconstruction on decode.
-    mag: Vec<u32>,
+    mag: Vec<u128>,
     w: usize,
     h: usize,
     band: BandKind,
 }
 
-impl Tier1<'static> {
-    fn new_encoder(w: usize, h: usize, band: BandKind) -> Self {
-        Tier1 {
-            mq: Mq::Enc(MqEncoder::new()),
-            contexts: setup_default_contexts(),
-            flags: BlockFlags::new(w, h),
-            mag: vec![0u32; w * h],
-            w,
-            h,
-            band,
-        }
-    }
-}
-
 impl<'d> Tier1<'d> {
-    fn new_decoder(data: &'d [u8], w: usize, h: usize, band: BandKind) -> Self {
+    fn new(mq: Mq<'d>, w: usize, h: usize, band: BandKind, style: CodeBlockStyle) -> Self {
         Tier1 {
-            mq: Mq::Dec(MqDecoder::new(data)),
+            mq,
+            style,
             contexts: setup_default_contexts(),
             flags: BlockFlags::new(w, h),
-            mag: vec![0u32; w * h],
+            mag: vec![0u128; w * h],
             w,
             h,
             band,
@@ -343,7 +451,7 @@ impl<'d> Tier1<'d> {
 
     #[inline]
     fn encoding(&self) -> bool {
-        matches!(self.mq, Mq::Enc(_))
+        matches!(self.mq, Mq::Enc(_) | Mq::RawEnc(_))
     }
 
     /// The single coding primitive. On encode, `known` is coded in `ctx` and
@@ -353,6 +461,11 @@ impl<'d> Tier1<'d> {
     #[inline]
     fn code(&mut self, ctx: usize, known: u8) -> u8 {
         match &mut self.mq {
+            Mq::RawEnc(e) => {
+                e.put_bit(known);
+                known
+            }
+            Mq::RawDec(d) => d.raw_bit(),
             Mq::Enc(e) => {
                 e.encode(known, &mut self.contexts[ctx]);
                 known
@@ -361,14 +474,48 @@ impl<'d> Tier1<'d> {
         }
     }
 
-    fn finish_encoder(&mut self) -> Vec<u8> {
+    fn finish_encoder(&mut self, data: &mut Vec<u8>) {
+        let predictable = self.style.predictable_termination;
         match &mut self.mq {
             Mq::Enc(e) => {
-                e.flush();
-                e.bytes().to_vec()
+                if predictable {
+                    e.predictable_flush();
+                } else {
+                    e.flush();
+                }
+                data.extend_from_slice(e.bytes());
             }
-            Mq::Dec(_) => Vec::new(),
+            Mq::RawEnc(e) => data.extend(std::mem::take(e).finish_raw(predictable)),
+            _ => unreachable!(),
         }
+    }
+
+    /// Returns false if a decoded cleanup pass fails its segmentation check.
+    fn pass(&mut self, index: u32, planes: u32) -> bool {
+        let p = planes - 1 - index.div_ceil(3);
+        match index % 3 {
+            0 => {
+                self.cleanup_pass(p);
+                if self.style.segmentation_symbols {
+                    for bit in [1, 0, 1, 0] {
+                        if self.code(CTX_UNIFORM, bit) != bit {
+                            return false;
+                        }
+                    }
+                }
+            }
+            1 => self.sig_prop_pass(p),
+            _ => self.mag_ref_pass(p),
+        }
+        if self.style.reset {
+            self.contexts = setup_default_contexts();
+        }
+        true
+    }
+
+    // The bordered grid's row index is y+1, so every fourth row ends a stripe.
+    fn causal_boundary(&self, idx: usize) -> bool {
+        self.style.vertical_causal && (idx / self.flags.stride) % 4 == 0
     }
 
     // -- neighbourhood queries ----------------------------------------------
@@ -379,6 +526,9 @@ impl<'d> Tier1<'d> {
         let s = self.flags.stride;
         let sig = |i: usize| (self.flags.flags[i] & SIG != 0) as u32;
         let h = sig(idx - 1) + sig(idx + 1);
+        if self.causal_boundary(idx) {
+            return (h, sig(idx - s), sig(idx - s - 1) + sig(idx - s + 1));
+        }
         let v = sig(idx - s) + sig(idx + s);
         let d = sig(idx - s - 1) + sig(idx - s + 1) + sig(idx + s - 1) + sig(idx + s + 1);
         (h, v, d)
@@ -409,7 +559,12 @@ impl<'d> Tier1<'d> {
     fn sc_context_and_xor(&self, idx: usize) -> (u8, u8) {
         let s = self.flags.stride;
         let hc = (self.sign_contrib(idx - 1) + self.sign_contrib(idx + 1)).clamp(-1, 1);
-        let vc = (self.sign_contrib(idx - s) + self.sign_contrib(idx + s)).clamp(-1, 1);
+        let below = if self.causal_boundary(idx) {
+            0
+        } else {
+            self.sign_contrib(idx + s)
+        };
+        let vc = (self.sign_contrib(idx - s) + below).clamp(-1, 1);
         match (hc, vc) {
             (1, 1) => (4, 0),
             (1, 0) => (3, 0),
@@ -440,7 +595,11 @@ impl<'d> Tier1<'d> {
     /// Code the sign of the (just-significant) sample at `(idx, ci)` and record
     /// it in the SIGN flag.
     fn code_sign(&mut self, idx: usize) {
-        let (sc_ctx, xor) = self.sc_context_and_xor(idx);
+        let (sc_ctx, xor) = if matches!(self.mq, Mq::RawEnc(_) | Mq::RawDec(_)) {
+            (0, 0)
+        } else {
+            self.sc_context_and_xor(idx)
+        };
         let known_sym = if self.encoding() {
             (self.flags.get(idx, SIGN) as u8) ^ xor
         } else {
@@ -462,7 +621,7 @@ impl<'d> Tier1<'d> {
         let bit = self.code(CTX_ZC_START + zc_ctx as usize, known);
         if bit == 1 {
             self.flags.set(idx, SIG);
-            self.mag[ci] |= 1u32 << p;
+            self.mag[ci] |= 1u128 << p;
             self.code_sign(idx);
         }
     }
@@ -513,7 +672,7 @@ impl<'d> Tier1<'d> {
                     let ci = y * self.w + x;
                     let known = ((self.mag[ci] >> p) & 1) as u8;
                     let bit = self.code(CTX_MR_START + mrc as usize, known);
-                    self.mag[ci] |= (bit as u32) << p;
+                    self.mag[ci] |= (bit as u128) << p;
                     self.flags.set(idx, REFINED);
                 }
             }
@@ -596,7 +755,7 @@ impl<'d> Tier1<'d> {
         let idx = self.flags.idx(x, y0 + r);
         let ci = (y0 + r) * self.w + x;
         self.flags.set(idx, SIG);
-        self.mag[ci] |= 1u32 << p;
+        self.mag[ci] |= 1u128 << p;
         self.code_sign(idx);
 
         // Samples r+1..4 are coded normally (rows 0..r stay insignificant).
@@ -618,6 +777,71 @@ impl<'d> Tier1<'d> {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    fn encode_code_block(coeffs: &[i32], w: usize, h: usize, band: BandKind) -> CodedBlock {
+        super::encode_code_block(
+            &coeffs.iter().copied().map(i128::from).collect::<Vec<_>>(),
+            w,
+            h,
+            band,
+            CodeBlockStyle::default(),
+            false,
+        )
+    }
+    fn decode_code_block(
+        data: &[u8],
+        w: usize,
+        h: usize,
+        band: BandKind,
+        planes: u32,
+        passes: u32,
+    ) -> Result<Vec<i32>, CodecError> {
+        decode_code_block_with(
+            &BlockInput {
+                #[cfg(feature = "htj2k")]
+                ht_mb: None,
+                bytes: data.into(),
+                segments: vec![(passes, data.len())],
+                planes,
+                roi: 0,
+                passes,
+                style: CodeBlockStyle::default(),
+            },
+            w,
+            h,
+            band,
+            31,
+            |v, _| v as i32,
+        )
+    }
+
+    #[test]
+    fn invalid_cleanup_symbol_is_rejected() {
+        let style = CodeBlockStyle {
+            segmentation_symbols: true,
+            ..Default::default()
+        };
+        let mut encoder = Tier1::new(Mq::Enc(MqEncoder::new()), 1, 1, BandKind::LL, style);
+        encoder.mag[0] = 1;
+        encoder.cleanup_pass(0);
+        for bit in [1, 0, 1, 1] {
+            encoder.code(CTX_UNIFORM, bit);
+        }
+        let mut data = Vec::new();
+        encoder.finish_encoder(&mut data);
+        let block = BlockInput {
+            #[cfg(feature = "htj2k")]
+            ht_mb: None,
+            segments: vec![(1, data.len())],
+            bytes: data.into(),
+            planes: 1,
+            roi: 0,
+            passes: 1,
+            style,
+        };
+        let err = decode_code_block_with(&block, 1, 1, BandKind::LL, 31, |v, _| v).unwrap_err();
+        assert!(matches!(err,CodecError::InvalidData(s) if s.contains("segmentation symbol")));
+    }
 
     const BANDS: [BandKind; 4] = [BandKind::LL, BandKind::HL, BandKind::LH, BandKind::HH];
 
@@ -764,6 +988,18 @@ mod tests {
                 roundtrip(&coeffs, w, h, band);
             }
         }
+    }
+
+    #[test]
+    fn omitted_passes_use_midpoints_only_for_significant_samples() {
+        let cb = encode_code_block(&[8, -4, 0], 3, 1, BandKind::LL);
+        let prefix = |passes| {
+            decode_code_block(&cb.data, 3, 1, BandKind::LL, cb.num_bitplanes, passes).unwrap()
+        };
+        assert_eq!(prefix(1), [12, 0, 0]);
+        assert_eq!(prefix(2), [12, -6, 0]);
+        assert_eq!(prefix(3), [10, -6, 0]);
+        assert_eq!(prefix(cb.num_passes), [8, -4, 0]);
     }
 
     #[test]

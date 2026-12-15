@@ -14,50 +14,7 @@ use super::UNDEFINED_LENGTH;
 
 /// Builds a minimal valid DICOS file in memory with explicit VR LE.
 pub(crate) fn build_minimal_explicit_vr_le(elements: &[Element]) -> Vec<u8> {
-    let mut buf = Vec::new();
-
-    // Preamble (128 zeros)
-    buf.extend_from_slice(&[0u8; 128]);
-    // DICM magic
-    buf.extend_from_slice(b"DICM");
-
-    // File Meta Information Group Length (0002,0000) UL
-    // We will compute the group 0002 length after writing elements
-    let meta_start = buf.len();
-
-    // TransferSyntaxUID (0002,0010) UI
-    let ts = transfer::EXPLICIT_VR_LITTLE_ENDIAN;
-    let ts_bytes = ts.as_bytes();
-    let ts_padded_len = if ts_bytes.len() % 2 == 0 {
-        ts_bytes.len()
-    } else {
-        ts_bytes.len() + 1
-    };
-    // Write (0002,0010) UI <len> <value>
-    buf.extend_from_slice(&0x0002u16.to_le_bytes());
-    buf.extend_from_slice(&0x0010u16.to_le_bytes());
-    buf.extend_from_slice(b"UI");
-    buf.extend_from_slice(&(ts_padded_len as u16).to_le_bytes());
-    buf.extend_from_slice(ts_bytes);
-    if ts_bytes.len() % 2 != 0 {
-        buf.push(b' ');
-    }
-
-    let meta_len = buf.len() - meta_start;
-
-    // Now prepend the group length element
-    let mut final_buf = Vec::new();
-    final_buf.extend_from_slice(&buf[..meta_start]);
-
-    // (0002,0000) UL 4 <meta_len>
-    final_buf.extend_from_slice(&0x0002u16.to_le_bytes());
-    final_buf.extend_from_slice(&0x0000u16.to_le_bytes());
-    final_buf.extend_from_slice(b"UL");
-    final_buf.extend_from_slice(&4u16.to_le_bytes());
-    final_buf.extend_from_slice(&(meta_len as u32).to_le_bytes());
-
-    // Re-append the meta elements
-    final_buf.extend_from_slice(&buf[meta_start..]);
+    let mut final_buf = build_meta(transfer::EXPLICIT_VR_LITTLE_ENDIAN);
 
     // Write dataset elements (non-group-0002)
     for elem in elements {
@@ -98,6 +55,10 @@ fn encode_value_bytes(value: &Value) -> Vec<u8> {
             b
         }
         Value::U16(v) => v.to_le_bytes().to_vec(),
+        Value::U64(v) => v.to_le_bytes().to_vec(),
+        Value::I64(v) => v.to_le_bytes().to_vec(),
+        Value::U64s(v) => v.iter().flat_map(|x| x.to_le_bytes()).collect(),
+        Value::I64s(v) => v.iter().flat_map(|x| x.to_le_bytes()).collect(),
         Value::U32(v) => v.to_le_bytes().to_vec(),
         Value::I16(v) => v.to_le_bytes().to_vec(),
         Value::I32(v) => v.to_le_bytes().to_vec(),
@@ -108,11 +69,8 @@ fn encode_value_bytes(value: &Value) -> Vec<u8> {
     }
 }
 
-/// Builds a minimal valid DICOS file in memory with an arbitrary transfer syntax UID.
-///
-/// Identical structure to `build_minimal_explicit_vr_le` but lets the caller choose
-/// the TS UID so we can test how the reader reacts to, e.g., big-endian files.
-pub(crate) fn build_minimal_dicos_with_ts(ts_uid: &str) -> Vec<u8> {
+/// Part 10 preamble and file meta information, without the dataset.
+pub(crate) fn build_meta(ts_uid: &str) -> Vec<u8> {
     let mut buf = Vec::new();
 
     // Preamble (128 zeros)
@@ -153,15 +111,6 @@ pub(crate) fn build_minimal_dicos_with_ts(ts_uid: &str) -> Vec<u8> {
 
     // Re-append the TS UID element
     final_buf.extend_from_slice(&buf[meta_start..]);
-
-    // Append a trivial non-group-0002 element so the reader crosses the
-    // meta boundary and evaluates the declared transfer syntax.
-    // (0008,0060) Modality CS "CT" — two bytes, explicit VR LE encoding.
-    final_buf.extend_from_slice(&0x0008u16.to_le_bytes()); // group
-    final_buf.extend_from_slice(&0x0060u16.to_le_bytes()); // element
-    final_buf.extend_from_slice(b"CS"); // VR
-    final_buf.extend_from_slice(&2u16.to_le_bytes()); // length
-    final_buf.extend_from_slice(b"CT"); // value
 
     final_buf
 }

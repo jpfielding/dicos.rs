@@ -88,7 +88,8 @@ pub enum DicosError {
         remaining: usize,
     },
 
-    /// An undefined-length item appeared inside a fixed-length sequence.
+    /// Legacy error retained for compatibility. The reader now supports
+    /// undefined-length items inside fixed-length sequences.
     #[error("undefined-length item inside fixed-length SQ")]
     UndefinedLengthInFixedSq,
 

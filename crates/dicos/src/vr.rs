@@ -1,14 +1,14 @@
 //! DICOM Value Representation (VR) types.
 //!
 //! A VR describes the data type and format of a DICOM element's value.
-//! This module defines all 31 standard VRs and provides methods for
+//! This module defines all 34 standard VRs and provides methods for
 //! querying their encoding properties.
 
 use std::fmt;
 
 /// DICOM Value Representation.
 ///
-/// Each variant represents one of the 31 standard DICOM VR types as defined
+/// Each variant represents one of the 34 standard DICOM VR types as defined
 /// in DICOM Part 5 Section 6.2.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Vr {
@@ -44,6 +44,12 @@ pub enum Vr {
     OF,
     /// Other Long
     OL,
+    /// Other 64-bit Very Long
+    OV,
+    /// Signed Very Long
+    SV,
+    /// Unsigned Very Long
+    UV,
     /// Other Word String
     OW,
     /// Person Name (64 bytes max per component)
@@ -77,6 +83,20 @@ pub enum Vr {
 }
 
 impl Vr {
+    // PS3.5 A.3. AT consists of two 16-bit words. The retired surface
+    // index lists retain little-endian byte order even in big-endian files.
+    pub(crate) fn endian_word_size(self, tag: crate::Tag) -> Option<usize> {
+        match self {
+            Vr::OW if tag.group == 0x0066 && matches!(tag.element, 0x0023..=0x0025 | 0x0029) => {
+                None
+            }
+            Vr::AT | Vr::OW | Vr::US | Vr::SS => Some(2),
+            Vr::FL | Vr::UL | Vr::SL | Vr::OF | Vr::OL => Some(4),
+            Vr::FD | Vr::OD | Vr::OV | Vr::SV | Vr::UV => Some(8),
+            _ => None,
+        }
+    }
+
     /// Returns `true` if this VR contains string data.
     pub fn is_string(self) -> bool {
         matches!(
@@ -112,6 +132,9 @@ impl Vr {
                 | Vr::OD
                 | Vr::OF
                 | Vr::OL
+                | Vr::OV
+                | Vr::SV
+                | Vr::UV
                 | Vr::OW
                 | Vr::SL
                 | Vr::SS
@@ -133,7 +156,19 @@ impl Vr {
     pub fn is_long_vr(self) -> bool {
         matches!(
             self,
-            Vr::OB | Vr::OD | Vr::OF | Vr::OL | Vr::OW | Vr::SQ | Vr::UC | Vr::UN | Vr::UR | Vr::UT
+            Vr::OB
+                | Vr::OD
+                | Vr::OF
+                | Vr::OL
+                | Vr::OV
+                | Vr::SV
+                | Vr::UV
+                | Vr::OW
+                | Vr::SQ
+                | Vr::UC
+                | Vr::UN
+                | Vr::UR
+                | Vr::UT
         )
     }
 
@@ -143,7 +178,7 @@ impl Vr {
         match self {
             Vr::AT => Some(4),
             Vr::FL => Some(4),
-            Vr::FD => Some(8),
+            Vr::FD | Vr::SV | Vr::UV => Some(8),
             Vr::SL => Some(4),
             Vr::SS => Some(2),
             Vr::UL => Some(4),
@@ -176,6 +211,9 @@ impl Vr {
             [b'O', b'D'] => Some(Vr::OD),
             [b'O', b'F'] => Some(Vr::OF),
             [b'O', b'L'] => Some(Vr::OL),
+            [b'O', b'V'] => Some(Vr::OV),
+            [b'S', b'V'] => Some(Vr::SV),
+            [b'U', b'V'] => Some(Vr::UV),
             [b'O', b'W'] => Some(Vr::OW),
             [b'P', b'N'] => Some(Vr::PN),
             [b'S', b'H'] => Some(Vr::SH),
@@ -214,6 +252,9 @@ impl Vr {
             Vr::OD => *b"OD",
             Vr::OF => *b"OF",
             Vr::OL => *b"OL",
+            Vr::OV => *b"OV",
+            Vr::SV => *b"SV",
+            Vr::UV => *b"UV",
             Vr::OW => *b"OW",
             Vr::PN => *b"PN",
             Vr::SH => *b"SH",
@@ -281,6 +322,9 @@ mod tests {
             Vr::OD,
             Vr::OF,
             Vr::OL,
+            Vr::OV,
+            Vr::SV,
+            Vr::UV,
             Vr::OW,
             Vr::SL,
             Vr::SS,
@@ -311,6 +355,9 @@ mod tests {
             Vr::OD,
             Vr::OF,
             Vr::OL,
+            Vr::OV,
+            Vr::SV,
+            Vr::UV,
             Vr::OW,
             Vr::SQ,
             Vr::UC,
@@ -426,6 +473,9 @@ mod tests {
             Vr::OD,
             Vr::OF,
             Vr::OL,
+            Vr::OV,
+            Vr::SV,
+            Vr::UV,
             Vr::OW,
             Vr::PN,
             Vr::SH,
@@ -476,6 +526,9 @@ mod tests {
             Vr::OD,
             Vr::OF,
             Vr::OL,
+            Vr::OV,
+            Vr::SV,
+            Vr::UV,
             Vr::OW,
             Vr::PN,
             Vr::SH,

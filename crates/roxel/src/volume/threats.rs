@@ -120,11 +120,19 @@ fn build_threat(
         bbox_item,
         tag::BOUNDING_BOX_BOTTOM_RIGHT,
         dims[2].saturating_sub(1),
-    )?;
+    )
+    .or_else(|| parse_corner(bbox_item, tag::OOI_SIZE, dims[2].saturating_sub(1)))?;
     let (min, max) = clamp_bbox(top_left, bottom_right, dims);
 
-    let id = text_or_empty(item, tag::POTENTIAL_THREAT_OBJECT_ID);
-    let category = text_or_empty(item, tag::THREAT_CATEGORY_DESCRIPTION);
+    let label = |key, legacy| text_or_empty(item, if item.contains(key) { key } else { legacy });
+    let id = label(
+        tag::POTENTIAL_THREAT_OBJECT_ID,
+        tag::legacy::POTENTIAL_THREAT_OBJECT_ID,
+    );
+    let category = label(
+        tag::THREAT_CATEGORY_DESCRIPTION,
+        tag::legacy::THREAT_CATEGORY_DESCRIPTION,
+    );
     let name = if !id.is_empty() && !category.is_empty() {
         format!("{id} ({category})")
     } else if !id.is_empty() {
@@ -136,7 +144,7 @@ fn build_threat(
     };
 
     let confidence = first_number(item, tag::THREAT_CONFIDENCE_SCORE)
-        .or_else(|| first_number(item, tag::ATD_ASSESSMENT_PROBABILITY));
+        .or_else(|| first_number(item, tag::legacy::ATD_ASSESSMENT_PROBABILITY));
 
     Some(ThreatBox {
         name,
@@ -173,13 +181,15 @@ pub(super) fn parse_threats(ds: &Dataset, dims: [usize; 3]) -> Vec<ThreatBox> {
         if let Value::Sequence(items) = &elem.value {
             for item in items {
                 let mut parsed_representation = false;
-                if let Some(repr) = item.get(tag::PTO_REPRESENTATION_SEQUENCE) {
-                    if let Value::Sequence(reps) = &repr.value {
-                        for rep in reps {
-                            if let Some(threat) = build_threat(item, rep, dims, threats.len()) {
-                                threats.push(threat);
-                                parsed_representation = true;
-                            }
+                // Earlier sample files used a different group 4010 mapping.
+                if let Some(reps) = item
+                    .get_sequence(tag::PTO_REPRESENTATION_SEQUENCE)
+                    .or_else(|| item.get_sequence(tag::legacy::PTO_REPRESENTATION_SEQUENCE))
+                {
+                    for rep in reps {
+                        if let Some(threat) = build_threat(item, rep, dims, threats.len()) {
+                            threats.push(threat);
+                            parsed_representation = true;
                         }
                     }
                 }

@@ -1,11 +1,11 @@
 //! JPEG 2000 codestream reader / writer and public encode / decode functions.
 //!
 //! Generates and parses the conformant (ITU-T T.800) codestream structure:
-//! `SOC → SIZ → COD → QCD → SOT → SOD → [LRCP packets] → EOC`.
+//! `SOC → SIZ → COD → QCD → (SOT → SOD → packets)+ → EOC`.
 //!
 //! Supported profile (everything else is rejected loudly by the decode support
-//! matrix): one tile, one component (unsigned 16-bit), reversible 5/3 DWT, LRCP
-//! progression, one quality layer, `cb_style = 0`, zero grid origins.
+//! matrix): one or more tiles, 1 to 16,384 components (1–38 bits), 5/3, 9/7 or Part 2 custom DWT, all five
+//! progression orders, all six Part 1 code-block styles, arbitrary valid grid origins.
 //!
 //! The public [`encode`] emits this conformant stream. [`decode`] parses it and,
 //! by default ([`LegacyPolicy::Auto`]), also transparently decodes the
@@ -13,25 +13,25 @@
 //! `legacy-decode` feature).
 
 use std::io::Write;
+use std::sync::Arc;
 
 use crate::bitstream::{ByteReader, ByteWriter};
+use crate::dwt::Coefficient;
 use crate::error::CodecError;
-use crate::geometry::BandKind;
+use crate::geometry::{BandKind, Rect};
 use crate::markers::*;
-use crate::tile::{decode_tile, encode_tile};
-use crate::Jpeg2kOptions;
+use crate::packed::{Headers, MainHeaders, Segments, Writer as PackedWriter};
+use crate::tile::{decode_subbands, encode_components, Plane, TileStyle};
+use crate::{HtBlockCoding, Jpeg2kOptions, ProgressionChange, Quantization};
+use std::borrow::Cow;
+use std::collections::BTreeMap;
 
 // ---------------------------------------------------------------------------
 // Profile constants and the single-source-of-truth quantization helpers
 // ---------------------------------------------------------------------------
 
-/// Component bit depth `RI` (unsigned 16-bit). Used as the reversible dynamic
-/// range in the E-10 exponent formula.
-const BIT_DEPTH: u8 = 16;
 /// Guard bits `G` (T.800 E.1) for our profile.
 const GUARD_BITS: u8 = 2;
-/// DC level shift for unsigned 16-bit samples: `2^(BIT_DEPTH-1) = 32768`.
-const DC_SHIFT: i32 = 1 << (BIT_DEPTH - 1);
 /// Allocation cap on `Xsiz · Ysiz` (samples), guarding hostile SIZ dimensions.
 const MAX_IMAGE_AREA: u64 = 1 << 28;
 
@@ -49,25 +49,25 @@ fn gain_log2(kind: BandKind) -> u8 {
 ///
 /// This is the single source of truth shared by the QCD marker builder and the
 /// `mb_for` closure handed to the tile pipeline.
-fn qcd_epsilon(kind: BandKind) -> u8 {
-    BIT_DEPTH + gain_log2(kind)
+fn qcd_epsilon(precision: u8, kind: BandKind) -> u8 {
+    precision + gain_log2(kind)
 }
 
 /// `Mb = εb + G − 1`, the maximum magnitude bit-plane count for a band.
 fn mb_from_epsilon(epsilon: u8, guard_bits: u8) -> u32 {
-    epsilon as u32 + guard_bits as u32 - 1
+    (epsilon as u32 + guard_bits as u32).saturating_sub(1)
 }
 
 /// QCD `SPqcd` exponents in T.800 spec order for `num_levels` decompositions:
 /// `LL_NL` first, then for `n = NL … 1` the triple `HL_n, LH_n, HH_n`
 /// (just `[LL]` when `NL = 0`). Length `3·NL + 1`.
-fn qcd_epsilons(num_levels: u8) -> Vec<i16> {
+fn qcd_epsilons(precision: u8, num_levels: u8) -> Vec<i16> {
     let mut v = Vec::with_capacity(3 * num_levels as usize + 1);
-    v.push(qcd_epsilon(BandKind::LL) as i16);
+    v.push(qcd_epsilon(precision, BandKind::LL) as i16);
     for _ in 0..num_levels {
-        v.push(qcd_epsilon(BandKind::HL) as i16);
-        v.push(qcd_epsilon(BandKind::LH) as i16);
-        v.push(qcd_epsilon(BandKind::HH) as i16);
+        v.push(qcd_epsilon(precision, BandKind::HL) as i16);
+        v.push(qcd_epsilon(precision, BandKind::LH) as i16);
+        v.push(qcd_epsilon(precision, BandKind::HH) as i16);
     }
     v
 }
@@ -88,6 +88,7 @@ fn qcd_band_index(kind: BandKind, level: u8, num_levels: u8) -> usize {
 // ---------------------------------------------------------------------------
 
 struct CodestreamWriter {
+    wide: bool,
     bw: ByteWriter,
 }
 
@@ -95,6 +96,7 @@ impl CodestreamWriter {
     fn new() -> Self {
         Self {
             bw: ByteWriter::new(),
+            wide: false,
         }
     }
 
@@ -103,6 +105,7 @@ impl CodestreamWriter {
     }
 
     fn write_siz(&mut self, siz: &SizMarker) {
+        self.wide = siz.components.len() > 256;
         self.bw.write_u16(MARKER_SIZ);
         // Lsiz = 38 + 3 · Csiz.
         let length = 38 + 3 * siz.components.len() as u16;
@@ -128,6 +131,56 @@ impl CodestreamWriter {
         }
     }
 
+    // T.814 CAP, Part 15 only. MAGB bounds the magnitude across all
+    // components, including component-specific quantization tables.
+    fn write_cap(
+        &mut self,
+        bands: &[Cow<'_, QcdMarker>],
+        styles: &[TileStyle],
+        options: &Jpeg2kOptions,
+        tile_offsets: bool,
+    ) {
+        // T.814 8.5: tile-local transforms and packed tile headers both
+        // require the HETEROGENEOUS capability.
+        let heterogeneous = options.packet_headers == crate::PacketHeaders::TilePart
+            || !options.tile_point_transforms.is_empty()
+            || !options.part2_tile_transforms.is_empty()
+            || tile_offsets;
+        let mut magnitude = 0;
+        for (q, style) in bands.iter().zip(styles) {
+            let levels = (q.step_sizes.len() - 1) / 3;
+            for (i, &e) in q.step_sizes.iter().enumerate() {
+                let mb = mb_from_epsilon(e as u8, q.guard_bits) + u32::from(style.roi);
+                let scale = levels - i.saturating_sub(1) / 3;
+                magnitude = magnitude.max(if q.sqcd == 0 || mb > 31 {
+                    mb
+                } else {
+                    (mb + 1).saturating_sub(scale as u32)
+                });
+            }
+        }
+        let bp = if magnitude < 28 {
+            magnitude.saturating_sub(8)
+        } else {
+            13 + (magnitude >> 2)
+        };
+        self.bw.write_u16(MARKER_CAP);
+        self.bw.write_u16(8);
+        self.bw.write_u32(0x0002_0000);
+        self.bw.write_u16(
+            bp as u16
+                | match options.ht_block_coding {
+                    HtBlockCoding::HtOnly => 0,
+                    HtBlockCoding::Part1Components(_) => 0x8000,
+                    HtBlockCoding::Mixed => 0xc000,
+                }
+                | (u16::from(!options.preview_layers.is_empty()) << 13)
+                | (u16::from(styles.iter().any(|s| s.roi != 0)) << 12)
+                | (u16::from(heterogeneous) << 11)
+                | (u16::from(bands[0].sqcd != 0) << 5),
+        );
+    }
+
     fn write_cod(&mut self, cod: &CodMarker) {
         self.bw.write_u16(MARKER_COD);
         let mut length = 12u16;
@@ -139,26 +192,86 @@ impl CodestreamWriter {
         self.bw.write_u8(cod.progression as u8);
         self.bw.write_u16(cod.num_layers);
         self.bw.write_u8(cod.mct);
+        self.write_coding_fields(cod);
+    }
+
+    fn write_index(&mut self, c: u16) {
+        if self.wide {
+            self.bw.write_u16(c);
+        } else {
+            self.bw.write_u8(c as u8);
+        }
+    }
+
+    fn write_rgn(&mut self, c: u16, shift: u8) {
+        self.bw.write_u16(MARKER_RGN);
+        self.bw.write_u16(5 + u16::from(self.wide));
+        self.write_index(c);
+        self.bw.write_u8(0); // Part 1 implicit ROI (Maxshift)
+        self.bw.write_u8(shift);
+    }
+
+    fn write_coc(&mut self, c: u16, cod: &CodMarker) {
+        self.bw.write_u16(MARKER_COC);
+        self.bw
+            .write_u16(9 + u16::from(self.wide) + cod.precinct_sizes.len() as u16);
+        self.write_index(c);
+        self.bw.write_u8(cod.scod & CODING_STYLE_PRECINCTS_USER);
+        self.write_coding_fields(cod);
+    }
+
+    fn write_coding_fields(&mut self, cod: &CodMarker) {
         self.bw.write_u8(cod.decomp_levels);
         self.bw.write_u8(cod.cb_width_exp);
         self.bw.write_u8(cod.cb_height_exp);
-        self.bw.write_u8(cod.cb_style);
-        self.bw.write_u8(cod.transform as u8);
+        self.bw
+            .write_u8(cod.cb_style.bits() | cod.block_coding as u8);
+        self.bw.write_u8(cod.transform.byte());
         if cod.scod & CODING_STYLE_PRECINCTS_USER != 0 {
             self.bw.write_bytes(&cod.precinct_sizes);
         }
     }
 
-    fn write_qcd(&mut self, qcd: &QcdMarker) {
-        self.bw.write_u16(MARKER_QCD);
-        let length = 3 + qcd.step_sizes.len() as u16;
+    fn write_quantization(&mut self, component: Option<u16>, qcd: &QcdMarker) {
+        self.bw.write_u16(if component.is_some() {
+            MARKER_QCC
+        } else {
+            MARKER_QCD
+        });
+        let length = 3
+            + qcd.step_sizes.len() as u16
+            + qcd.mantissas.len() as u16
+            + u16::from(component.is_some()) * (1 + u16::from(self.wide));
         self.bw.write_u16(length);
+        if let Some(c) = component {
+            self.write_index(c);
+        }
         let sqcd = (qcd.guard_bits << 5) | (qcd.sqcd & 0x1F);
         self.bw.write_u8(sqcd);
-        // Reversible (no-quantization) style: each SPqcd entry is one byte,
-        // carrying `εb` in its high 5 bits (`εb << 3`).
-        for &eps in &qcd.step_sizes {
-            self.bw.write_u8((eps << 3) as u8);
+        for (i, &eps) in qcd.step_sizes.iter().enumerate() {
+            if qcd.sqcd == 0 {
+                self.bw.write_u8((eps << 3) as u8);
+            } else {
+                self.bw.write_u16(((eps as u16) << 11) | qcd.mantissas[i]);
+            }
+        }
+    }
+
+    fn write_poc(&mut self, changes: &[ProgressionChange]) {
+        if changes.is_empty() {
+            return;
+        }
+        self.bw.write_u16(MARKER_POC);
+        self.bw
+            .write_u16(2 + (if self.wide { 9 } else { 7 }) * changes.len() as u16);
+        for change in changes {
+            self.bw.write_u8(change.resolutions.start);
+            self.write_index(change.components.start);
+            self.bw.write_u16(change.layer_end);
+            self.bw.write_u8(change.resolutions.end);
+            // CEpoc encodes 256 as zero for an eight-bit component field.
+            self.write_index(change.components.end);
+            self.bw.write_u8(change.order as u8);
         }
     }
 
@@ -169,6 +282,32 @@ impl CodestreamWriter {
         self.bw.write_u32(sot.tile_part_len);
         self.bw.write_u8(sot.tile_part_idx);
         self.bw.write_u8(sot.num_tile_parts);
+    }
+
+    // T.800 A.7.1. Explicit tile indices also cover multiple parts per tile.
+    fn write_tlm(&mut self, parts: &[(u16, u32)]) -> Result<(), CodecError> {
+        let wide = parts.iter().any(|&(tile, _)| tile > 255);
+        let stride = if wide { 6 } else { 5 };
+        for (index, entries) in parts
+            .chunks((usize::from(u16::MAX) - 4) / stride)
+            .enumerate()
+        {
+            let index = u8::try_from(index)
+                .map_err(|_| CodecError::Unsupported("too many TLM segments".into()))?;
+            self.bw.write_u16(MARKER_TLM);
+            self.bw.write_u16((4 + stride * entries.len()) as u16);
+            self.bw.write_u8(index);
+            self.bw.write_u8(if wide { 0x60 } else { 0x50 });
+            for &(tile, length) in entries {
+                if wide {
+                    self.bw.write_u16(tile);
+                } else {
+                    self.bw.write_u8(tile as u8);
+                }
+                self.bw.write_u32(length);
+            }
+        }
+        Ok(())
     }
 
     fn write_sod(&mut self) {
@@ -196,12 +335,12 @@ fn io_err(e: std::io::Error) -> CodecError {
 // Public API: encode
 // ---------------------------------------------------------------------------
 
-/// Encode a 16-bit grayscale image into a conformant JPEG 2000 (T.800)
+/// Encode a 1–16 bit grayscale image into a conformant JPEG 2000 (T.800)
 /// codestream.
 ///
 /// `pixels` is a row-major buffer of length `img_width · img_height`. The
-/// resulting codestream is single-tile, single-component, reversible 5/3, LRCP,
-/// one quality layer.
+/// resulting codestream is single-component with optional preview layers. Defaults to reversible 5/3 and LRCP. Set [`Jpeg2kOptions::signed`] for signed samples,
+/// passing each `i16` as `u16` to preserve its bits.
 pub fn encode(
     pixels: &[u16],
     img_width: u32,
@@ -209,7 +348,83 @@ pub fn encode(
     options: &Jpeg2kOptions,
     w: &mut dyn Write,
 ) -> Result<(), CodecError> {
+    encode_samples::<1, _>(
+        pixels.iter().map(|&v| [v]),
+        img_width,
+        img_height,
+        options,
+        w,
+    )
+}
+
+/// Encode unsigned RGB triplets, optionally applying RCT or ICT.
+pub fn encode_rgb(
+    pixels: &[[u16; 3]],
+    width: u32,
+    height: u32,
+    options: &Jpeg2kOptions,
+    w: &mut dyn Write,
+) -> Result<(), CodecError> {
+    encode_samples::<3, _>(pixels.iter().copied(), width, height, options, w)
+}
+
+/// Encode wide grayscale words. Signed values are sign-extended i32 cast to u32.
+pub fn encode_gray32(
+    pixels: &[u32],
+    width: u32,
+    height: u32,
+    options: &Jpeg2kOptions,
+    w: &mut dyn Write,
+) -> Result<(), CodecError> {
+    encode_samples::<1, _>(pixels.iter().map(|&v| [v]), width, height, options, w)
+}
+
+/// Encode wide unsigned RGB triplets.
+pub fn encode_rgb32(
+    pixels: &[[u32; 3]],
+    width: u32,
+    height: u32,
+    options: &Jpeg2kOptions,
+    w: &mut dyn Write,
+) -> Result<(), CodecError> {
+    encode_samples::<3, _>(pixels.iter().copied(), width, height, options, w)
+}
+
+/// Encode up to 38 significant bits. Signed samples are sign-extended i64 cast to u64.
+/// Reversible coding fails if a transformed magnitude exceeds the QCD bit budget.
+pub fn encode_gray64(
+    pixels: &[u64],
+    width: u32,
+    height: u32,
+    options: &Jpeg2kOptions,
+    w: &mut dyn Write,
+) -> Result<(), CodecError> {
+    encode_samples::<1, _>(pixels.iter().map(|&v| [v]), width, height, options, w)
+}
+
+/// Encode RGB triplets with up to 38 significant bits per channel.
+pub fn encode_rgb64(
+    pixels: &[[u64; 3]],
+    width: u32,
+    height: u32,
+    options: &Jpeg2kOptions,
+    w: &mut dyn Write,
+) -> Result<(), CodecError> {
+    encode_samples::<3, _>(pixels.iter().copied(), width, height, options, w)
+}
+
+fn encode_samples<const N: usize, S: Sample>(
+    pixels: impl ExactSizeIterator<Item = [S; N]>,
+    img_width: u32,
+    img_height: u32,
+    options: &Jpeg2kOptions,
+    w: &mut dyn Write,
+) -> Result<(), CodecError> {
     options.validate()?;
+    S::check(options.precision)?;
+    if N >= 3 && options.signed {
+        return Err(CodecError::Unsupported("signed RGB".into()));
+    }
 
     let width = img_width as usize;
     let height = img_height as usize;
@@ -223,71 +438,671 @@ pub fn encode(
             actual: pixels.len(),
         });
     }
+    if expected as u64 > S::MAX_SAMPLES / N as u64 {
+        return Err(CodecError::InvalidData("too many samples".into()));
+    }
     if width == 0 || height == 0 {
         return Err(CodecError::InvalidData("image has zero dimension".into()));
     }
 
-    let num_levels = options.num_decomp_levels;
-    let xcb = options.cb_width_exp; // actual exponents
-    let ycb = options.cb_height_exp;
+    if options.component_coding.iter().skip(N).any(Option::is_some) {
+        return Err(CodecError::InvalidData(
+            "coding override for absent component".into(),
+        ));
+    }
 
-    // DC level shift: unsigned samples → signed, centred about zero.
-    let component: Vec<i32> = pixels.iter().map(|&v| v as i32 - DC_SHIFT).collect();
-
-    // SIZ: single unsigned 16-bit component, zero origins, one tile = image.
-    let comp_info = vec![ComponentInfo {
-        precision: BIT_DEPTH,
-        signed: false,
+    let info = ComponentInfo {
+        precision: options.precision,
+        signed: options.signed,
         x_rsiz: 1,
         y_rsiz: 1,
-    }];
-    let siz = build_siz(img_width, img_height, comp_info, 0, 0);
-
-    // COD from options (stores cb exponents offset by −2 per A.6.1).
-    let cod = build_cod(num_levels, xcb, ycb);
-
-    // QCD: real E-10 exponents in spec order, guard bits G = 2.
-    let qcd = QcdMarker {
-        sqcd: 0,
-        guard_bits: GUARD_BITS,
-        step_sizes: qcd_epsilons(num_levels),
     };
-
-    // Encode the single tile-component. `mb_for` derives from the same
-    // `qcd_epsilon` the QCD marker used — single source of truth.
-    let tile_bitstream = encode_tile(
-        &component,
+    let mut components: Vec<_> = (0..N).map(|_| Vec::with_capacity(expected)).collect();
+    for pixel in pixels {
+        for (plane, word) in components.iter_mut().zip(pixel) {
+            plane.push(info.center(word)?);
+        }
+    }
+    encode_planes(
+        components.into_iter().map(Plane::Integer).collect(),
+        vec![info; N],
         img_width,
         img_height,
-        num_levels,
-        xcb,
-        ycb,
-        |kind, _level| mb_from_epsilon(qcd_epsilon(kind), GUARD_BITS),
-    )?;
+        options,
+        None,
+        w,
+    )
+}
 
+/// Encode native planes, optionally transforming the first three. The image supplies
+/// the origin, sampling, signedness and precision. Options control the tile
+/// grid, coding and packet layout. Tile coordinates are absolute.
+pub fn encode_planar(
+    image: &PlanarImage,
+    options: &Jpeg2kOptions,
+    w: &mut dyn Write,
+) -> Result<(), CodecError> {
+    encode_native(image, options, w)
+}
+
+/// Encode native planes with up to 32 significant bits per sample.
+pub fn encode_planar32(
+    image: &PlanarImage<u32>,
+    options: &Jpeg2kOptions,
+    w: &mut dyn Write,
+) -> Result<(), CodecError> {
+    encode_native(image, options, w)
+}
+
+/// Encode native planes with up to 38 significant bits per component.
+pub fn encode_planar64(
+    image: &PlanarImage<u64>,
+    options: &Jpeg2kOptions,
+    w: &mut dyn Write,
+) -> Result<(), CodecError> {
+    encode_native(image, options, w)
+}
+
+fn encode_native<S: Sample>(
+    image: &PlanarImage<S>,
+    options: &Jpeg2kOptions,
+    w: &mut dyn Write,
+) -> Result<(), CodecError> {
+    let count = image.components.len();
+    if !(1..=16384).contains(&count)
+        || image.width == 0
+        || image.height == 0
+        || u64::from(image.width) * u64::from(image.height) > MAX_IMAGE_AREA
+    {
+        return Err(CodecError::InvalidData(
+            "invalid planar image dimensions or component count".into(),
+        ));
+    }
+    let mut options = options.clone();
+    options.image_origin = image.origin;
+    // The widest component determines the available preview and scalar
+    // ranges. The first still supplies the default QCD for other planes.
+    options.precision = image.components.iter().map(|c| c.precision).max().unwrap();
+    options.validate()?;
+    options.precision = image.components[0].precision;
+    if options
+        .component_coding
+        .iter()
+        .skip(count)
+        .any(Option::is_some)
+    {
+        return Err(CodecError::InvalidData(
+            "coding override for absent component".into(),
+        ));
+    }
+    let overflow = || CodecError::InvalidData("invalid reference grid".into());
+    let frame = Rect {
+        x0: image.origin.0,
+        y0: image.origin.1,
+        x1: image
+            .origin
+            .0
+            .checked_add(image.width)
+            .ok_or_else(overflow)?,
+        y1: image
+            .origin
+            .1
+            .checked_add(image.height)
+            .ok_or_else(overflow)?,
+    };
+    // T.800 B.12.1.3–4 require power-of-two sampling when precinct
+    // positions are interleaved across components (RPCL and PCRL).
+    let interleaves_positions =
+        |order| matches!(order, ProgressionOrder::Rpcl | ProgressionOrder::Pcrl);
+    let requires_binary_grid = if options.progression_changes.is_empty() {
+        interleaves_positions(options.progression)
+    } else {
+        options
+            .progression_changes
+            .iter()
+            .any(|p| interleaves_positions(p.order))
+    };
+    if requires_binary_grid
+        && image
+            .components
+            .iter()
+            .any(|p| !p.sampling.0.is_power_of_two() || !p.sampling.1.is_power_of_two())
+    {
+        return Err(CodecError::InvalidData(
+            "RPCL and PCRL require power-of-two sampling intervals".into(),
+        ));
+    }
+    let mut infos = Vec::with_capacity(count);
+    let mut components = Vec::with_capacity(count);
+    let mut total = 0;
+    for plane in &image.components {
+        let info = ComponentInfo {
+            precision: plane.precision,
+            signed: plane.signed,
+            x_rsiz: plane.sampling.0,
+            y_rsiz: plane.sampling.1,
+        };
+        info.validate()?;
+        S::check(info.precision)?;
+        let rect = frame.sampled(info.step());
+        total += rect.area();
+        if total > S::MAX_SAMPLES
+            || rect.is_empty()
+            || (rect.width(), rect.height()) != (plane.width, plane.height)
+        {
+            return Err(CodecError::InvalidData(
+                "invalid native plane dimensions".into(),
+            ));
+        }
+        if plane.samples.len() != rect.area() as usize {
+            return Err(CodecError::DimensionMismatch {
+                expected: rect.area() as usize,
+                actual: plane.samples.len(),
+            });
+        }
+        components.push(
+            plane
+                .samples
+                .iter()
+                .map(|&v| info.center(v))
+                .collect::<Result<Vec<_>, _>>()?,
+        );
+        infos.push(info);
+    }
+    encode_planes(
+        components.into_iter().map(Plane::Integer).collect(),
+        infos,
+        image.width,
+        image.height,
+        &options,
+        None,
+        w,
+    )
+}
+
+fn crop_plane<T: Copy>(plane: &[T], bounds: Rect, rect: Rect) -> Vec<T> {
+    let mut samples = Vec::with_capacity(rect.area() as usize);
+    for y in rect.y0..rect.y1 {
+        let row = (y - bounds.y0) as usize * bounds.width() as usize;
+        samples.extend_from_slice(
+            &plane[row + (rect.x0 - bounds.x0) as usize..row + (rect.x1 - bounds.x0) as usize],
+        );
+    }
+    samples
+}
+
+fn encoding_siz(
+    img_width: u32,
+    img_height: u32,
+    comp_info: Vec<ComponentInfo>,
+    options: &Jpeg2kOptions,
+) -> Result<SizMarker, CodecError> {
+    let (ox, oy) = options.image_origin;
+    let (tx, ty) = options.tile_origin;
+    let overflow = || CodecError::InvalidData("invalid JPEG 2000 reference grid".into());
+    let mut siz = build_siz(
+        ox.checked_add(img_width).ok_or_else(overflow)?,
+        oy.checked_add(img_height).ok_or_else(overflow)?,
+        comp_info,
+        options.tile_width,
+        options.tile_height,
+    );
+
+    siz.x_osiz = ox;
+    siz.y_osiz = oy;
+    siz.x_tosiz = tx;
+    siz.y_tosiz = ty;
+    if options.tile_width == 0 {
+        siz.x_tsiz = siz.x_siz.checked_sub(tx).ok_or_else(overflow)?;
+    }
+    if options.tile_height == 0 {
+        siz.y_tsiz = siz.y_siz.checked_sub(ty).ok_or_else(overflow)?;
+    }
+
+    Ok(siz)
+}
+
+fn encode_planes<T: Coefficient>(
+    mut components: Vec<Plane<T>>,
+    comp_info: Vec<ComponentInfo>,
+    img_width: u32,
+    img_height: u32,
+    options: &Jpeg2kOptions,
+    component_header: Option<&mct::Encoding>,
+    w: &mut dyn Write,
+) -> Result<(), CodecError> {
+    for region in &options.regions_of_interest {
+        if region.x.end > img_width
+            || region.y.end > img_height
+            || region
+                .component
+                .is_some_and(|c| usize::from(c) >= components.len())
+        {
+            return Err(CodecError::InvalidData(
+                "region of interest outside image or component range".into(),
+            ));
+        }
+    }
+    let wide = components.len() > 256;
+    if (wide && options.progression_changes.len() > (u16::MAX as usize - 2) / 9)
+        || (!wide
+            && options
+                .progression_changes
+                .iter()
+                .any(|v| v.components.end > 256))
+    {
+        return Err(CodecError::InvalidData(
+            "progression changes exceed POC field widths".into(),
+        ));
+    }
+    let (ox, oy) = options.image_origin;
+    let overflow = || CodecError::InvalidData("invalid JPEG 2000 reference grid".into());
+    let mut siz = encoding_siz(img_width, img_height, comp_info, options)?;
+
+    let coding = |style: &crate::ComponentCoding| {
+        let mut cod = build_cod(
+            style.num_decomp_levels,
+            style.cb_width_exp,
+            style.cb_height_exp,
+        );
+        if options.spatial_kernel.is_some() {
+            cod.transform = TransformType::Custom(2);
+        } else if options.quantization.is_lossy() {
+            cod.transform = TransformType::Irreversible97;
+        }
+        cod.cb_style = options.code_block_style;
+        cod.block_coding = if options.ht_block_coding == HtBlockCoding::Mixed {
+            BlockCoding::Mixed
+        } else if options.high_throughput {
+            // Only the vertical causal flag applies to pure HT components.
+            cod.cb_style = crate::CodeBlockStyle::from_bits(options.code_block_style.bits() & 8);
+            BlockCoding::Ht
+        } else {
+            BlockCoding::Part1
+        };
+        if !style.precinct_exponents.is_empty() {
+            cod.scod = CODING_STYLE_PRECINCTS_USER;
+            cod.precinct_sizes = style
+                .precinct_exponents
+                .iter()
+                .map(|&(x, y)| x | (y << 4))
+                .collect();
+        }
+        cod
+    };
+    let mut cod = coding(&options.default_coding());
+    if options.multi_component_transform {
+        if siz.components.len() < 3
+            || siz.components[..3]
+                .iter()
+                .any(|c| c.step() != siz.components[0].step())
+        {
+            return Err(CodecError::InvalidData(
+                "MCT requires three matching sample grids".into(),
+            ));
+        }
+        cod.mct = 1;
+    }
+    cod.num_layers = 1 + options.preview_layers.len() as u16;
+    cod.progression = options.progression;
+    if options.sop {
+        cod.scod |= CODING_STYLE_SOP;
+    }
+    if options.eph {
+        cod.scod |= CODING_STYLE_EPH;
+    }
+    // Each reversible difference can need one more bit than the widest
+    // input. Preserve the original sample precisions in SIZ.
+    let rct = options.multi_component_transform && !options.quantization.is_lossy();
+    let default_precision = if rct {
+        siz.components[..3]
+            .iter()
+            .map(|c| c.precision)
+            .max()
+            .unwrap()
+    } else {
+        options.precision
+    };
+    let quantization = |precision: u8, num_levels: u8| {
+        let mut q = QcdMarker {
+            sqcd: 0,
+            guard_bits: GUARD_BITS + u8::from(rct),
+            step_sizes: Vec::new(),
+            mantissas: Vec::new(),
+        };
+        match &options.quantization {
+            Quantization::Reversible => {
+                // Five exponent bits and three guard bits give at most
+                // 37 magnitude planes (T.800 E-2). Use all available
+                // headroom per band. The block encoder checks actual magnitudes.
+                let growth = if num_levels == 0 { 0 } else { 2 };
+                let extra = (precision + growth)
+                    .saturating_sub(31)
+                    .min(7 - q.guard_bits);
+                q.guard_bits += extra;
+                q.step_sizes = qcd_epsilons(precision - extra, num_levels);
+                for exponent in &mut q.step_sizes {
+                    *exponent = (*exponent).min(31);
+                }
+            }
+            Quantization::ScalarDerived(step) => {
+                q.sqcd = 1;
+                q.step_sizes.push(i16::from(step.exponent));
+                q.mantissas.push(step.mantissa);
+            }
+            Quantization::ScalarExpounded(steps) => {
+                q.sqcd = 2;
+                for step in steps.iter().cycle().take(1 + 3 * usize::from(num_levels)) {
+                    q.step_sizes.push(i16::from(step.exponent));
+                    q.mantissas.push(step.mantissa);
+                }
+            }
+        }
+        q
+    };
+    let default_qcd = quantization(default_precision, cod.decomp_levels);
+    let mut bands = Vec::with_capacity(siz.components.len());
     let mut cw = CodestreamWriter::new();
     cw.write_soc();
+    if options.high_throughput {
+        siz.rsiz |= 0x4000;
+    }
+    if let Some(header) = component_header {
+        siz.rsiz |= 0x8100 | header.capabilities;
+        cod.mct = mct::flags(&options.part2_transform);
+    }
+    if options.has_point_transforms() {
+        siz.rsiz |= 0x8200;
+    }
+    if let Some(kernel) = &options.spatial_kernel {
+        siz.rsiz |= kernel.capability();
+    }
     cw.write_siz(&siz);
+    // Compile the kernel for the tile styles, but keep CAP next to SIZ.
+    let mut atk = ByteWriter::default();
+    let kernel = options
+        .spatial_kernel
+        .as_ref()
+        .map(|k| k.write_atk(2, options.wavelet_parameter_format, &mut atk))
+        .transpose()?;
+    let mut overrides = options
+        .component_coding
+        .iter()
+        .map(|v| v.as_ref().map(coding))
+        .collect::<Vec<_>>();
+    if let HtBlockCoding::Part1Components(indices) = &options.ht_block_coding {
+        overrides.resize_with(siz.components.len(), || None);
+        for &c in indices {
+            let entry = overrides
+                .get_mut(usize::from(c))
+                .ok_or_else(|| CodecError::InvalidData("Part 1 component outside SIZ".into()))?;
+            let style = entry.get_or_insert_with(|| cod.clone());
+            style.block_coding = BlockCoding::Part1;
+            style.cb_style = options.code_block_style;
+        }
+    }
+    let styles: Vec<_> = siz
+        .components
+        .iter()
+        .enumerate()
+        .map(|(c, info)| {
+            let style = if let Some(Some(style)) = overrides.get(c) {
+                style
+            } else {
+                &cod
+            };
+            let precision = if rct && c < 3 {
+                default_precision
+            } else {
+                info.precision
+            };
+            if style.decomp_levels != cod.decomp_levels || precision != default_precision {
+                let q = quantization(precision, style.decomp_levels);
+                bands.push(Cow::Owned(
+                    quantization_bands(&q, style.decomp_levels).into_owned(),
+                ));
+            } else {
+                bands.push(quantization_bands(&default_qcd, style.decomp_levels));
+            }
+            // H.2.2: separate every background magnitude from the
+            // selected coefficients, across all tiles of this component.
+            let mut roi = 0;
+            if options
+                .regions_of_interest
+                .iter()
+                .any(|r| r.component.is_none_or(|index| usize::from(index) == c))
+            {
+                let q = &bands[c];
+                let max_exp = *q.step_sizes.iter().max().unwrap();
+                roi = mb_from_epsilon(max_exp as u8, q.guard_bits) as u8;
+            }
+            TileStyle {
+                cod: style,
+                reversible: !options.quantization.is_lossy(),
+                kernel: kernel.as_ref(),
+                step: info.step(),
+                roi,
+            }
+        })
+        .collect();
+    if options.high_throughput {
+        cw.write_cap(
+            &bands,
+            &styles,
+            options,
+            component_header.is_some_and(mct::Encoding::has_tile_offsets),
+        );
+    }
+    cw.bw.write_bytes(&atk.into_bytes());
     cw.write_cod(&cod);
-    cw.write_qcd(&qcd);
-
-    // Psot (T.800 A.4.2): length from the first byte of the SOT marker to the
-    // end of the tile-part data = SOT segment (12) + SOD marker (2) + data.
-    let psot = 12u32
-        .checked_add(2)
-        .and_then(|v| v.checked_add(tile_bitstream.len() as u32))
-        .ok_or_else(|| CodecError::InvalidData("tile-part length overflow".into()))?;
-    let sot = SotMarker {
-        tile_index: 0,
-        tile_part_len: psot,
-        tile_part_idx: 0,
-        num_tile_parts: 1,
+    cw.write_quantization(None, &default_qcd);
+    let offsets = &options.component_registration;
+    if !offsets.is_empty() {
+        if offsets.len() != siz.components.len() || offsets.len() > (u16::MAX as usize - 2) / 4 {
+            return Err(CodecError::InvalidData(
+                "invalid JPEG 2000 CRG component count".into(),
+            ));
+        }
+        cw.bw.write_u16(MARKER_CRG);
+        cw.bw.write_u16(2 + 4 * offsets.len() as u16);
+        for &(x, y) in offsets {
+            cw.bw.write_u16(x);
+            cw.bw.write_u16(y);
+        }
+    }
+    for (c, style) in styles.iter().enumerate() {
+        if overrides.get(c).is_some_and(Option::is_some) {
+            cw.write_coc(c as u16, style.cod);
+        }
+        let precision = if rct && c < 3 {
+            default_precision
+        } else {
+            siz.components[c].precision
+        };
+        if style.cod.decomp_levels != cod.decomp_levels || precision != default_precision {
+            let q = if default_qcd.sqcd == 1 {
+                &default_qcd
+            } else {
+                &bands[c]
+            };
+            cw.write_quantization(Some(c as u16), q);
+        }
+        if style.roi != 0 {
+            cw.write_rgn(c as u16, style.roi);
+        }
+    }
+    let frame = Rect {
+        x0: ox,
+        y0: oy,
+        x1: siz.x_siz,
+        y1: siz.y_siz,
     };
-    cw.write_sot(&sot);
-    cw.write_sod();
-    cw.write_bytes(&tile_bitstream);
+    let grid = tile_grid(&siz)?;
+    let raw_points;
+    let points = if let Some(header) = component_header {
+        header.write_main(&mut cw.bw, &options.part2_transform);
+        &header.points
+    } else {
+        raw_points = nlt::Encoding::new(options, components.len(), |c| {
+            let info = &siz.components[c];
+            (info.precision, info.signed)
+        })?;
+        &raw_points
+    };
+    points.write_main(&mut cw.bw, grid.len())?;
+    cw.write_poc(&options.progression_changes);
+    // Keep the main header open until the tile lengths and packed headers are known.
+    let progressive = options.high_throughput
+        && cod.progression == ProgressionOrder::Rpcl
+        && options.progression_changes.is_empty();
+    let mut lengths = Vec::new();
+    let mut ppm = (options.packet_headers == crate::PacketHeaders::Main)
+        .then(|| PackedWriter::new(MARKER_PPM));
+    let main =
+        (progressive || ppm.is_some()).then(|| std::mem::replace(&mut cw, CodestreamWriter::new()));
+    for (index, &tile) in grid.iter().enumerate() {
+        let mut local = CodestreamWriter::new();
+        if let Some(header) = component_header {
+            let transform = options
+                .part2_tile_transforms
+                .get(&(index as u16))
+                .or_else(|| {
+                    header
+                        .overrides_offsets(index as u16)
+                        .then_some(&options.part2_transform)
+                });
+            if let Some(transform) = transform {
+                let tile_flags = mct::flags(transform);
+                if tile_flags != cod.mct {
+                    local.write_cod(&CodMarker {
+                        mct: tile_flags,
+                        ..cod.clone()
+                    });
+                    // Tile COD takes precedence over main-header COC.
+                    for (c, style) in overrides.iter().enumerate() {
+                        if let Some(style) = style {
+                            local.write_coc(c as u16, style);
+                        }
+                    }
+                }
+                header.write_definition(&mut local.bw, transform, Some(index as u16));
+            }
+            header.check_work(transform.unwrap_or(&options.part2_transform), tile.area())?;
+        }
+        points.write_tile(&mut local.bw, index as u16);
+        let mut planes = if grid.len() == 1 {
+            std::mem::take(&mut components)
+        } else {
+            components
+                .iter()
+                .zip(&styles)
+                .map(|(plane, style)| {
+                    let bounds = frame.sampled(style.step);
+                    let rect = tile.sampled(style.step);
+                    match plane {
+                        Plane::Integer(p) => Plane::Integer(crop_plane(p, bounds, rect)),
+                        Plane::Float(p) => Plane::Float(crop_plane(p, bounds, rect)),
+                    }
+                })
+                .collect()
+        };
+        // Annex J analysis already consumed point-transformed input planes.
+        // Other raw inputs are still centered and in native sampling order.
+        if component_header.is_none() && options.has_point_transforms() {
+            for (c, plane) in planes.iter_mut().enumerate() {
+                if let Plane::Integer(samples) = plane {
+                    points.apply(index as u16, c as u16, samples, true)?;
+                }
+            }
+        }
+        let planes: Vec<_> = planes
+            .into_iter()
+            .map(|plane| match plane {
+                Plane::Integer(buf) if options.quantization.is_lossy() => {
+                    Plane::Float(buf.into_iter().map(|v| v.into() as f32).collect())
+                }
+                other => other,
+            })
+            .collect();
+        let mut ppt = (options.packet_headers == crate::PacketHeaders::TilePart)
+            .then(|| PackedWriter::new(MARKER_PPT));
+        let (tile_bitstream, offsets) = encode_components(
+            planes,
+            tile,
+            &cod,
+            &styles,
+            options,
+            ppm.as_mut().or(ppt.as_mut()),
+            |c, kind, level| {
+                let i = qcd_band_index(kind, level, styles[c].cod.decomp_levels);
+                let q = &bands[c];
+                let mb = mb_from_epsilon(q.step_sizes[i] as u8, q.guard_bits);
+                let step = if q.sqcd == 0 {
+                    1.0
+                } else {
+                    scalar_step(
+                        q,
+                        i,
+                        siz.components[c].precision
+                            + if kernel.is_some() { gain_log2(kind) } else { 0 },
+                    )
+                };
+                (mb, step)
+            },
+        )?;
+        if let Some(writer) = &mut ppm {
+            writer.finish_part();
+        }
+        let ppt = ppt
+            .map(PackedWriter::finish)
+            .transpose()?
+            .unwrap_or_default();
+        // Inline RPCL starts a new tile-part at each resolution. Packed
+        // headers cover an entire tile and belong to its single tile-part.
+        let parts = offsets.len().max(1) as u8;
+        let local = local.into_bytes();
+        let mut start = 0;
+        let ends = offsets.into_iter().skip(1).chain([tile_bitstream.len()]);
+        for (part, end) in ends.enumerate() {
+            let payload = &tile_bitstream[start..end];
+            start = end;
+            let headers = if part == 0 {
+                local.len() + ppt.len()
+            } else {
+                0
+            };
+            let length = u32::try_from(payload.len())
+                .ok()
+                .and_then(|n| n.checked_add(14))
+                .and_then(|n| n.checked_add(u32::try_from(headers).ok()?))
+                .ok_or_else(overflow)?;
+            if progressive {
+                lengths.push((index as u16, length));
+            }
+            cw.write_sot(&SotMarker {
+                tile_index: index as u16,
+                tile_part_len: length,
+                tile_part_idx: part as u8,
+                num_tile_parts: parts,
+            });
+            if part == 0 {
+                cw.write_bytes(&local);
+                cw.write_bytes(&ppt);
+            }
+            cw.write_sod();
+            cw.write_bytes(payload);
+        }
+    }
     cw.write_eoc();
 
+    if let Some(mut main) = main {
+        main.write_tlm(&lengths)?;
+        let packed = ppm.map(PackedWriter::finish).transpose()?;
+        w.write_all(&main.into_bytes())?;
+        if let Some(bytes) = packed {
+            w.write_all(&bytes)?;
+        }
+    }
     let bytes = cw.into_bytes();
     w.write_all(&bytes).map_err(CodecError::Io)?;
     Ok(())
@@ -316,8 +1131,42 @@ pub enum LegacyPolicy {
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct DecodeOptions {
+    /// Require a Part 15 HT codestream instead of Part 1.
+    pub high_throughput: bool,
+    /// HLG display peak in cd/m² for HDR JPH rendering. Defaults to 1000.
+    /// Ignored for PQ, which encodes absolute luminance.
+    #[cfg(feature = "htj2k")]
+    pub hlg_peak_nits: Option<std::num::NonZeroU16>,
+    /// Require RPCL progression, a TLM marker and a base dimension at most 64.
+    pub require_rpcl: bool,
+    /// Require a component transform. True selects reversible, false irreversible.
+    pub require_color_transform: Option<bool>,
+    /// Omit this many finest wavelet resolutions. Each step halves both grid
+    /// coordinates, rounding endpoints up. Layout and limits apply before
+    /// reduction. Every tile component must have at least this many levels.
+    pub reduce: u8,
+    /// Reconstruct at most this many quality layers per tile. The complete
+    /// codestream is still required except for JPP and JPT responses.
+    /// None decodes all available layers.
+    pub max_layers: Option<std::num::NonZeroU16>,
     /// Legacy-format handling policy.
     pub legacy: LegacyPolicy,
+    /// Reject irreversible transforms for lossless-only transfer syntaxes.
+    pub require_reversible: bool,
+    /// Reject a component transform when the container specifies independent
+    /// color samples that the caller will convert after decoding.
+    pub require_independent_components: bool,
+    /// Reject Part 1 RCT/ICT while allowing Annex J transforms across frames.
+    pub forbid_part1_color_transform: bool,
+    /// Limit on native samples and, separately, on rendered RGB or RGBA samples.
+    pub max_samples: Option<usize>,
+    /// Require this native (width, height, component count) before reconstruction.
+    /// Every plane must have the specified dimensions unless
+    /// [`Self::allow_subsampled_chroma`] is set.
+    pub expected_layout: Option<(u32, u32, usize)>,
+    /// Also accept a full-grid first plane with two equally sampled chroma
+    /// planes in `expected_layout`. Planar decoding still returns native samples.
+    pub allow_subsampled_chroma: bool,
 }
 
 /// Whether the `legacy-decode` feature (and therefore the legacy decode path) is
@@ -329,14 +1178,209 @@ const LEGACY_AVAILABLE: bool = cfg!(feature = "legacy-decode");
 // ---------------------------------------------------------------------------
 
 /// Everything the decoder needs, recovered from a single bounds-checked walk.
-struct Parsed {
+struct Parsed<'a> {
+    registration: Option<&'a [u8]>,
+    coded_infos: Option<Vec<ComponentInfo>>,
+    pre_nlt: Option<Vec<ComponentInfo>>,
+    high_throughput: bool,
+    tlm: bool,
+    infos: Vec<ComponentInfo>,
     cod: CodMarker,
     qcd: QcdMarker,
+    components: Overrides,
+    changes: Vec<ProgressionChange>,
     img_w: u32,
     img_h: u32,
-    /// Byte range of the tile-part data (the LRCP packets / legacy payload),
-    /// i.e. the bytes between the SOD marker and the end of the tile-part.
-    payload: std::ops::Range<usize>,
+    tiles: Vec<Tile<'a>>,
+}
+
+#[derive(Default)]
+struct Overrides {
+    kernels: BTreeMap<u8, Arc<atk::Kernel>>,
+    nlt: BTreeMap<usize, nlt::Nlt>,
+    roi: BTreeMap<usize, u8>,
+    coding: BTreeMap<usize, CodMarker>,
+    quantization: BTreeMap<usize, QcdMarker>,
+}
+
+struct Tile<'a> {
+    jpt_prefix: bool,
+    pipeline: Option<Arc<mct::Pipeline>>,
+    cod: Option<CodMarker>,
+    qcd: Option<QcdMarker>,
+    components: Overrides,
+    changes: Vec<ProgressionChange>,
+    bounds: Rect,
+    bytes: Cow<'a, [u8]>,
+    precincts: Option<BTreeMap<u64, crate::tile::PrecinctBin>>,
+    headers: Option<Headers<'a>>,
+    parts: u16,
+    declared: u8,
+}
+
+impl Tile<'_> {
+    fn coding<'a>(&'a self, main: &'a Parsed, c: usize) -> &'a CodMarker {
+        // T.800 A.6: tile component > tile default > main component > main default.
+        self.components
+            .coding
+            .get(&c)
+            .or(self.cod.as_ref())
+            .or(main.components.coding.get(&c))
+            .unwrap_or(&main.cod)
+    }
+
+    fn quantization<'a>(&'a self, main: &'a Parsed, c: usize) -> &'a QcdMarker {
+        self.components
+            .quantization
+            .get(&c)
+            .or(self.qcd.as_ref())
+            .or(main.components.quantization.get(&c))
+            .unwrap_or(&main.qcd)
+    }
+}
+
+trait Sample: Copy + Default + From<u16> {
+    type Coeff: Coefficient;
+    const BITS: u8;
+    const MAX_SAMPLES: u64 = MAX_IMAGE_AREA * 16 / Self::BITS as u64;
+    fn value(self, signed: bool) -> i64;
+    fn word(v: i64) -> Self;
+    fn check(precision: u8) -> Result<(), CodecError> {
+        if precision > Self::BITS {
+            return Err(CodecError::Unsupported(format!(
+                "{}-bit output cannot hold {precision}-bit samples",
+                Self::BITS
+            )));
+        }
+        Ok(())
+    }
+}
+
+impl Sample for u16 {
+    type Coeff = i32;
+    const BITS: u8 = 16;
+    fn value(self, signed: bool) -> i64 {
+        if signed {
+            i64::from(self as i16)
+        } else {
+            i64::from(self)
+        }
+    }
+    fn word(v: i64) -> Self {
+        v as Self
+    }
+}
+
+impl Sample for u32 {
+    type Coeff = i64;
+    const BITS: u8 = 32;
+    fn value(self, signed: bool) -> i64 {
+        if signed {
+            i64::from(self as i32)
+        } else {
+            i64::from(self)
+        }
+    }
+    fn word(v: i64) -> Self {
+        v as Self
+    }
+}
+
+impl Sample for u64 {
+    type Coeff = i64;
+    const BITS: u8 = 64;
+    fn value(self, signed: bool) -> i64 {
+        if signed {
+            self as i64
+        } else {
+            // Unsigned inputs above i64::MAX must fail the precision check.
+            i64::try_from(self).unwrap_or(i64::MAX)
+        }
+    }
+    fn word(v: i64) -> Self {
+        v as Self
+    }
+}
+
+impl ComponentInfo {
+    fn center<S: Sample>(&self, word: S) -> Result<S::Coeff, CodecError> {
+        let half = 1i64 << (self.precision - 1);
+        let sample = word.value(self.signed) - if self.signed { 0 } else { half };
+        if !(-half..half).contains(&sample) {
+            return Err(CodecError::InvalidData(format!(
+                "sample outside {}-bit range",
+                self.precision
+            )));
+        }
+        Ok(S::Coeff::from_i64(sample))
+    }
+    fn step(&self) -> (u8, u8) {
+        (self.x_rsiz, self.y_rsiz)
+    }
+    fn validate(&self) -> Result<(), CodecError> {
+        if !(1..=38).contains(&self.precision) {
+            return Err(CodecError::Unsupported(
+                "only 1 to 38-bit samples supported".into(),
+            ));
+        }
+        if self.x_rsiz == 0 || self.y_rsiz == 0 {
+            return Err(CodecError::InvalidData(
+                "zero component sampling factor".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn validate_planes(siz: &SizMarker) -> Result<(), CodecError> {
+    let frame = Rect {
+        x0: siz.x_osiz,
+        y0: siz.y_osiz,
+        x1: siz.x_siz,
+        y1: siz.y_siz,
+    };
+    let mut total = 0;
+    for info in &siz.components {
+        info.validate()?;
+        let bounds = frame.sampled(info.step());
+        if bounds.is_empty() {
+            return Err(CodecError::InvalidData("empty image component".into()));
+        }
+        total += bounds.area();
+        if total > MAX_IMAGE_AREA {
+            return Err(CodecError::InvalidData("too many component samples".into()));
+        }
+    }
+    Ok(())
+}
+
+fn tile_grid(siz: &SizMarker) -> Result<Vec<Rect>, CodecError> {
+    if siz.x_tosiz > siz.x_osiz
+        || siz.y_tosiz > siz.y_osiz
+        || siz.x_osiz - siz.x_tosiz >= siz.x_tsiz
+        || siz.y_osiz - siz.y_tosiz >= siz.y_tsiz
+    {
+        return Err(CodecError::InvalidData(
+            "first tile must contain image origin".into(),
+        ));
+    }
+    let nx = siz.num_x_tiles();
+    let count = nx
+        .checked_mul(siz.num_y_tiles())
+        .filter(|&v| v <= 65535)
+        .ok_or_else(|| CodecError::InvalidData("too many JPEG 2000 tiles".into()))?;
+    Ok((0..count)
+        .map(|i| {
+            let x0 = siz.x_tosiz + (i % nx) * siz.x_tsiz;
+            let y0 = siz.y_tosiz + (i / nx) * siz.y_tsiz;
+            Rect {
+                x0: x0.max(siz.x_osiz),
+                y0: y0.max(siz.y_osiz),
+                x1: x0.saturating_add(siz.x_tsiz).min(siz.x_siz),
+                y1: y0.saturating_add(siz.y_tsiz).min(siz.y_siz),
+            }
+        })
+        .collect())
 }
 
 /// Read one marker segment's length and return the absolute index one past its
@@ -360,7 +1404,7 @@ fn seek_to(br: &mut ByteReader, end: usize) -> Result<(), CodecError> {
     br.skip(end - br.position()).map_err(io_err)
 }
 
-fn read_siz(br: &mut ByteReader) -> Result<(SizMarker, u32, u32), CodecError> {
+fn read_siz(br: &mut ByteReader, channels: usize) -> Result<(SizMarker, u32, u32), CodecError> {
     let length = br.read_u16().map_err(io_err)?;
     let end = seg_content_end(br, length)?;
     let rsiz = br.read_u16().map_err(io_err)?;
@@ -374,55 +1418,41 @@ fn read_siz(br: &mut ByteReader) -> Result<(SizMarker, u32, u32), CodecError> {
     let y_tosiz = br.read_u32().map_err(io_err)?;
     let num_comps = br.read_u16().map_err(io_err)?;
 
-    // Support matrix: single component only.
-    if num_comps != 1 {
+    if rsiz & 0x8100 != 0x8100 && channels != 0 && usize::from(num_comps) != channels {
         return Err(CodecError::Unsupported(format!(
-            "only single-component images supported (Csiz = {num_comps})"
+            "expected {channels} components (Csiz = {num_comps})"
         )));
     }
-
-    let ssiz = br.read_u8().map_err(io_err)?;
-    let x_rsiz = br.read_u8().map_err(io_err)?;
-    let y_rsiz = br.read_u8().map_err(io_err)?;
-    let signed = (ssiz & 0x80) != 0;
-    let precision = (ssiz & 0x7F) + 1;
-    // Support matrix: exactly unsigned 16-bit (Ssiz raw value 15).
-    if signed || precision != BIT_DEPTH {
-        return Err(CodecError::Unsupported(format!(
-            "only unsigned 16-bit samples supported (Ssiz = 0x{ssiz:02X})"
-        )));
-    }
-
-    // Grid-origin support matrix (the whole pipeline pins origins at zero).
-    if x_osiz != 0 || y_osiz != 0 || x_tosiz != 0 || y_tosiz != 0 {
-        return Err(CodecError::Unsupported(
-            "non-zero grid origins not supported".into(),
-        ));
-    }
-    if x_osiz > x_siz || y_osiz > y_siz {
+    if !(1..=16384).contains(&num_comps) || length != 38 + 3 * num_comps {
         return Err(CodecError::InvalidData(
-            "SIZ origin exceeds image size".into(),
+            "invalid SIZ component table".into(),
         ));
+    }
+    let mut components = Vec::with_capacity(usize::from(num_comps));
+    for _ in 0..num_comps {
+        let ssiz = br.read_u8()?;
+        let info = ComponentInfo {
+            precision: (ssiz & 127) + 1,
+            signed: ssiz & 128 != 0,
+            x_rsiz: br.read_u8()?,
+            y_rsiz: br.read_u8()?,
+        };
+        info.validate()?;
+        components.push(info);
     }
     if x_tsiz == 0 || y_tsiz == 0 {
         return Err(CodecError::InvalidData(
             "SIZ tile size has a zero dimension".into(),
         ));
     }
-    if x_siz == 0 || y_siz == 0 {
+    if x_siz <= x_osiz || y_siz <= y_osiz {
         return Err(CodecError::InvalidData(
             "SIZ image has a zero dimension".into(),
         ));
     }
-    // Single tile must cover the whole image.
-    if x_tsiz < x_siz || y_tsiz < y_siz {
-        return Err(CodecError::Unsupported(
-            "multi-tile images not supported".into(),
-        ));
-    }
     // Allocation cap.
-    let area = (x_siz as u64)
-        .checked_mul(y_siz as u64)
+    let area = u64::from(x_siz - x_osiz)
+        .checked_mul(u64::from(y_siz - y_osiz))
         .ok_or_else(|| CodecError::InvalidData("image area overflow".into()))?;
     if area > MAX_IMAGE_AREA {
         return Err(CodecError::InvalidData(format!(
@@ -440,15 +1470,52 @@ fn read_siz(br: &mut ByteReader) -> Result<(SizMarker, u32, u32), CodecError> {
         y_tsiz,
         x_tosiz,
         y_tosiz,
-        components: vec![ComponentInfo {
-            precision,
-            signed,
-            x_rsiz,
-            y_rsiz,
-        }],
+        components,
     };
+    validate_planes(&siz)?;
     seek_to(br, end)?;
     Ok((siz, x_siz - x_osiz, y_siz - y_osiz))
+}
+
+fn read_poc(
+    br: &mut ByteReader,
+    channels: usize,
+    changes: &mut Vec<ProgressionChange>,
+) -> Result<(), CodecError> {
+    let length = usize::from(br.read_u16()?);
+    let size = if channels > 256 { 9 } else { 7 };
+    if length < 2 + size || (length - 2) % size != 0 {
+        return Err(CodecError::InvalidData("invalid POC segment length".into()));
+    }
+    for _ in 0..(length - 2) / size {
+        let r = br.read_u8()?;
+        let c = if channels > 256 {
+            br.read_u16()?
+        } else {
+            u16::from(br.read_u8()?)
+        };
+        let layer_end = br.read_u16()?;
+        let r_end = br.read_u8()?;
+        let c_end = if channels > 256 {
+            br.read_u16()?
+        } else {
+            match br.read_u8()? {
+                0 => 256,
+                v => u16::from(v),
+            }
+        };
+        let order = ProgressionOrder::from_byte(br.read_u8()?)
+            .ok_or_else(|| CodecError::InvalidData("invalid POC progression".into()))?;
+        let change = ProgressionChange {
+            resolutions: r..r_end,
+            components: c..c_end,
+            layer_end,
+            order,
+        };
+        change.validate()?;
+        changes.push(change);
+    }
+    Ok(())
 }
 
 fn read_cod(br: &mut ByteReader) -> Result<CodMarker, CodecError> {
@@ -458,48 +1525,52 @@ fn read_cod(br: &mut ByteReader) -> Result<CodMarker, CodecError> {
     let prog_byte = br.read_u8().map_err(io_err)?;
     let num_layers = br.read_u16().map_err(io_err)?;
     let mct = br.read_u8().map_err(io_err)?;
+    // Support matrix (each with a specific message).
+    if scod & !(CODING_STYLE_PRECINCTS_USER | CODING_STYLE_SOP | CODING_STYLE_EPH) != 0 {
+        return Err(CodecError::Unsupported(
+            "COD Scod reserved flags not supported".into(),
+        ));
+    }
+    let progression = ProgressionOrder::from_byte(prog_byte)
+        .ok_or_else(|| CodecError::InvalidData(format!("unknown progression order {prog_byte}")))?;
+    if num_layers == 0 {
+        return Err(CodecError::Unsupported(format!(
+            "invalid layer count {num_layers}"
+        )));
+    }
+    if !matches!(mct, 0 | 1 | 2 | 4 | 6) {
+        return Err(CodecError::Unsupported(
+            "unknown multiple-component transform".into(),
+        ));
+    }
+    read_coding_style(br, end, scod, progression, num_layers, mct)
+}
+
+fn read_coding_style(
+    br: &mut ByteReader,
+    end: usize,
+    scod: u8,
+    progression: ProgressionOrder,
+    num_layers: u16,
+    mct: u8,
+) -> Result<CodMarker, CodecError> {
     let decomp_levels = br.read_u8().map_err(io_err)?;
     let cb_width_exp = br.read_u8().map_err(io_err)?;
     let cb_height_exp = br.read_u8().map_err(io_err)?;
     let cb_style = br.read_u8().map_err(io_err)?;
     let transform_byte = br.read_u8().map_err(io_err)?;
 
-    // Support matrix (each with a specific message).
-    if scod & (CODING_STYLE_PRECINCTS_USER | CODING_STYLE_SOP | CODING_STYLE_EPH) != 0 {
-        return Err(CodecError::Unsupported(
-            "COD Scod precinct/SOP/EPH flags not supported".into(),
-        ));
-    }
-    let progression = ProgressionOrder::from_byte(prog_byte)
-        .ok_or_else(|| CodecError::InvalidData(format!("unknown progression order {prog_byte}")))?;
-    if progression != ProgressionOrder::Lrcp {
-        return Err(CodecError::Unsupported(
-            "only LRCP progression supported".into(),
-        ));
-    }
-    if num_layers != 1 {
-        return Err(CodecError::Unsupported(format!(
-            "only a single quality layer supported (layers = {num_layers})"
-        )));
-    }
-    if mct != 0 {
-        return Err(CodecError::Unsupported(
-            "multiple-component transform not supported (MCT != 0)".into(),
-        ));
-    }
-    let transform = TransformType::from_byte(transform_byte).ok_or_else(|| {
-        CodecError::InvalidData(format!("unknown transform type {transform_byte}"))
-    })?;
-    if transform != TransformType::Reversible53 {
-        return Err(CodecError::Unsupported(
-            "only reversible 5/3 transform supported".into(),
-        ));
-    }
-    if cb_style != 0 {
-        return Err(CodecError::Unsupported(format!(
-            "code-block style flags not supported (cb_style = 0x{cb_style:02X})"
-        )));
-    }
+    let transform = TransformType::from_byte(transform_byte);
+    let block_coding = match cb_style & 0xc0 {
+        0 => BlockCoding::Part1,
+        0x40 if cfg!(feature = "htj2k") && cb_style & !0x48 == 0 => BlockCoding::Ht,
+        0xc0 if cfg!(feature = "htj2k") && cb_style & 0x05 == 0 => BlockCoding::Mixed,
+        _ => {
+            return Err(CodecError::Unsupported(format!(
+                "code-block style flags not supported (cb_style = 0x{cb_style:02X})"
+            )))
+        }
+    };
     if decomp_levels > 32 {
         return Err(CodecError::InvalidData(format!(
             "decomposition levels {decomp_levels} exceed 32"
@@ -512,6 +1583,27 @@ fn read_cod(br: &mut ByteReader) -> Result<CodMarker, CodecError> {
         )));
     }
 
+    let explicit = scod & CODING_STYLE_PRECINCTS_USER != 0;
+    let count = if explicit {
+        usize::from(decomp_levels) + 1
+    } else {
+        0
+    };
+    if br.position() + count != end {
+        return Err(CodecError::InvalidData(
+            "wrong COD precinct table length".into(),
+        ));
+    }
+    let mut precinct_sizes = Vec::with_capacity(count);
+    for r in 0..count {
+        let byte = br.read_u8().map_err(io_err)?;
+        if r > 0 && (byte & 15 == 0 || byte >> 4 == 0) {
+            return Err(CodecError::InvalidData(
+                "zero detail precinct exponent".into(),
+            ));
+        }
+        precinct_sizes.push(byte);
+    }
     let cod = CodMarker {
         scod,
         progression,
@@ -520,9 +1612,10 @@ fn read_cod(br: &mut ByteReader) -> Result<CodMarker, CodecError> {
         decomp_levels,
         cb_width_exp,
         cb_height_exp,
-        cb_style,
+        block_coding,
+        cb_style: crate::CodeBlockStyle::from_bits(cb_style),
         transform,
-        precinct_sizes: Vec::new(),
+        precinct_sizes,
     };
     seek_to(br, end)?;
     Ok(cod)
@@ -531,30 +1624,115 @@ fn read_cod(br: &mut ByteReader) -> Result<CodMarker, CodecError> {
 fn read_qcd(br: &mut ByteReader) -> Result<QcdMarker, CodecError> {
     let length = br.read_u16().map_err(io_err)?;
     let end = seg_content_end(br, length)?;
+    read_quantization(br, end)
+}
+
+mod nlt;
+
+impl Overrides {
+    fn is_empty(&self) -> bool {
+        self.kernels.is_empty()
+            && self.nlt.is_empty()
+            && self.roi.is_empty()
+            && self.coding.is_empty()
+            && self.quantization.is_empty()
+    }
+
+    fn read(
+        &mut self,
+        br: &mut ByteReader,
+        marker: u16,
+        channels: usize,
+    ) -> Result<(), CodecError> {
+        let length = br.read_u16().map_err(io_err)?;
+        let end = seg_content_end(br, length)?;
+        let c = if channels > 256 {
+            usize::from(br.read_u16()?)
+        } else {
+            usize::from(br.read_u8()?)
+        };
+        if c >= channels {
+            return Err(CodecError::InvalidData(
+                "invalid component override index".into(),
+            ));
+        }
+        if marker == MARKER_RGN {
+            if length != 5 + u16::from(channels > 256) || self.roi.contains_key(&c) {
+                return Err(CodecError::InvalidData("invalid or duplicate RGN".into()));
+            }
+            if br.read_u8()? != 0 {
+                return Err(CodecError::Unsupported("unknown RGN style".into()));
+            }
+            self.roi.insert(c, br.read_u8()?);
+        } else if marker == MARKER_COC {
+            let flags = br.read_u8().map_err(io_err)?;
+            if flags & !CODING_STYLE_PRECINCTS_USER != 0 || self.coding.contains_key(&c) {
+                return Err(CodecError::InvalidData("invalid or duplicate COC".into()));
+            }
+            // COC carries only component fields. Progression, layers, SOP/EPH
+            // and the color transform are taken from the effective COD.
+            let style = read_coding_style(br, end, flags, ProgressionOrder::Lrcp, 1, 0)?;
+            self.coding.insert(c, style);
+        } else {
+            if self.quantization.contains_key(&c) {
+                return Err(CodecError::InvalidData("duplicate QCC".into()));
+            }
+            self.quantization.insert(c, read_quantization(br, end)?);
+        }
+        Ok(())
+    }
+}
+
+fn read_quantization(br: &mut ByteReader, end: usize) -> Result<QcdMarker, CodecError> {
     let sqcd_byte = br.read_u8().map_err(io_err)?;
     let guard_bits = (sqcd_byte >> 5) & 0x07;
     let q_style = sqcd_byte & 0x1F;
-    if q_style != 0 {
-        return Err(CodecError::Unsupported(format!(
-            "only no-quantization (reversible) QCD supported (style = {q_style})"
-        )));
+    let remaining = end
+        .checked_sub(br.position())
+        .ok_or_else(|| CodecError::InvalidData("short QCD".into()))?;
+    let bands = match q_style {
+        0 => remaining,
+        1 if remaining == 2 => 1,
+        1 => {
+            return Err(CodecError::InvalidData(
+                "scalar derived QCD requires exactly one step".into(),
+            ))
+        }
+        2 if remaining % 2 == 0 => remaining / 2,
+        2 => return Err(CodecError::InvalidData("incomplete QCD step".into())),
+        _ => {
+            return Err(CodecError::Unsupported(format!(
+                "unsupported QCD style {q_style}"
+            )))
+        }
+    };
+    if !(1..=97).contains(&bands) {
+        return Err(CodecError::InvalidData(
+            "invalid quantization band count".into(),
+        ));
     }
-    let remaining = end.saturating_sub(br.position());
-    let mut step_sizes = Vec::with_capacity(remaining);
-    for _ in 0..remaining {
-        let exp = br.read_u8().map_err(io_err)?;
-        step_sizes.push((exp >> 3) as i16);
+    let mut step_sizes = Vec::with_capacity(bands);
+    let mut mantissas = Vec::new();
+    for _ in 0..bands {
+        if q_style == 0 {
+            step_sizes.push((br.read_u8().map_err(io_err)? >> 3) as i16);
+        } else {
+            let step = br.read_u16().map_err(io_err)?;
+            step_sizes.push((step >> 11) as i16);
+            mantissas.push(step & 0x7ff);
+        }
     }
     let qcd = QcdMarker {
         sqcd: q_style,
         guard_bits,
         step_sizes,
+        mantissas,
     };
     seek_to(br, end)?;
     Ok(qcd)
 }
 
-/// Skip an informational (CRG/COM) marker segment.
+/// Skip a length-delimited marker segment.
 fn skip_segment(br: &mut ByteReader) -> Result<(), CodecError> {
     let length = br.read_u16().map_err(io_err)?;
     let content = (length as usize)
@@ -563,47 +1741,167 @@ fn skip_segment(br: &mut ByteReader) -> Result<(), CodecError> {
     br.skip(content).map_err(io_err)
 }
 
-/// Reject a legal-but-unsupported marker with a specific message.
-fn reject(name: &str) -> CodecError {
-    CodecError::Unsupported(format!("{name} marker not supported"))
+pub(crate) mod atk;
+mod jp2;
+// T.800 A.7.1. Retain borrowed entries until the marker indices and
+// field widths are known to describe a complete, ordered table.
+#[derive(Default)]
+struct TileLengths<'a> {
+    segments: BTreeMap<u8, (usize, std::slice::ChunksExact<'a, u8>)>,
+    malformed: bool,
 }
 
-fn parse_codestream(data: &[u8]) -> Result<Parsed, CodecError> {
+impl<'a> TileLengths<'a> {
+    fn read(&mut self, br: &mut ByteReader<'a>) -> Result<(), CodecError> {
+        let n = br.read_u16()?;
+        if n < 4 {
+            return Err(CodecError::InvalidData("short TLM".into()));
+        }
+        let index = br.read_u8()?;
+        let flags = br.read_u8()?;
+        let entries = br.read_bytes(usize::from(n - 4))?;
+        let width = usize::from(flags >> 4 & 3);
+        let stride = width + if flags & 0x40 == 0 { 2 } else { 4 };
+        self.malformed |= flags & 0x8f != 0
+            || width == 3
+            || entries.is_empty()
+            || entries.len() % stride != 0
+            || self
+                .segments
+                .insert(index, (width, entries.chunks_exact(stride)))
+                .is_some();
+        Ok(())
+    }
+
+    fn valid(&self) -> bool {
+        !self.malformed
+            && !self.segments.is_empty()
+            && self
+                .segments
+                .keys()
+                .enumerate()
+                .all(|(i, &k)| i == usize::from(k))
+    }
+
+    fn entries(self) -> impl Iterator<Item = (usize, usize)> + 'a {
+        self.segments
+            .into_values()
+            .flat_map(|(width, entries)| entries.map(move |entry| entry.split_at(width)))
+            .enumerate()
+            .map(|(i, (index, length))| {
+                let value =
+                    |bytes: &[u8]| bytes.iter().fold(0usize, |n, &v| (n << 8) | usize::from(v));
+                (
+                    if index.is_empty() { i } else { value(index) },
+                    value(length),
+                )
+            })
+    }
+}
+
+mod jpip;
+pub use jpip::{
+    decode_jpp_planar64, decode_jpp_planar64_with_order, decode_jpp_window64, decode_jpt_planar64,
+    decode_jpt_window64, decode_window64, reassemble_jpt, reassemble_jpt_with_order, JpipEnd,
+    JpipStream,
+};
+mod mct;
+#[cfg(feature = "htj2k")]
+pub use jp2::{decode_jph_hdr, HdrImage};
+pub use jp2::{
+    encode_jp2_planar, encode_jp2_planar32, encode_jp2_planar64, GridDensity, Jp2ColorSpace,
+    Jp2Resolution, JpxAnimation, JpxFile, JpxFrame,
+};
+pub use mct::{encode_component_planes, encode_component_wavelet};
+
+fn parse_codestream(data: &[u8], channels: usize) -> Result<Parsed<'_>, CodecError> {
+    let boxed = data.starts_with(jp2::SIGNATURE);
+    let file = jp2::split(data)?;
+    let data = file.stream;
     let mut br = ByteReader::new(data);
 
     if br.read_u16().map_err(io_err)? != MARKER_SOC {
         return Err(CodecError::InvalidData("missing SOC marker".into()));
     }
 
-    let mut siz: Option<SizMarker> = None;
+    if br.read_u16()? != MARKER_SIZ {
+        return Err(CodecError::InvalidData("missing SIZ marker".into()));
+    }
+    let (siz, img_w, img_h) = read_siz(&mut br, channels)?;
+    if file.jph {
+        jp2::Header::validate_jph(
+            file.header.unwrap_or_default(),
+            img_w,
+            img_h,
+            &siz.components,
+        )?;
+    }
+    let requested = channels;
+    let extended = siz.rsiz & 0x8100 == 0x8100;
+    let mut transform = mct::Header::default();
+    let channels = siz.components.len();
     let mut cod: Option<CodMarker> = None;
     let mut qcd: Option<QcdMarker> = None;
-    let mut img_w = 0u32;
-    let mut img_h = 0u32;
+    let mut components = Overrides::default();
+    let mut changes = Vec::new();
+    let mut ppm = Segments::default();
+    let mut cap = None;
+    let mut cpf = false;
+    let mut registration = None;
+    let mut table = TileLengths::default();
 
     // Main header up to (but not consuming past) the first SOT.
     let sot_marker_off = loop {
         let marker_off = br.position();
         let marker = br.read_u16().map_err(io_err)?;
         match marker {
-            MARKER_SIZ => {
-                let (s, w, h) = read_siz(&mut br)?;
-                img_w = w;
-                img_h = h;
-                siz = Some(s);
+            MARKER_CAP if cap.is_none() && cfg!(feature = "htj2k") => {
+                if br.read_u16()? != 8 || br.read_u32()? != 0x0002_0000 {
+                    return Err(CodecError::Unsupported("HTJ2K capabilities".into()));
+                }
+                let flags = br.read_u16()?;
+                if flags >> 14 == 1 {
+                    return Err(CodecError::Unsupported(
+                        "reserved HTJ2K capabilities".into(),
+                    ));
+                }
+                cap = Some(flags);
             }
-            MARKER_COD => cod = Some(read_cod(&mut br)?),
-            MARKER_QCD => qcd = Some(read_qcd(&mut br)?),
+            // T.814 A.6. CPF describes the corresponding Part 1
+            // profile for transcoding and does not change reconstruction.
+            MARKER_CPF if cap.is_some() && !cpf && cod.is_none() && qcd.is_none() => {
+                let length = br.read_u16()?;
+                if length < 4
+                    || length % 2 != 0
+                    || br.read_bytes(usize::from(length - 2))?.ends_with(&[0, 0])
+                {
+                    return Err(CodecError::InvalidData("invalid CPF marker".into()));
+                }
+                cpf = true;
+            }
+            MARKER_COD if cod.is_none() => cod = Some(read_cod(&mut br)?),
+            MARKER_QCD if qcd.is_none() => qcd = Some(read_qcd(&mut br)?),
+            0xff74 | 0xff75 | 0xff77 | 0xff78 if extended => transform.read(marker, &mut br)?,
+            0xff79 => components.read_atk(&mut br, siz.rsiz)?,
+            MARKER_NLT => components.read_nlt(&mut br, &siz)?,
+            MARKER_COC | MARKER_QCC | MARKER_RGN => components.read(&mut br, marker, channels)?,
             MARKER_SOT => break marker_off,
-            // Skip-with-rejection: identify by marker code.
-            MARKER_COC => return Err(reject("COC")),
-            MARKER_QCC => return Err(reject("QCC")),
-            MARKER_RGN => return Err(reject("RGN")),
-            MARKER_POC => return Err(reject("POC")),
-            MARKER_PPM => return Err(reject("PPM")),
-            MARKER_PLM => return Err(reject("PLM")),
+            MARKER_POC if changes.is_empty() => read_poc(&mut br, channels, &mut changes)?,
+            MARKER_PPM => ppm.read(&mut br, marker)?,
+            // Reserved delimiter markers carry no length or payload.
+            0xff30..=0xff3f => continue,
+            MARKER_PLM => skip_segment(&mut br)?,
             // Informational: skip silently.
-            MARKER_CRG | MARKER_COM | MARKER_TLM => skip_segment(&mut br)?,
+            MARKER_TLM => table.read(&mut br)?,
+            MARKER_CRG if registration.is_none() => {
+                if usize::from(br.read_u16()?) != 2 + 4 * channels {
+                    return Err(CodecError::InvalidData(
+                        "invalid JPEG 2000 CRG length".into(),
+                    ));
+                }
+                registration = Some(br.read_bytes(4 * channels)?);
+            }
+            MARKER_COM => skip_segment(&mut br)?,
             other => {
                 return Err(CodecError::InvalidData(format!(
                     "unexpected marker 0x{other:04X} in main header"
@@ -612,94 +1910,291 @@ fn parse_codestream(data: &[u8]) -> Result<Parsed, CodecError> {
         }
     };
 
-    let siz = siz.ok_or_else(|| CodecError::InvalidData("missing SIZ marker".into()))?;
     let cod = cod.ok_or_else(|| CodecError::InvalidData("missing COD marker".into()))?;
+    if cap.is_some() != (siz.rsiz & 0x4000 != 0) || (boxed && cap.is_some() != file.jph) {
+        return Err(CodecError::Unsupported(
+            "inconsistent HTJ2K signaling".into(),
+        ));
+    }
+    if channels < 3 && cod.mct == 1 {
+        return Err(CodecError::Unsupported(
+            "MCT requires three components".into(),
+        ));
+    }
     let qcd = qcd.ok_or_else(|| CodecError::InvalidData("missing QCD marker".into()))?;
-    let _ = &siz;
 
-    // SOT segment (marker already consumed).
-    let lsot = br.read_u16().map_err(io_err)?;
-    if lsot != 10 {
-        return Err(CodecError::InvalidData(format!("unexpected Lsot {lsot}")));
-    }
-    let isot = br.read_u16().map_err(io_err)?;
-    if isot != 0 {
-        return Err(CodecError::Unsupported(format!(
-            "only tile index 0 supported (Isot = {isot})"
-        )));
-    }
-    let psot = br.read_u32().map_err(io_err)?;
-    let tpsot = br.read_u8().map_err(io_err)?;
-    let tnsot = br.read_u8().map_err(io_err)?;
-    if tpsot != 0 {
-        return Err(CodecError::Unsupported(format!(
-            "only the first tile-part supported (TPsot = {tpsot})"
-        )));
-    }
-    if tnsot > 1 {
-        return Err(CodecError::Unsupported(format!(
-            "multiple tile-parts not supported (TNsot = {tnsot})"
-        )));
-    }
+    // T.800 A.7.1. Keep informational tables optional, but only count
+    // one towards the RPCL requirement if it describes every tile-part.
+    let mut tlm = table.valid();
+    let mut lengths = table.entries();
+    let mut ppm = MainHeaders::new(ppm.ordered()?);
+    let mut tiles: Vec<_> = tile_grid(&siz)?
+        .into_iter()
+        .map(|bounds| Tile {
+            jpt_prefix: false,
+            pipeline: None,
+            cod: None,
+            qcd: None,
+            components: Overrides::default(),
+            changes: Vec::new(),
+            bounds,
+            bytes: Cow::Borrowed(&[]),
+            precincts: None,
+            headers: None,
+            parts: 0,
+            declared: 0,
+        })
+        .collect();
+    let main_transform = if extended {
+        transform.kernels = components.kernels.clone();
+        Some((transform.outputs(&siz.components)?, Arc::new(transform)))
+    } else {
+        None
+    };
+    let mut inherited = BTreeMap::new();
+    let mut sot_marker_off = sot_marker_off;
+    loop {
+        // SOT segment (marker already consumed).
+        let lsot = br.read_u16().map_err(io_err)?;
+        if lsot != 10 {
+            return Err(CodecError::InvalidData(format!("unexpected Lsot {lsot}")));
+        }
+        let isot = br.read_u16().map_err(io_err)?;
+        let tile = tiles
+            .get_mut(usize::from(isot))
+            .ok_or_else(|| CodecError::InvalidData("tile index outside SIZ grid".into()))?;
+        let psot = br.read_u32().map_err(io_err)?;
+        let tpsot = br.read_u8().map_err(io_err)?;
+        let tnsot = br.read_u8().map_err(io_err)?;
+        if u16::from(tpsot) != tile.parts
+            || (tnsot != 0 && tile.declared != 0 && tile.declared != tnsot)
+        {
+            return Err(CodecError::InvalidData(
+                "inconsistent tile-part sequence".into(),
+            ));
+        }
+        if tnsot != 0 {
+            tile.declared = tnsot;
+        }
+        // Require SOD, walking any informational markers between SOT and SOD.
+        // Accept the legacy (0xFFD3) SOD code as well as the conformant 0xFF93.
+        let mut ppt = Segments::default();
+        let mut local_transform = None;
+        let mut allow_poc = tpsot == 0 || !tile.changes.is_empty();
+        let payload_start = loop {
+            let marker = br.read_u16().map_err(io_err)?;
+            match marker {
+                MARKER_SOD | MARKER_SOD_LEGACY => break br.position(),
+                0xff30..=0xff3f => continue,
+                MARKER_COM => skip_segment(&mut br)?,
+                0xff74 | 0xff75 | 0xff77 if extended && tpsot == 0 => {
+                    local_transform
+                        .get_or_insert_with(mct::Header::default)
+                        .read(marker, &mut br)?;
+                }
+                MARKER_COD if tpsot == 0 && tile.cod.is_none() => {
+                    tile.cod = Some(read_cod(&mut br)?)
+                }
+                MARKER_QCD if tpsot == 0 && tile.qcd.is_none() => {
+                    tile.qcd = Some(read_qcd(&mut br)?)
+                }
+                0xff79 if tpsot == 0 => tile.components.read_atk(&mut br, siz.rsiz)?,
+                MARKER_NLT if tpsot == 0 => tile.components.read_nlt(&mut br, &siz)?,
+                MARKER_COC | MARKER_QCC | MARKER_RGN if tpsot == 0 => {
+                    tile.components.read(&mut br, marker, channels)?
+                }
+                MARKER_POC if allow_poc => {
+                    read_poc(&mut br, channels, &mut tile.changes)?;
+                    allow_poc = false;
+                }
+                MARKER_PPT if ppm.is_none() => ppt.read(&mut br, marker)?,
+                MARKER_PPT => {
+                    return Err(CodecError::InvalidData("PPM and PPT cannot coexist".into()))
+                }
+                MARKER_PLT => skip_segment(&mut br)?,
+                other => {
+                    return Err(CodecError::InvalidData(format!(
+                        "expected SOD after SOT, got 0x{other:04X}"
+                    )))
+                }
+            }
+        };
 
-    // Require SOD, walking any informational markers between SOT and SOD.
-    // Accept the legacy (0xFFD3) SOD code as well as the conformant 0xFF93.
-    let payload_start = loop {
-        let marker = br.read_u16().map_err(io_err)?;
-        match marker {
-            MARKER_SOD | MARKER_SOD_LEGACY => break br.position(),
-            MARKER_CRG | MARKER_COM => skip_segment(&mut br)?,
-            MARKER_PPT => return Err(reject("PPT")),
-            MARKER_PLT => return Err(reject("PLT")),
-            other => {
-                return Err(CodecError::InvalidData(format!(
-                    "expected SOD after SOT, got 0x{other:04X}"
-                )))
+        if let (Some((outputs, main)), 0) = (&main_transform, tpsot) {
+            let flags = tile.cod.as_ref().unwrap_or(&cod).mct;
+            if !tile.components.kernels.is_empty() {
+                local_transform
+                    .get_or_insert_with(mct::Header::default)
+                    .kernels = tile.components.kernels.clone();
+            }
+            let compile = |header: mct::Header| header.finish(main, channels, outputs.len(), flags);
+            tile.pipeline = if let Some(header) = local_transform {
+                compile(header)?
+            } else {
+                // Most tiles share exactly the same main-header definitions.
+                let shared = match inherited.entry(flags) {
+                    std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+                    std::collections::btree_map::Entry::Vacant(e) => {
+                        e.insert(compile(mct::Header::default())?)
+                    }
+                };
+                shared.clone()
+            };
+        }
+
+        // Tile-part data bounds (T.800 A.4.2). Psot spans from the SOT marker's
+        // first byte to the end of the tile-part data.
+        let payload_end = if psot == 0 {
+            // Psot == 0 ⇒ data extends to EOC. Require the stream to end with EOC.
+            data.len()
+                .checked_sub(2)
+                .filter(|&e| {
+                    e >= payload_start
+                        && data[e] == (MARKER_EOC >> 8) as u8
+                        && data[e + 1] == MARKER_EOC as u8
+                })
+                .ok_or_else(|| CodecError::InvalidData("Psot = 0 but no trailing EOC".into()))?
+        } else {
+            let tile_part_end = (sot_marker_off as u64)
+                .checked_add(psot as u64)
+                .ok_or_else(|| CodecError::InvalidData("Psot overflow".into()))?;
+            if tile_part_end > data.len() as u64 {
+                return Err(CodecError::InvalidData("Psot exceeds buffer".into()));
+            }
+            let end = tile_part_end as usize;
+            if end < payload_start {
+                return Err(CodecError::InvalidData(
+                    "Psot shorter than tile-part header".into(),
+                ));
+            }
+            end
+        };
+        if tlm {
+            tlm = lengths.next() == Some((usize::from(isot), payload_end - sot_marker_off));
+        }
+        let part = &data[payload_start..payload_end];
+        if tile.parts == 0 {
+            tile.bytes = Cow::Borrowed(part);
+        } else {
+            tile.bytes.to_mut().extend_from_slice(part);
+        }
+        let start = tile.bytes.len() - part.len();
+        if let Some(main) = &mut ppm {
+            main.take_part(
+                tile.headers.get_or_insert_with(Headers::default),
+                start..tile.bytes.len(),
+            )?;
+        } else {
+            for bytes in ppt.ordered()? {
+                tile.headers
+                    .get_or_insert_with(Headers::default)
+                    .push_ppt(bytes, start);
             }
         }
-    };
-
-    // Tile-part data bounds (T.800 A.4.2). Psot spans from the SOT marker's
-    // first byte to the end of the tile-part data.
-    let payload_end = if psot == 0 {
-        // Psot == 0 ⇒ data extends to EOC. Require the stream to end with EOC.
-        data.len()
-            .checked_sub(2)
-            .filter(|&e| {
-                e >= payload_start
-                    && data[e] == (MARKER_EOC >> 8) as u8
-                    && data[e + 1] == MARKER_EOC as u8
-            })
-            .ok_or_else(|| CodecError::InvalidData("Psot = 0 but no trailing EOC".into()))?
+        tile.parts += 1;
+        seek_to(&mut br, payload_end)?;
+        sot_marker_off = br.position();
+        match br.read_u16().map_err(io_err)? {
+            MARKER_SOT => continue,
+            MARKER_EOC if br.remaining() == 0 => break,
+            _ => {
+                return Err(CodecError::InvalidData(
+                    "expected next tile-part or final EOC".into(),
+                ))
+            }
+        }
+    }
+    if let Some(main) = ppm {
+        main.finish()?;
+    }
+    for tile in &tiles {
+        // Older raw and boxed GDCM RLCP streams store the last zero-based part
+        // number in TNsot when splitting one part per resolution.
+        let last_index = (boxed || siz.rsiz == 0)
+            && cod.progression == ProgressionOrder::Rlcp
+            && tile.declared == cod.decomp_levels
+            && tile.parts == u16::from(tile.declared) + 1;
+        // At a clipped image edge the reference tile can contain no
+        // component samples. Such a tile has no packets to transmit.
+        if (tile.parts == 0
+            && siz
+                .components
+                .iter()
+                .any(|info| !tile.bounds.sampled(info.step()).is_empty()))
+            || (tile.declared != 0 && tile.parts != u16::from(tile.declared) && !last_index)
+        {
+            return Err(CodecError::InvalidData(
+                "missing or extra tile-parts".into(),
+            ));
+        }
+    }
+    // The main COD need not itself select HT. A COC or tile COD can
+    // switch coders in a stream with HTDECLARED or MIXED capabilities.
+    let declarations = std::iter::once(&cod)
+        .chain(components.coding.values())
+        .chain(
+            tiles
+                .iter()
+                .flat_map(|tile| tile.cod.iter().chain(tile.components.coding.values())),
+        );
+    for style in declarations {
+        let allowed = match cap.map(|v| v >> 14) {
+            None => style.block_coding == BlockCoding::Part1,
+            Some(0) => style.block_coding == BlockCoding::Ht,
+            Some(2) => style.block_coding != BlockCoding::Mixed,
+            Some(3) => true,
+            _ => false,
+        };
+        if !allowed {
+            return Err(CodecError::Unsupported(
+                "block coding conflicts with CAP".into(),
+            ));
+        }
+    }
+    if (extended && cod.mct == 1)
+        || (!extended
+            && (cod.mct > 1
+                || tiles
+                    .iter()
+                    .any(|t| t.cod.as_ref().is_some_and(|c| c.mct > 1))))
+    {
+        return Err(CodecError::InvalidData(
+            "inconsistent Part 2 MCT signaling".into(),
+        ));
+    }
+    let (infos, coded_infos) = if let Some((outputs, _)) = main_transform {
+        if file.jph {
+            return Err(CodecError::Unsupported(
+                "combined Part 2 MCT and JPH".into(),
+            ));
+        }
+        (outputs, Some(siz.components))
     } else {
-        let tile_part_end = (sot_marker_off as u64)
-            .checked_add(psot as u64)
-            .ok_or_else(|| CodecError::InvalidData("Psot overflow".into()))?;
-        if tile_part_end > data.len() as u64 {
-            return Err(CodecError::InvalidData("Psot exceeds buffer".into()));
-        }
-        let end = tile_part_end as usize;
-        if end < payload_start {
-            return Err(CodecError::InvalidData(
-                "Psot shorter than tile-part header".into(),
-            ));
-        }
-        // The tile-part must be followed immediately by EOC and nothing else.
-        let after = &data[end..];
-        if after.len() != 2 || after[0] != (MARKER_EOC >> 8) as u8 || after[1] != MARKER_EOC as u8 {
-            return Err(CodecError::InvalidData(
-                "expected EOC immediately after the tile-part (trailing garbage?)".into(),
-            ));
-        }
-        end
+        (siz.components, None)
     };
-
+    if requested != 0 && infos.len() != requested {
+        return Err(CodecError::Unsupported(
+            "unexpected reconstructed channel count".into(),
+        ));
+    }
+    let (infos, pre_nlt) = match nlt::outputs(&infos, &components, &tiles)? {
+        Some(outputs) => (outputs, Some(infos)),
+        None => (infos, None),
+    };
     Ok(Parsed {
+        registration,
+        coded_infos,
+        pre_nlt,
+        high_throughput: cap.is_some(),
+        tlm: tlm && lengths.next().is_none(),
+        infos,
         cod,
         qcd,
+        components,
+        changes,
         img_w,
         img_h,
-        payload: payload_start..payload_end,
+        tiles,
     })
 }
 
@@ -715,11 +2210,13 @@ pub fn decode(data: &[u8], width: u32, height: u32) -> Result<(Vec<u16>, u32, u3
 
 /// Decode a JPEG 2000 codestream into a 16-bit grayscale pixel buffer.
 ///
-/// The SIZ marker is authoritative for the image dimensions. If `width` or
+/// Dimensions are native sample counts derived from SIZ after subsampling. If `width` or
 /// `height` is non-zero it is validated against SIZ and a mismatch yields
 /// [`CodecError::DimensionMismatch`]; passing `0` for either means "trust SIZ".
 ///
 /// Returns `(pixels, width, height)` where `pixels` is a row-major `Vec<u16>`.
+/// Signed components are sign-extended to 16-bit two’s-complement words.
+/// Cast each sample to `i16` to recover its signed value.
 ///
 /// ## Legacy detection ([`LegacyPolicy::Auto`])
 ///
@@ -737,9 +2234,252 @@ pub fn decode_with_options(
     height: u32,
     opts: DecodeOptions,
 ) -> Result<(Vec<u16>, u32, u32), CodecError> {
-    let parsed = parse_codestream(data)?;
-    let img_w = parsed.img_w;
-    let img_h = parsed.img_h;
+    decode_gray(data, width, height, opts)
+}
+
+/// Decode grayscale to u32. Signed words are sign-extended to 32 bits.
+pub fn decode_gray32(
+    data: &[u8],
+    width: u32,
+    height: u32,
+    opts: DecodeOptions,
+) -> Result<(Vec<u32>, u32, u32), CodecError> {
+    decode_gray(data, width, height, opts)
+}
+
+/// Decode grayscale with up to 38 stored bits. Cast signed words to i64.
+pub fn decode_gray64(
+    data: &[u8],
+    width: u32,
+    height: u32,
+    opts: DecodeOptions,
+) -> Result<(Vec<u64>, u32, u32), CodecError> {
+    decode_gray(data, width, height, opts)
+}
+
+fn decode_gray<S: Sample>(
+    data: &[u8],
+    width: u32,
+    height: u32,
+    opts: DecodeOptions,
+) -> Result<(Vec<S>, u32, u32), CodecError> {
+    let parsed = validated_header::<S>(data, width, height, opts, 1)?;
+    let plane = decode_image(&parsed, opts)?.components.remove(0);
+    Ok((plane.samples, plane.width, plane.height))
+}
+
+fn decode_image<S: Sample>(
+    parsed: &Parsed,
+    opts: DecodeOptions,
+) -> Result<PlanarImage<S>, CodecError> {
+    let legacy = opts.legacy;
+    if legacy == LegacyPolicy::StandardOnly {
+        return decode_standard(parsed, opts);
+    }
+    let (img_w, img_h) = (parsed.img_w, parsed.img_h);
+    let payload = parsed.tiles[0].bytes.as_ref();
+    let qcd = parsed.tiles[0].quantization(parsed, 0);
+    let all_zero_exps = qcd.step_sizes.iter().all(|&e| e == 0);
+    let is_legacy_fp = parsed.coded_infos.is_none()
+        && !parsed.high_throughput
+        && parsed.infos.len() == 1
+        && parsed.tiles.len() == 1
+        && parsed.tiles[0].parts == 1
+        && parsed.tiles[0].headers.is_none()
+        && parsed.tiles[0].cod.is_none()
+        && parsed.tiles[0].qcd.is_none()
+        && parsed.changes.is_empty()
+        && parsed.tiles[0].changes.is_empty()
+        && parsed.components.is_empty()
+        && parsed.tiles[0].components.is_empty()
+        && parsed.cod.transform == TransformType::Reversible53
+        && parsed.cod.num_layers == 1
+        && parsed.infos[0].step() == (1, 1)
+        && parsed.infos[0].precision == 16
+        && qcd.sqcd == 0
+        && !parsed.infos[0].signed
+        && all_zero_exps
+        && legacy_payload_matches(payload, img_w, img_h);
+
+    if legacy == LegacyPolicy::LegacyOnly {
+        if !LEGACY_AVAILABLE {
+            return Err(CodecError::Unsupported(
+                "legacy-decode feature disabled".into(),
+            ));
+        }
+        if !is_legacy_fp {
+            return Err(CodecError::InvalidData(
+                "LegacyOnly: input is not a legacy raw-DWT stream".into(),
+            ));
+        }
+    }
+    if LEGACY_AVAILABLE && is_legacy_fp {
+        let bounds = parsed.bounds().reduced(opts.reduce.into());
+        let (w, h) = (bounds.width(), bounds.height());
+        let mut reduced;
+        let tile = if opts.reduce == 0 {
+            payload
+        } else {
+            // The old transform stops as soon as either axis reaches one.
+            // Its remaining coefficients occupy the top-left rectangle.
+            let scale = 1u64 << opts.reduce;
+            if parsed.bounds().x0 != 0
+                || parsed.bounds().y0 != 0
+                || u64::from(img_w.min(img_h)) <= scale / 2
+            {
+                return Err(CodecError::Unsupported(
+                    "unavailable legacy resolution".into(),
+                ));
+            }
+            reduced = Vec::with_capacity(4 + w as usize * h as usize * 4);
+            reduced.extend_from_slice(&(w as u16).to_be_bytes());
+            reduced.extend_from_slice(&(h as u16).to_be_bytes());
+            for row in payload[4..]
+                .chunks_exact(img_w as usize * 4)
+                .take(h as usize)
+            {
+                reduced.extend_from_slice(&row[..w as usize * 4]);
+            }
+            &reduced
+        };
+        let samples = decode_legacy(tile, w, h, parsed.cod.decomp_levels - opts.reduce)?;
+        return Ok(parsed.image(bounds, vec![samples.into_iter().map(S::from).collect()]));
+    }
+    decode_standard(parsed, opts)
+}
+
+fn validated_header<S: Sample>(
+    data: &[u8],
+    width: u32,
+    height: u32,
+    opts: DecodeOptions,
+    channels: usize,
+) -> Result<Parsed<'_>, CodecError> {
+    let parsed = parse_codestream(data, channels)?;
+    if opts.high_throughput != parsed.high_throughput {
+        return Err(CodecError::Unsupported(
+            "unexpected JPEG 2000 block coding".into(),
+        ));
+    }
+    if let Some((w, h, count)) = opts.expected_layout {
+        let sampled = opts.allow_subsampled_chroma
+            && matches!(parsed.infos.as_slice(), [y, cb, cr]
+                if y.step() == (1, 1) && cb.step() == cr.step());
+        if parsed.infos.len() != count
+            || parsed.infos.iter().enumerate().any(|(c, info)| {
+                let plane = parsed.bounds().sampled(info.step());
+                (c == 0 || !sampled) && (plane.width(), plane.height()) != (w, h)
+            })
+        {
+            return Err(CodecError::InvalidData(
+                "unexpected JPEG 2000 component layout".into(),
+            ));
+        }
+    }
+    for info in &parsed.infos {
+        S::check(info.precision)?;
+    }
+    let limit = opts
+        .max_samples
+        .unwrap_or(usize::MAX)
+        .min(S::MAX_SAMPLES as usize);
+    let count: u64 = parsed
+        .infos
+        .iter()
+        .map(|info| parsed.bounds().sampled(info.step()).area())
+        .sum();
+    if let Some(coded_infos) = &parsed.coded_infos {
+        if (opts.require_reversible
+            && parsed
+                .tiles
+                .iter()
+                .any(|t| t.pipeline.as_ref().is_some_and(|p| !p.reversible)))
+            || opts.require_color_transform.is_some()
+        {
+            return Err(CodecError::Unsupported(
+                "Part 2 transform incompatible with requested profile".into(),
+            ));
+        }
+        let coded =
+            parsed.bounds().sampled(coded_infos[0].step()).area() * coded_infos.len() as u64;
+        if coded > limit as u64 {
+            return Err(CodecError::InvalidData(
+                "coded sample count exceeds decode limit".into(),
+            ));
+        }
+        if coded_infos
+            .iter()
+            .any(|info| info.precision > S::BITS.saturating_add(1))
+        {
+            return Err(CodecError::Unsupported(
+                "Part 2 coded precision exceeds transform headroom".into(),
+            ));
+        }
+    }
+    if count > limit as u64 {
+        return Err(CodecError::InvalidData(
+            "native sample count exceeds decode limit".into(),
+        ));
+    }
+    if opts.reduce > 32 {
+        return Err(CodecError::Unsupported(
+            "unavailable JPEG 2000 resolution".into(),
+        ));
+    }
+    if opts.reduce != 0 {
+        let output = parsed.bounds().reduced(opts.reduce.into());
+        if parsed.coded().iter().enumerate().any(|(c, info)| {
+            output.sampled(info.step()).is_empty()
+                || parsed
+                    .tiles
+                    .iter()
+                    .any(|tile| tile.coding(&parsed, c).decomp_levels < opts.reduce)
+        }) {
+            return Err(CodecError::Unsupported(
+                "unavailable JPEG 2000 resolution".into(),
+            ));
+        }
+    }
+    if (opts.require_independent_components || opts.forbid_part1_color_transform)
+        && parsed.tiles.iter().any(|tile| {
+            (opts.require_independent_components && tile.pipeline.is_some())
+                || tile.cod.as_ref().unwrap_or(&parsed.cod).mct == 1
+        })
+    {
+        return Err(CodecError::InvalidData(
+            "expected independent JPEG 2000 components".into(),
+        ));
+    }
+    if opts.require_reversible {
+        for tile in &parsed.tiles {
+            for c in 0..parsed.coded().len() {
+                if !tile.reversible(&parsed, c)? {
+                    return Err(CodecError::Unsupported(
+                        "irreversible wavelet in lossless transfer syntax".into(),
+                    ));
+                }
+            }
+            if parsed.pre_nlt.is_some()
+                && (0..parsed.infos.len()).any(|c| {
+                    tile.point(&parsed.components, c)
+                        .is_some_and(|n| !n.reversible())
+                })
+            {
+                return Err(CodecError::Unsupported(
+                    "irreversible point transform in lossless transfer syntax".into(),
+                ));
+            }
+        }
+    }
+    let first = &parsed.infos[0];
+    if channels == 3 && parsed.infos.iter().any(|i| i.signed || i != first) {
+        return Err(CodecError::Unsupported(
+            "RGB requires matching unsigned components; use decode_planar for native components"
+                .into(),
+        ));
+    }
+    let bounds = parsed.bounds().sampled(first.step());
+    let (img_w, img_h) = (bounds.width(), bounds.height());
 
     // Validate caller dimensions against the authoritative SIZ (0 = wildcard).
     if (width != 0 && width != img_w) || (height != 0 && height != img_h) {
@@ -749,43 +2489,411 @@ pub fn decode_with_options(
         });
     }
 
-    let payload = &data[parsed.payload.clone()];
-    let all_zero_exps = parsed.qcd.step_sizes.iter().all(|&e| e == 0);
-    let is_legacy_fp = all_zero_exps && legacy_payload_matches(payload, img_w, img_h);
-
-    let pixels = match opts.legacy {
-        LegacyPolicy::StandardOnly => decode_standard(&parsed, payload)?,
-        LegacyPolicy::LegacyOnly => {
-            if !LEGACY_AVAILABLE {
-                return Err(CodecError::Unsupported(
-                    "legacy-decode feature disabled".into(),
-                ));
-            }
-            if !is_legacy_fp {
-                return Err(CodecError::InvalidData(
-                    "LegacyOnly: input is not a legacy raw-DWT stream".into(),
-                ));
-            }
-            decode_legacy(payload, img_w, img_h, parsed.cod.decomp_levels)?
-        }
-        LegacyPolicy::Auto => {
-            if LEGACY_AVAILABLE && is_legacy_fp {
-                decode_legacy(payload, img_w, img_h, parsed.cod.decomp_levels)?
-            } else {
-                decode_standard(&parsed, payload)?
-            }
-        }
-    };
-
-    Ok((pixels, img_w, img_h))
+    Ok(parsed)
 }
 
-/// Conformant T.800 tile decode (with DC un-shift). Rejects the legacy all-zero
-/// QCD anomaly, which cannot arise from any conformant 16-bit stream.
-fn decode_standard(parsed: &Parsed, payload: &[u8]) -> Result<Vec<u16>, CodecError> {
-    let nl = parsed.cod.decomp_levels;
-    let exps = &parsed.qcd.step_sizes;
-    if exps.iter().all(|&e| e == 0) {
+/// Decode unsigned RGB triplets. Raw streams require three matching planes.
+/// JP2 headers select sRGB, grayscale or sYCC presentation, including palette
+/// lookup and channel ordering. Mixed-depth channels are scaled to the
+/// widest color channel's precision. Restricted ICC v2/v4 gray and RGB matrix
+/// input and display profiles are converted to sRGB. Enable `icc` for lookup tables and method 3
+/// RGB or grayscale profiles. Use [`decode_planar`] for native samples.
+pub fn decode_rgb(
+    data: &[u8],
+    width: u32,
+    height: u32,
+    opts: DecodeOptions,
+) -> Result<Vec<[u16; 3]>, CodecError> {
+    decode_triplets(data, width, height, opts)
+}
+
+/// Like [`decode_rgb`], returning 32-bit words.
+pub fn decode_rgb32(
+    data: &[u8],
+    width: u32,
+    height: u32,
+    opts: DecodeOptions,
+) -> Result<Vec<[u32; 3]>, CodecError> {
+    decode_triplets(data, width, height, opts)
+}
+
+/// Like [`decode_rgb`], returning up to 38 significant bits per channel.
+pub fn decode_rgb64(
+    data: &[u8],
+    width: u32,
+    height: u32,
+    opts: DecodeOptions,
+) -> Result<Vec<[u64; 3]>, CodecError> {
+    decode_triplets(data, width, height, opts)
+}
+
+/// Decode straight RGBA at the reference-grid dimensions. JP2 channel
+/// definitions select opacity and premultiplication. Without definitions,
+/// two and four channels imply gray-alpha and RGBA respectively. Inputs
+/// without alpha become opaque. Alpha is scaled to the color precision.
+/// Use [`decode_planar`] to preserve native samples and channel order.
+pub fn decode_rgba(
+    data: &[u8],
+    width: u32,
+    height: u32,
+    opts: DecodeOptions,
+) -> Result<Vec<[u16; 4]>, CodecError> {
+    decode_quads(data, width, height, opts)
+}
+
+/// Encode straight, unsigned sRGB and opacity as JP2 (JPH with `high_throughput`) with explicit
+/// channel definitions. All four channels use the configured precision and
+/// quantization. Use reversible coding for exact opacity.
+pub fn encode_jp2_rgba(
+    pixels: &[[u16; 4]],
+    width: u32,
+    height: u32,
+    options: &Jpeg2kOptions,
+    w: &mut dyn Write,
+) -> Result<(), CodecError> {
+    jp2::encode_rgba(pixels, width, height, options, w)
+}
+
+/// Like [`decode_rgba`], returning 32-bit words.
+pub fn decode_rgba32(
+    data: &[u8],
+    width: u32,
+    height: u32,
+    opts: DecodeOptions,
+) -> Result<Vec<[u32; 4]>, CodecError> {
+    decode_quads(data, width, height, opts)
+}
+
+/// Like [`encode_jp2_rgba`], accepting 32-bit words.
+pub fn encode_jp2_rgba32(
+    pixels: &[[u32; 4]],
+    width: u32,
+    height: u32,
+    options: &Jpeg2kOptions,
+    w: &mut dyn Write,
+) -> Result<(), CodecError> {
+    jp2::encode_rgba(pixels, width, height, options, w)
+}
+
+/// Like [`decode_rgba`], returning 64-bit words.
+pub fn decode_rgba64(
+    data: &[u8],
+    width: u32,
+    height: u32,
+    opts: DecodeOptions,
+) -> Result<Vec<[u64; 4]>, CodecError> {
+    decode_quads(data, width, height, opts)
+}
+
+/// Like [`encode_jp2_rgba`], accepting 64-bit words.
+pub fn encode_jp2_rgba64(
+    pixels: &[[u64; 4]],
+    width: u32,
+    height: u32,
+    options: &Jpeg2kOptions,
+    w: &mut dyn Write,
+) -> Result<(), CodecError> {
+    jp2::encode_rgba(pixels, width, height, options, w)
+}
+
+fn decode_quads<S: Sample>(
+    data: &[u8],
+    width: u32,
+    height: u32,
+    opts: DecodeOptions,
+) -> Result<Vec<[S; 4]>, CodecError> {
+    if opts.legacy == LegacyPolicy::LegacyOnly {
+        return Err(CodecError::Unsupported("legacy RGBA".into()));
+    }
+    let header = jp2::split(data)?.header;
+    jp2::render(data, header, width, height, opts)
+}
+
+fn decode_triplets<S: Sample>(
+    data: &[u8],
+    width: u32,
+    height: u32,
+    opts: DecodeOptions,
+) -> Result<Vec<[S; 3]>, CodecError> {
+    if opts.legacy == LegacyPolicy::LegacyOnly {
+        return Err(CodecError::Unsupported("legacy RGB".into()));
+    }
+    let header = jp2::split(data)?.header;
+    if header.is_some() {
+        return jp2::render(data, header, width, height, opts);
+    }
+    let parsed = validated_header::<S>(data, width, height, opts, 3)?;
+    let image = decode_standard(&parsed, opts)?;
+    let planes = &image.components;
+    Ok((0..planes[0].samples.len())
+        .map(|i| std::array::from_fn(|c| planes[c].samples[i]))
+        .collect())
+}
+
+/// Native component samples, in raster order. Signed values use sign-extended
+/// two's-complement words. Sampling intervals are measured on the reference grid.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ComponentPlane<S = u16> {
+    pub width: u32,
+    pub height: u32,
+    pub precision: u8,
+    pub signed: bool,
+    pub sampling: (u8, u8),
+    pub samples: Vec<S>,
+}
+
+impl<S> ComponentPlane<S> {
+    /// Sample at a zero-based pixel in the reference image, replicating
+    /// subsampled values. Pass the decoded [`PlanarImage::origin`].
+    /// Returns None before the first grid sample or outside the plane.
+    pub fn sample_at(&self, origin: (u32, u32), x: u32, y: u32) -> Option<&S> {
+        let axis = |start: u32, offset: u32, step: u8| {
+            let step = u32::from(step);
+            start
+                .checked_add(offset)?
+                .checked_div(step)?
+                .checked_sub(start.div_ceil(step))
+        };
+        let sx = axis(origin.0, x, self.sampling.0)?;
+        let sy = axis(origin.1, y, self.sampling.1)?;
+        if sx >= self.width || sy >= self.height {
+            return None;
+        }
+        let index = (sy as usize)
+            .checked_mul(self.width as usize)?
+            .checked_add(sx as usize)?;
+        self.samples.get(index)
+    }
+}
+
+/// Image extent in reference-grid units and its native planes in SIZ order.
+/// A plane starts at ceil(origin / sampling) on each axis.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlanarImage<S = u16> {
+    pub width: u32,
+    pub height: u32,
+    pub origin: (u32, u32),
+    pub components: Vec<ComponentPlane<S>>,
+}
+
+/// Read T.800 A.9.1 component registration from a raw codestream, JP2 or JPH.
+/// Returns an empty vector when CRG is absent. Each (x, y) offset is in
+/// 1/65536 units of that coded component's sampling interval, in SIZ order.
+/// Offsets are rendering metadata. Decoding and sample lookup use the
+/// original integer grid. This inspects headers without decoding packets.
+pub fn component_registration(data: &[u8]) -> Result<Vec<(u16, u16)>, CodecError> {
+    let parsed = parse_codestream(data, 0)?;
+    Ok(parsed
+        .registration
+        .unwrap_or_default()
+        .chunks_exact(4)
+        .map(|v| {
+            (
+                u16::from_be_bytes([v[0], v[1]]),
+                u16::from_be_bytes([v[2], v[3]]),
+            )
+        })
+        .collect())
+}
+
+/// Inspect a raw Part 2 Annex J codestream and return its reconstructed
+/// component count without decoding packets. Reject other Part 2 extensions.
+pub fn part2_component_count(data: &[u8]) -> Result<usize, CodecError> {
+    if !data.starts_with(&[0xff, 0x4f, 0xff, 0x51]) || data.get(6..8) != Some(&[0x81, 0]) {
+        return Err(CodecError::Unsupported(
+            "expected raw JPEG 2000 Annex J codestream".into(),
+        ));
+    }
+    let parsed = parse_codestream(data, 0)?;
+    Ok(parsed.infos.len())
+}
+
+/// Decode native JPEG 2000 components after inverse wavelet and component
+/// transforms. No upsampling, JP2 palette expansion or color management is applied.
+pub fn decode_planar(data: &[u8], opts: DecodeOptions) -> Result<PlanarImage, CodecError> {
+    let parsed = validated_header::<u16>(data, 0, 0, opts, 0)?;
+    decode_image(&parsed, opts)
+}
+
+/// Decode one unsigned, full-grid palette index plane without averaging labels.
+/// With nonzero [`DecodeOptions::reduce`], reconstruct at full resolution and
+/// keep the samples on the requested resolution grid. This still requires the
+/// corresponding decomposition levels and full-resolution working memory.
+pub fn decode_indices(data: &[u8], mut opts: DecodeOptions) -> Result<PlanarImage, CodecError> {
+    let parsed = validated_header::<u16>(data, 0, 0, opts, 1)?;
+    if !matches!(parsed.infos.as_slice(), [info] if !info.signed && info.step() == (1, 1)) {
+        return Err(CodecError::InvalidData(
+            "expected one unsigned palette plane".into(),
+        ));
+    }
+    if opts.reduce == 0 {
+        return decode_image(&parsed, opts);
+    }
+    let shift = u32::from(opts.reduce);
+    let full = parsed.bounds();
+    let reduced = full.reduced(shift);
+    opts.reduce = 0;
+    let mut samples = decode_image::<u16>(&parsed, opts)?
+        .components
+        .remove(0)
+        .samples;
+    // Both endpoints are rounded up in absolute coordinates. Each retained
+    // sample is at or after its destination, so compact in place.
+    let mut dst = 0;
+    for y in reduced.y0..reduced.y1 {
+        let row = ((u64::from(y) << shift) - u64::from(full.y0)) * u64::from(full.width());
+        for x in reduced.x0..reduced.x1 {
+            let col = (u64::from(x) << shift) - u64::from(full.x0);
+            samples[dst] = samples[(row + col) as usize];
+            dst += 1;
+        }
+    }
+    samples.truncate(dst);
+    Ok(parsed.image(reduced, vec![samples]))
+}
+
+/// Decode native component planes into sign-extended or unsigned 32-bit words.
+pub fn decode_planar32(data: &[u8], opts: DecodeOptions) -> Result<PlanarImage<u32>, CodecError> {
+    let parsed = validated_header::<u32>(data, 0, 0, opts, 0)?;
+    decode_image(&parsed, opts)
+}
+
+/// Decode up to 38 significant bits per native component into 64-bit words.
+pub fn decode_planar64(data: &[u8], opts: DecodeOptions) -> Result<PlanarImage<u64>, CodecError> {
+    let parsed = validated_header::<u64>(data, 0, 0, opts, 0)?;
+    decode_image(&parsed, opts)
+}
+
+impl Parsed<'_> {
+    fn coded(&self) -> &[ComponentInfo] {
+        self.coded_infos
+            .as_deref()
+            .unwrap_or_else(|| self.reconstructed())
+    }
+    fn reconstructed(&self) -> &[ComponentInfo] {
+        self.pre_nlt.as_deref().unwrap_or(&self.infos)
+    }
+    fn bounds(&self) -> Rect {
+        let first = self.tiles[0].bounds;
+        Rect {
+            x0: first.x0,
+            y0: first.y0,
+            x1: first.x0 + self.img_w,
+            y1: first.y0 + self.img_h,
+        }
+    }
+
+    fn image<S>(&self, bounds: Rect, planes: Vec<Vec<S>>) -> PlanarImage<S> {
+        let components = self
+            .infos
+            .iter()
+            .zip(planes)
+            .map(|(info, samples)| {
+                let rect = bounds.sampled(info.step());
+                ComponentPlane {
+                    width: rect.width(),
+                    height: rect.height(),
+                    precision: info.precision,
+                    signed: info.signed,
+                    sampling: info.step(),
+                    samples,
+                }
+            })
+            .collect();
+        PlanarImage {
+            width: bounds.width(),
+            height: bounds.height(),
+            origin: (bounds.x0, bounds.y0),
+            components,
+        }
+    }
+}
+
+fn decode_standard<S: Sample>(
+    parsed: &Parsed,
+    opts: DecodeOptions,
+) -> Result<PlanarImage<S>, CodecError> {
+    decode_window(parsed, opts, parsed.bounds().reduced(opts.reduce.into()))
+}
+
+fn decode_window<S: Sample>(
+    parsed: &Parsed,
+    opts: DecodeOptions,
+    bounds: Rect,
+) -> Result<PlanarImage<S>, CodecError> {
+    let full = bounds == parsed.bounds().reduced(opts.reduce.into());
+    if parsed.tiles.len() == 1 && full {
+        return Ok(parsed.image(
+            bounds,
+            decode_tile_samples(parsed, &parsed.tiles[0], opts, None)?,
+        ));
+    }
+    let mut planes: Vec<_> = parsed
+        .infos
+        .iter()
+        .map(|info| vec![S::default(); bounds.sampled(info.step()).area() as usize])
+        .collect();
+    for tile in &parsed.tiles {
+        if tile.parts == 0 {
+            continue;
+        }
+        let output = tile.bounds.reduced(opts.reduce.into());
+        let overlap = output.intersect(bounds);
+        if overlap.is_empty() && !full {
+            continue;
+        }
+        let decoded =
+            decode_tile_samples(parsed, tile, opts, (overlap != output).then_some(overlap))?;
+        for ((dst, src), info) in planes.iter_mut().zip(decoded).zip(&parsed.infos) {
+            let frame = bounds.sampled(info.step());
+            let source = output.sampled(info.step());
+            let rect = overlap.sampled(info.step());
+            if rect.is_empty() {
+                continue;
+            }
+            let width = rect.width() as usize;
+            for y in rect.y0..rect.y1 {
+                let from = ((y - source.y0) * source.width() + (rect.x0 - source.x0)) as usize;
+                let to = ((y - frame.y0) * frame.width() + (rect.x0 - frame.x0)) as usize;
+                dst[to..to + width].copy_from_slice(&src[from..from + width]);
+            }
+        }
+    }
+    Ok(parsed.image(bounds, planes))
+}
+
+// Scalar derived quantization (T.800 E.1) shares the LL mantissa.
+// Expand after resolving COC, as the same QCD may serve different depths.
+fn quantization_bands(qcd: &QcdMarker, nl: u8) -> Cow<'_, QcdMarker> {
+    if qcd.sqcd != 1 {
+        return Cow::Borrowed(qcd);
+    }
+    let mut expanded = qcd.clone();
+    for level in 0..nl {
+        expanded
+            .step_sizes
+            .extend([(qcd.step_sizes[0] - i16::from(level)).max(0); 3]);
+    }
+    expanded
+        .mantissas
+        .resize(expanded.step_sizes.len(), qcd.mantissas[0]);
+    Cow::Owned(expanded)
+}
+
+fn scalar_step(q: &QcdMarker, i: usize, precision: u8) -> f32 {
+    (1.0 + f32::from(q.mantissas[i]) / 2048.0)
+        * 2.0f32.powi(i32::from(precision) - i32::from(q.step_sizes[i]))
+}
+
+fn validate_bands<T: Coefficient>(style: &TileStyle, qcd: &QcdMarker) -> Result<(), CodecError> {
+    let nl = style.cod.decomp_levels;
+    let exps = &qcd.step_sizes;
+    if !matches!((style.reversible, qcd.sqcd), (true, 0) | (false, 1 | 2)) {
+        return Err(CodecError::Unsupported(
+            "unsupported transform and quantization combination".into(),
+        ));
+    }
+    if qcd.sqcd == 0 && exps.iter().all(|&e| e == 0) {
         return Err(CodecError::InvalidData(
             "all-zero QCD exponents: not a conformant 16-bit stream \
              (a legacy v1.0.0 file needs LegacyPolicy::Auto/LegacyOnly)"
@@ -801,39 +2909,192 @@ fn decode_standard(parsed: &Parsed, payload: &[u8]) -> Result<Vec<u16>, CodecErr
         )));
     }
 
-    let guard = parsed.qcd.guard_bits;
+    let guard = qcd.guard_bits;
 
-    // Robustness guard (adversarial QCD): the tier-1 decoder shifts `1 << p`
-    // for p in `0..num_bitplanes`, and `num_bitplanes <= Mb = εb + G − 1`. A
-    // crafted QCD can push εb to 31 and G to 7, giving Mb ≈ 37 and shifts of
-    // `1 << 36` — a debug panic / release corruption, and magnitudes past the
-    // i32 range. Reject any band whose Mb would permit `num_bitplanes >= 32`
-    // before it can reach the shift. Our conformant encoder uses εb=16+gain,
-    // G=2 → Mb ≈ 17-18, comfortably under the cap.
     for &eps in exps.iter().take(3 * nl as usize + 1) {
         let mb = mb_from_epsilon(eps as u8, guard);
-        if mb >= 32 {
+        if mb > T::MAGNITUDE_BITS {
             return Err(CodecError::Unsupported(format!(
-                "QCD band Mb {mb} (εb={eps}, G={guard}) allows num_bitplanes >= 32; \
-                 magnitude would exceed the i32 coefficient range"
+                "QCD band Mb {mb} exceeds coefficient width"
             )));
         }
     }
+    Ok(())
+}
 
-    let mb_for = |kind: BandKind, level: u8| -> u32 {
-        let idx = qcd_band_index(kind, level, nl);
-        mb_from_epsilon(exps[idx] as u8, guard)
-    };
-
-    let xcb = parsed.cod.cb_width_exp + 2; // actual exponent
-    let ycb = parsed.cod.cb_height_exp + 2;
-    let coeffs = decode_tile(payload, parsed.img_w, parsed.img_h, nl, xcb, ycb, mb_for)?;
-
-    // DC un-shift and clamp to the unsigned 16-bit range.
-    Ok(coeffs
+fn decode_tile_samples<S: Sample>(
+    parsed: &Parsed,
+    tile: &Tile,
+    opts: DecodeOptions,
+    window: Option<Rect>,
+) -> Result<Vec<Vec<S>>, CodecError> {
+    let cod = tile.cod.as_ref().unwrap_or(&parsed.cod);
+    let styles: Vec<_> = parsed
+        .coded()
         .iter()
-        .map(|&v| (v + DC_SHIFT).clamp(0, u16::MAX as i32) as u16)
+        .enumerate()
+        .map(|(c, info)| {
+            Ok(TileStyle {
+                cod: tile.coding(parsed, c),
+                reversible: tile.reversible(parsed, c)?,
+                kernel: match tile.coding(parsed, c).transform {
+                    TransformType::Custom(index) => Some(tile.kernel(parsed, index)?),
+                    _ => None,
+                },
+                step: info.step(),
+                roi: tile
+                    .components
+                    .roi
+                    .get(&c)
+                    .or(parsed.components.roi.get(&c))
+                    .copied()
+                    .unwrap_or(0),
+            })
+        })
+        .collect::<Result<_, CodecError>>()?;
+    if opts.high_throughput && styles.iter().any(|s| s.roi > 37) {
+        return Err(CodecError::Unsupported("HT ROI shift above 37".into()));
+    }
+    let changes = if tile.changes.is_empty() {
+        &parsed.changes
+    } else {
+        &tile.changes
+    };
+    if opts.require_rpcl
+        && (!parsed.tlm
+            || cod.progression != ProgressionOrder::Rpcl
+            || changes
+                .iter()
+                .any(|change| change.order != ProgressionOrder::Rpcl)
+            || styles
+                .iter()
+                .any(|s| u64::from(parsed.img_w.min(parsed.img_h)) > 64u64 << s.cod.decomp_levels))
+    {
+        return Err(CodecError::InvalidData(
+            "invalid RPCL thumbnail layout".into(),
+        ));
+    }
+    if opts.require_color_transform.is_some_and(|reversible| {
+        cod.mct == 0 || styles.iter().take(3).any(|s| s.reversible != reversible)
+    }) {
+        return Err(CodecError::InvalidData(
+            "component transform mismatch".into(),
+        ));
+    }
+    if cod.mct == 1 && (styles.len() < 3 || styles[..3].iter().any(|s| s.step != styles[0].step)) {
+        return Err(CodecError::InvalidData(
+            "MCT requires matching sample grids".into(),
+        ));
+    }
+    let bands: Vec<_> = styles
+        .iter()
+        .enumerate()
+        .map(|(c, style)| quantization_bands(tile.quantization(parsed, c), style.cod.decomp_levels))
+        .collect();
+    for (style, qcd) in styles.iter().zip(&bands) {
+        validate_bands::<S::Coeff>(style, qcd)?;
+    }
+    let index = |c: usize, kind, level| qcd_band_index(kind, level, styles[c].cod.decomp_levels);
+    let mut planes = decode_subbands::<S::Coeff>(
+        crate::tile::TilePackets {
+            jpt_prefix: tile.jpt_prefix,
+            reduce: opts.reduce,
+            max_layers: opts.max_layers,
+            bitstream: tile.bytes.as_ref(),
+            precincts: tile.precincts.as_ref(),
+            window,
+            packed: tile.headers.as_ref().map(Headers::cursor),
+            changes,
+        },
+        tile.bounds,
+        cod,
+        &styles,
+        |c, kind, level| {
+            let q = &bands[c];
+            mb_from_epsilon(q.step_sizes[index(c, kind, level)] as u8, q.guard_bits)
+        },
+        |c, kind, level| {
+            let i = index(c, kind, level);
+            let q = &bands[c];
+            // The built-in 9/7 lifting routine folds the high-pass gain
+            // into synthesis. Annex H uses K and 1/K directly.
+            let gain = if matches!(styles[c].cod.transform, TransformType::Custom(_)) {
+                gain_log2(kind)
+            } else {
+                0
+            };
+            scalar_step(q, i, parsed.coded()[c].precision + gain)
+        },
+    )?;
+    for (plane, style) in planes.iter_mut().zip(styles) {
+        let rect = tile.bounds.reduced(opts.reduce.into()).sampled(style.step);
+        if rect.is_empty() {
+            continue;
+        }
+        if let Some(kernel) = style.kernel {
+            kernel.spatial(plane, rect, style.cod.decomp_levels - opts.reduce, true)?;
+            continue;
+        }
+        match plane {
+            Plane::Integer(buf) => {
+                crate::dwt::transform_53(buf, rect, style.cod.decomp_levels - opts.reduce, true)
+            }
+            Plane::Float(buf) => {
+                crate::dwt::inverse_97(buf, rect, style.cod.decomp_levels - opts.reduce)
+            }
+        }
+    }
+    if let Some(pipeline) = &tile.pipeline {
+        return pipeline.inverse::<S>(&planes, parsed.reconstructed(), tile, &parsed.components);
+    }
+    if cod.mct == 1 {
+        match planes.as_mut_slice() {
+            [Plane::Integer(y), Plane::Integer(cb), Plane::Integer(cr), ..] => {
+                crate::rct::inverse_rct_in_place(y, cb, cr)
+            }
+            [Plane::Float(y), Plane::Float(cb), Plane::Float(cr), ..] => {
+                for i in 0..y.len() {
+                    let (l, u, v) = (y[i], cb[i], cr[i]);
+                    y[i] = v.mul_add(1.402, l);
+                    cb[i] = v.mul_add(-0.714_14, u.mul_add(-0.344_13, l));
+                    cr[i] = u.mul_add(1.772, l);
+                }
+            }
+            _ => {
+                return Err(CodecError::InvalidData(
+                    "MCT requires three matching transforms".into(),
+                ))
+            }
+        }
+    }
+    Ok(planes
+        .into_iter()
+        .zip(parsed.reconstructed())
+        .enumerate()
+        .map(|(c, (plane, info))| {
+            let half = 1i64 << (info.precision - 1);
+            let shift = if info.signed { 0 } else { half };
+            if let Some(nlt) = tile.point(&parsed.components, c) {
+                let inverse = |v: f64| S::word(nlt.inverse(v + shift as f64, info));
+                return match plane {
+                    Plane::Integer(buf) => buf
+                        .into_iter()
+                        .map(|v| inverse(Into::<i64>::into(v) as f64))
+                        .collect(),
+                    Plane::Float(buf) => buf.into_iter().map(|v| inverse(f64::from(v))).collect(),
+                };
+            }
+            let sample = |v: i64| S::word(v.clamp(-half, half - 1) + shift);
+            match plane {
+                Plane::Integer(buf) => buf.into_iter().map(|v| sample(v.into())).collect(),
+                Plane::Float(buf) => buf.into_iter().map(|v| sample(round_sample(v))).collect(),
+            }
+        })
         .collect())
+}
+
+fn round_sample(v: f32) -> i64 {
+    v.round_ties_even() as i64
 }
 
 /// Does `payload` match the legacy tile layout `[w_u16be, h_u16be, w·h i32be]`?
@@ -888,6 +3149,25 @@ fn decode_legacy(_payload: &[u8], _w: u32, _h: u32, _nl: u8) -> Result<Vec<u16>,
 mod tests {
     use super::*;
 
+    #[test]
+    fn tile_lengths_split_at_marker_limit_with_wide_indices() {
+        let entries: Vec<_> = (0..12000u16).map(|i| (i, 70000 + u32::from(i))).collect();
+        let mut writer = CodestreamWriter::new();
+        writer.write_tlm(&entries).unwrap();
+        let bytes = writer.into_bytes();
+        let mut reader = ByteReader::new(&bytes);
+        let mut table = TileLengths::default();
+        for _ in 0..2 {
+            assert_eq!(reader.read_u16().unwrap(), MARKER_TLM);
+            table.read(&mut reader).unwrap();
+        }
+        assert_eq!(reader.remaining(), 0);
+        assert!(table.valid());
+        assert!(table.entries().eq(entries
+            .into_iter()
+            .map(|(i, n)| (usize::from(i), n as usize))));
+    }
+
     fn make_test_pixels(width: u32, height: u32, pattern: impl Fn(u32, u32) -> u16) -> Vec<u16> {
         let mut data = Vec::with_capacity((width * height) as usize);
         for y in 0..height {
@@ -935,6 +3215,42 @@ mod tests {
     }
 
     #[test]
+    fn offset_component_lookup_is_bounded() {
+        let mut plane = ComponentPlane {
+            width: 2,
+            height: 2,
+            sampling: (3, 2),
+            precision: 8,
+            signed: false,
+            samples: vec![10u16, 20, 30, 40],
+        };
+        let origin = (1, 3);
+        assert_eq!(plane.sample_at(origin, 1, 1), None);
+        assert_eq!(plane.sample_at(origin, 2, 0), None);
+        assert_eq!(plane.sample_at(origin, 2, 1), Some(&10));
+        assert_eq!(plane.sample_at(origin, 4, 2), Some(&10));
+        assert_eq!(plane.sample_at(origin, 5, 3), Some(&40));
+        assert_eq!(plane.sample_at(origin, 8, 1), None);
+        assert_eq!(plane.sample_at(origin, u32::MAX, 1), None);
+        plane.samples.pop();
+        assert_eq!(plane.sample_at(origin, 5, 3), None);
+        plane.sampling.0 = 0;
+        assert_eq!(plane.sample_at(origin, 2, 1), None);
+    }
+
+    #[test]
+    fn planar_layout_checks_shape_and_component_count() {
+        let stream = enc(&[1; 24], 6, 4, &Jpeg2kOptions::default());
+        for layout in [(4, 6, 1), (6, 4, 3), (6, 4, 1)] {
+            let opts = DecodeOptions {
+                expected_layout: Some(layout),
+                ..Default::default()
+            };
+            assert_eq!(decode_planar(&stream, opts).is_ok(), layout == (6, 4, 1));
+        }
+    }
+
+    #[test]
     fn roundtrip_matrix_auto_and_standard_only() {
         let dims = [1u32, 2, 5, 13, 64, 130, 200];
         let levels = [0u8, 1, 5];
@@ -965,6 +3281,7 @@ mod tests {
                                 h,
                                 DecodeOptions {
                                     legacy: LegacyPolicy::StandardOnly,
+                                    ..Default::default()
                                 },
                             )
                             .unwrap();
@@ -1043,7 +3360,7 @@ mod tests {
     }
 
     #[test]
-    fn encode_rejects_multi_tile_options() {
+    fn encode_multi_tile_options() {
         let pixels = make_test_pixels(8, 8, |_, _| 100);
         let opts = Jpeg2kOptions {
             tile_width: 4,
@@ -1051,10 +3368,28 @@ mod tests {
             ..Jpeg2kOptions::default()
         };
         let mut buf = Vec::new();
-        assert!(matches!(
-            encode(&pixels, 8, 8, &opts, &mut buf),
-            Err(CodecError::Unsupported(_))
-        ));
+        encode(&pixels, 8, 8, &opts, &mut buf).unwrap();
+        assert_eq!(decode(&buf, 8, 8).unwrap().0, pixels);
+    }
+
+    #[test]
+    fn tiles_are_placed_by_index_and_duplicates_fail() {
+        let pixels = make_test_pixels(71, 33, |x, y| (x * 91 + y * 7) as u16);
+        let opts = Jpeg2kOptions {
+            tile_width: 37,
+            ..Default::default()
+        };
+        let mut buf = Vec::new();
+        encode(&pixels, 71, 33, &opts, &mut buf).unwrap();
+        let first = buf.windows(2).position(|m| m == [0xff, 0x90]).unwrap();
+        let len = u32::from_be_bytes(buf[first + 6..first + 10].try_into().unwrap()) as usize;
+        let end = buf.len() - 2;
+        buf[first..end].rotate_left(len);
+        assert_eq!(decode(&buf, 71, 33).unwrap().0, pixels);
+        for index in [0u16, 2] {
+            buf[first + 4..first + 6].copy_from_slice(&index.to_be_bytes());
+            assert!(decode(&buf, 71, 33).is_err());
+        }
     }
 
     #[test]
@@ -1087,6 +3422,109 @@ mod tests {
             .unwrap()
     }
 
+    #[test]
+    fn main_header_requires_unique_coding_and_quantization_defaults() {
+        let stream = valid_stream();
+        for marker in [MARKER_COD, MARKER_QCD] {
+            let start = marker_off(&stream, marker);
+            let length = u16::from_be_bytes([stream[start + 2], stream[start + 3]]);
+            let end = start + 2 + usize::from(length);
+            let mut duplicate = stream.clone();
+            duplicate.splice(end..end, stream[start..end].iter().copied());
+            assert!(decode(&duplicate, 16, 16).is_err(), "marker {marker:04x}");
+        }
+    }
+
+    #[test]
+    fn validate_maxshift_markers() {
+        let stream = valid_stream();
+        let sot = marker_off(&stream, MARKER_SOT);
+        let insert = |marker: &[u8]| {
+            let mut data = stream.clone();
+            data.splice(sot..sot, marker.iter().copied());
+            data
+        };
+        let rgn = [0xff, 0x5e, 0, 5, 0, 0, 0];
+        assert_eq!(
+            decode(&insert(&rgn), 16, 16).unwrap(),
+            decode(&stream, 16, 16).unwrap()
+        );
+        assert!(decode(&insert(&rgn.repeat(2)), 16, 16).is_err());
+        for (i, v) in [(3, 4), (4, 1), (5, 1), (6, 255)] {
+            let mut bad = rgn;
+            bad[i] = v;
+            assert!(decode(&insert(&bad), 16, 16).is_err());
+        }
+    }
+
+    #[test]
+    fn precision_boundaries_roundtrip() {
+        for precision in 1..=16 {
+            for signed in [false, true] {
+                let opts = Jpeg2kOptions {
+                    precision,
+                    signed,
+                    num_decomp_levels: 2,
+                    ..Default::default()
+                };
+                let half = 1i32 << (precision - 1);
+                let min = if signed { -half } else { 0 };
+                let max = min + 2 * half - 1;
+                let pixels = [min as u16, 0, max as u16, max.min(1) as u16].repeat(64);
+                let stream = enc(&pixels, 16, 16, &opts);
+                assert_eq!(decode(&stream, 16, 16).unwrap().0, pixels);
+                if precision < 16 {
+                    assert!(
+                        encode(&[(max + 1) as u16; 256], 16, 16, &opts, &mut Vec::new()).is_err()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rounds_halfway_samples_to_even() {
+        assert_eq!(
+            [-2.5, -1.5, -0.5, 0.5, 1.5, 2.5].map(round_sample),
+            [-2, -2, 0, 0, 2, 2]
+        );
+    }
+
+    #[test]
+    fn scalar_derived_quantization_expands_one_step_per_band() {
+        let mut buf = valid_stream();
+        let cod = marker_off(&buf, MARKER_COD);
+        buf[cod + 13] = 0;
+        let qcd = marker_off(&buf, MARKER_QCD);
+        buf[qcd + 4] = 0x41;
+        assert!(parse_codestream(&buf, 1).is_err());
+        let len = u16::from_be_bytes([buf[qcd + 2], buf[qcd + 3]]);
+        buf.splice(
+            qcd + 2..qcd + 2 + usize::from(len),
+            [0, 5, 0x41, 0x68, 0x15],
+        );
+        let parsed = parse_codestream(&buf, 1).unwrap();
+        let bands = quantization_bands(&parsed.qcd, parsed.cod.decomp_levels);
+        assert_eq!(bands.step_sizes, [13, 13, 13, 13, 12, 12, 12]);
+        assert_eq!(bands.mantissas, [21; 7]);
+    }
+
+    #[test]
+    fn rejects_missing_layer_and_incomplete_quantization_step() {
+        let mut buf = valid_stream();
+        let cod = marker_off(&buf, MARKER_COD);
+        buf[cod + 7] = 2;
+        assert!(decode(&buf, 16, 16).is_err());
+        buf[cod + 7] = 1;
+        buf[cod + 13] = 0;
+        let qcd = marker_off(&buf, MARKER_QCD);
+        buf[qcd + 4] |= 2;
+        assert!(matches!(
+            decode(&buf, 16, 16),
+            Err(CodecError::InvalidData(_))
+        ));
+    }
+
     fn valid_stream() -> Vec<u8> {
         let pixels = make_test_pixels(16, 16, |x, y| (x * 400 + y * 40) as u16);
         let opts = Jpeg2kOptions {
@@ -1104,21 +3542,35 @@ mod tests {
     }
 
     #[test]
-    fn reject_8bit_ssiz() {
+    fn reject_17bit_ssiz() {
         let mut buf = valid_stream();
         let siz = marker_off(&buf, MARKER_SIZ);
         // Ssiz is the byte after the 36-byte fixed SIZ body: FF51 + Lsiz(2) +
         // Rsiz(2) + 8×4 dims + Csiz(2) = 2+2+2+32+2 = 40 → Ssiz at siz+40.
-        buf[siz + 40] = 7; // precision 8, unsigned
-        assert_unsupported(&buf, "8-bit Ssiz");
+        buf[siz + 40] = 16; // precision 17, unsigned
+        assert_unsupported(&buf, "17-bit Ssiz");
     }
 
     #[test]
-    fn reject_signed_ssiz() {
-        let mut buf = valid_stream();
+    fn signed_encode_roundtrips_every_i16_bit_pattern() {
+        let pixels: Vec<u16> = (i16::MIN..=i16::MAX).map(|v| v as u16).collect();
+        let opts = Jpeg2kOptions {
+            signed: true,
+            ..Default::default()
+        };
+        let buf = enc(&pixels, 256, 256, &opts);
+        assert_eq!(buf[marker_off(&buf, MARKER_SIZ) + 40], 0x8f);
+        assert_eq!(decode(&buf, 256, 256).unwrap().0, pixels);
+    }
+
+    #[test]
+    fn signed_samples_have_no_level_shift() {
+        let pixels = [0, 32767, 32768, 32769, 65535].repeat(64);
+        let mut buf = enc(&pixels, 20, 16, &Jpeg2kOptions::default());
         let siz = marker_off(&buf, MARKER_SIZ);
-        buf[siz + 40] = 0x8F; // signed 16-bit
-        assert_unsupported(&buf, "signed Ssiz");
+        buf[siz + 40] = 0x8F;
+        let (decoded, _, _) = decode(&buf, 20, 16).unwrap();
+        assert_eq!(decoded, [0x8000, 0xffff, 0, 1, 0x7fff].repeat(64));
     }
 
     #[test]
@@ -1132,7 +3584,7 @@ mod tests {
     }
 
     #[test]
-    fn reject_multi_tile() {
+    fn reject_missing_tile() {
         let mut buf = valid_stream();
         let siz = marker_off(&buf, MARKER_SIZ);
         // XTsiz is at siz + 2(marker) + 2(Lsiz) + 2(Rsiz) + 16 = siz+22.
@@ -1140,26 +3592,74 @@ mod tests {
         buf[siz + 23] = 0x00;
         buf[siz + 24] = 0x00;
         buf[siz + 25] = 0x08; // XTsiz = 8 < Xsiz(16)
-        assert_unsupported(&buf, "multi-tile");
+        assert!(decode(&buf, 16, 16).is_err());
     }
 
     #[test]
-    fn reject_non_lrcp_progression() {
+    fn reject_unknown_progression() {
         let mut buf = valid_stream();
         let cod = marker_off(&buf, MARKER_COD);
         // SPcod: scod(1) then progression(1). COD = FF52 + Lcod(2) + scod + prog…
-        buf[cod + 5] = 1; // RLCP
-        assert_unsupported(&buf, "RLCP progression");
+        buf[cod + 5] = 5;
+        assert!(decode(&buf, 0, 0).is_err());
     }
 
     #[test]
-    fn reject_multiple_layers() {
+    fn all_style_previews_reconstruct_the_exact_magnitude_prefix() {
+        // Without a wavelet transform, every reconstructed pixel has a
+        // known sign and a midpoint determined by the omitted low planes.
+        let pixels: Vec<_> = (0..19 * 13u32)
+            .map(|i| match i % 19 {
+                0..=3 => 0,
+                4..=7 => (i % 13) as u16,
+                _ => i.wrapping_mul(27183) as u16,
+            })
+            .collect();
+        for bits in 0..64 {
+            let opts = Jpeg2kOptions {
+                signed: true,
+                num_decomp_levels: 0,
+                cb_width_exp: 2,
+                cb_height_exp: 2,
+                preview_layers: (1..=16).rev().collect(),
+                code_block_style: crate::CodeBlockStyle::from_bits(bits),
+                ..Default::default()
+            };
+            let stream = enc(&pixels, 19, 13, &opts);
+            for count in 1..=17 {
+                let decode = DecodeOptions {
+                    max_layers: std::num::NonZeroU16::new(count),
+                    ..Default::default()
+                };
+                let (actual, _, _) = decode_with_options(&stream, 19, 13, decode).unwrap();
+                let skip = 17 - count;
+                for (&word, &out) in pixels.iter().zip(&actual) {
+                    let v = i32::from(word as i16);
+                    let mag = (v.abs() >> skip) << skip;
+                    let midpoint = if mag != 0 && skip != 0 {
+                        1 << (skip - 1)
+                    } else {
+                        0
+                    };
+                    let expected = (mag + midpoint) * v.signum();
+                    assert_eq!(
+                        i32::from(out as i16),
+                        expected.clamp(-32768, 32767),
+                        "bits={bits} skip={skip} input={v}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn reject_zero_layers() {
         let mut buf = valid_stream();
         let cod = marker_off(&buf, MARKER_COD);
         // num_layers is the u16 after scod+prog: cod + 4 + 1 + 1 = cod+6.
         buf[cod + 6] = 0x00;
-        buf[cod + 7] = 0x02; // layers = 2
-        assert_unsupported(&buf, "layers=2");
+        buf[cod + 7] = 0x00; // layers = 0
+        assert_unsupported(&buf, "layers=0");
     }
 
     #[test]
@@ -1172,17 +3672,26 @@ mod tests {
     }
 
     #[test]
+    fn reserved_delimiters_have_no_length() {
+        let mut buf = valid_stream();
+        let expected = decode(&buf, 16, 16).unwrap();
+        let sot = marker_off(&buf, MARKER_SOT);
+        buf.splice(sot..sot, [0xff, 0x30, 0xff, 0x3f]);
+        assert_eq!(decode(&buf, 16, 16).unwrap(), expected);
+    }
+
+    #[test]
     fn reject_cb_style() {
         let mut buf = valid_stream();
         let cod = marker_off(&buf, MARKER_COD);
         // cb_style byte: scod,prog,layers(2),mct,levels,cbw,cbh,cb_style →
         // cod+4 + 1+1+2+1+1+1+1 = cod+12.
-        buf[cod + 12] = 0x01;
-        assert_unsupported(&buf, "cb_style!=0");
+        buf[cod + 12] = 0x40;
+        assert_unsupported(&buf, "reserved cb_style bit");
     }
 
     #[test]
-    fn reject_transform_97() {
+    fn reject_transform_97_with_reversible_quantization() {
         let mut buf = valid_stream();
         let cod = marker_off(&buf, MARKER_COD);
         // transform byte: cod+13.
@@ -1191,22 +3700,75 @@ mod tests {
     }
 
     #[test]
-    fn reject_precinct_flag() {
+    fn reject_missing_precinct_table() {
         let mut buf = valid_stream();
         let cod = marker_off(&buf, MARKER_COD);
         buf[cod + 4] = 0x01; // scod precinct flag
-        assert_unsupported(&buf, "precinct flag");
+        assert!(decode(&buf, 0, 0).is_err());
     }
 
     #[test]
-    fn reject_coc_marker() {
+    fn tile_defaults_and_component_overrides_take_precedence() {
+        let original = valid_stream();
+        let expected = decode(&original, 0, 0).unwrap();
+        let cod = marker_off(&original, MARKER_COD);
+        let sot = marker_off(&original, MARKER_SOT);
+        let defaults = &original[cod..sot];
+        let mut components = vec![0xff, 0x53, 0, 9, 0, 0, 0, 4, 4, 0, 1];
+        components.extend([0xff, 0x5d, 0, 5, 0, 0x40, 0x80]);
+        let assemble = |main: &[u8], tile: &[u8]| {
+            let mut out = original[..sot].to_vec();
+            out.extend(main);
+            out.extend(&original[sot..sot + 12]);
+            let offset = out.len() - 6;
+            let psot = (original.len() - sot - 2 + tile.len()) as u32;
+            out[offset..offset + 4].copy_from_slice(&psot.to_be_bytes());
+            out.extend(tile);
+            out.extend(&original[sot + 12..]);
+            out
+        };
+        // The main COC/QCC describe zero decompositions. The original
+        // packets require two, restored by tile COD/QCD.
+        assert!(decode(&assemble(&components, &[]), 0, 0).is_err());
+        assert_eq!(
+            decode(&assemble(&components, defaults), 0, 0).unwrap(),
+            expected
+        );
+        let mut tile = defaults.to_vec();
+        tile.extend(&components);
+        assert!(decode(&assemble(&[], &tile), 0, 0).is_err());
+        let stream = assemble(&[], &tile);
+        let parsed = parse_codestream(&stream, 1).unwrap();
+        assert_eq!(parsed.tiles[0].coding(&parsed, 0).decomp_levels, 0);
+        assert_eq!(parsed.tiles[0].quantization(&parsed, 0).step_sizes, [16]);
+        for part in [&components[..11], &components[11..]] {
+            assert!(parse_codestream(&assemble(&part.repeat(2), &[]), 1).is_err());
+            let mut bad = part.to_vec();
+            bad[4] = 1;
+            assert!(parse_codestream(&assemble(&[], &bad), 1).is_err());
+        }
+    }
+
+    #[test]
+    fn invalid_component_coding_writes_nothing() {
+        let mut options = Jpeg2kOptions::default();
+        let mut out = Vec::new();
+        options.component_coding[1] = Some(options.default_coding());
+        assert!(encode(&[0], 1, 1, &options, &mut out).is_err());
+        options.component_coding[1].as_mut().unwrap().cb_width_exp = 11;
+        assert!(encode_rgb(&[[0; 3]], 1, 1, &options, &mut out).is_err());
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn reject_truncated_coc_marker() {
         // Inject a COC segment before SOT.
         let buf = valid_stream();
         let sot = marker_off(&buf, MARKER_SOT);
         let mut out = buf[..sot].to_vec();
         out.extend_from_slice(&[0xFF, 0x53, 0x00, 0x03, 0x00]); // COC, Lcoc=3, 1 byte
         out.extend_from_slice(&buf[sot..]);
-        assert_unsupported(&out, "COC marker");
+        assert!(decode(&out, 0, 0).is_err());
     }
 
     #[test]
@@ -1227,43 +3789,23 @@ mod tests {
     }
 
     #[test]
-    fn encode_rejects_multi_precinct() {
-        // 32769 > 2^15 (the default PPx=15 precinct span) → resolution NL spans
-        // two precincts horizontally. The single-packet-per-resolution pipeline
-        // must reject rather than silently mispack.
-        let w = 32769u32;
-        let h = 1u32;
-        let pixels = vec![0u16; (w * h) as usize];
-        let mut buf = Vec::new();
-        assert!(matches!(
-            encode(&pixels, w, h, &Jpeg2kOptions::default(), &mut buf),
-            Err(CodecError::Unsupported(_))
-        ));
+    fn default_precinct_boundary() {
+        let pixels: Vec<u16> = (0..32769).collect();
+        let mut bytes = Vec::new();
+        encode(&pixels, 32769, 1, &Default::default(), &mut bytes).unwrap();
+        assert!(decode(&bytes, 32769, 1).unwrap().0 == pixels);
     }
 
     #[test]
-    fn decode_rejects_multi_precinct() {
-        // Enlarge Xsiz and XTsiz to 32769 so the parsed geometry crosses the
-        // default precinct span; decode must reject with Unsupported.
-        let mut buf = valid_stream();
-        let siz = marker_off(&buf, MARKER_SIZ);
-        let big = 32769u32.to_be_bytes();
-        buf[siz + 6..siz + 10].copy_from_slice(&big); // Xsiz
-        buf[siz + 22..siz + 26].copy_from_slice(&big); // XTsiz
-                                                       // Trust SIZ (0,0) so we reach the geometry check, not a dim mismatch.
-        assert!(matches!(
-            decode(&buf, 0, 0),
-            Err(CodecError::Unsupported(_))
-        ));
-    }
-
-    #[test]
-    fn reject_tnsot_multiple_tile_parts() {
+    fn reject_missing_tile_parts() {
         let mut buf = valid_stream();
         let sot = marker_off(&buf, MARKER_SOT);
         // TNsot is the last byte of the 12-byte SOT segment: sot+11.
         buf[sot + 11] = 2;
-        assert_unsupported(&buf, "TNsot=2");
+        assert!(matches!(
+            decode(&buf, 16, 16),
+            Err(CodecError::InvalidData(_))
+        ));
     }
 
     #[test]

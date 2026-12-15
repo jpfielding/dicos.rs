@@ -520,19 +520,18 @@ pub(crate) fn encode_cells(
     frames: impl Iterator<Item = impl Iterator<Item = u64>>,
 ) -> Result<PixelData, DicosError> {
     match uid {
-        transfer::EXPLICIT_VR_LITTLE_ENDIAN | transfer::DEFLATED_EXPLICIT_VR => {
-            Ok(PixelData::native(
-                frames
-                    .map(|frame| {
-                        frame
-                            .flat_map(|v| {
-                                (0..width.div_ceil(2)).map(move |i| (v >> (16 * i)) as u16)
-                            })
-                            .collect()
-                    })
-                    .collect(),
-            ))
-        }
+        transfer::IMPLICIT_VR_LITTLE_ENDIAN
+        | transfer::EXPLICIT_VR_BIG_ENDIAN
+        | transfer::EXPLICIT_VR_LITTLE_ENDIAN
+        | transfer::DEFLATED_EXPLICIT_VR => Ok(PixelData::native(
+            frames
+                .map(|frame| {
+                    frame
+                        .flat_map(|v| (0..width.div_ceil(2)).map(move |i| (v >> (16 * i)) as u16))
+                        .collect()
+                })
+                .collect(),
+        )),
         transfer::DEFLATED_IMAGE_FRAME | transfer::ENCAPSULATED_UNCOMPRESSED => {
             let mut items = Vec::new();
             for frame in frames {

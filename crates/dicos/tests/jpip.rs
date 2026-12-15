@@ -409,6 +409,20 @@ mod session {
     }
 
     #[test]
+    fn interleaved_tile_parts_follow_original_offsets() {
+        let a = (100, [255, 144, 0, 10, 0, 1, 0, 0, 0, 14, 0, 2]);
+        let b = (114, [255, 144, 0, 10, 0, 0, 0, 0, 0, 15, 0, 1]);
+        let c = (129, [255, 144, 0, 10, 0, 1, 0, 0, 0, 0, 1, 2]);
+        let recover = dicos::JpipSession::tile_part_order;
+        assert_eq!(recover(&[c, a, b]).unwrap(), [1, 0, 1]);
+        assert!(recover(&[a, b]).is_err());
+        assert!(recover(&[a, a, b, c]).is_err());
+        assert!(recover(&[a, c]).is_err());
+        assert!(recover(&[a, b, c, (143, b.1)]).is_err());
+        assert!(recover(&[(u64::MAX, b.1)]).is_err());
+    }
+
+    #[test]
     fn indexed_tiles_keep_dataset_checks_and_window_coordinates() {
         let mut ds = dataset();
         for (key, n) in [
@@ -432,6 +446,17 @@ mod session {
         jpeg2k::encode(&pixels, 16, 1, &opts, &mut bytes).unwrap();
         let sot = bytes.windows(2).position(|m| m == [255, 144]).unwrap();
         let right = &bytes[sot + 14..bytes.len() - 2];
+        let first = (sot as u64, bytes[sot..sot + 12].try_into().unwrap());
+        let second = (first.0 + 14, right[..12].try_into().unwrap());
+        let order = dicos::JpipSession::tile_part_order(&[second, first]).unwrap();
+        assert_eq!(order, [0, 1]);
+        for mut bad in [first, second] {
+            bad.0 += 1;
+            assert!(dicos::JpipSession::tile_part_order(&[first, bad]).is_err());
+        }
+        let mut bad = second;
+        bad.1[10] = 1;
+        assert!(dicos::JpipSession::tile_part_order(&[first, bad]).is_err());
         assert!(sot < 128 && right.len() < 128);
         for stream in [JpipStream::Jpt, JpipStream::Jpp] {
             let mut body = vec![0x50, 6, 0, sot as u8];
@@ -450,13 +475,44 @@ mod session {
                     .accept_response(stream.media_type(), None, body.clone())
                     .unwrap();
                 assert!(session.decode_window(0, 0, None, 9..13, 0..1).is_err());
-                session.decode_with_order(0, 0, None, Some((9..13, 0..1)), &[0, 1])
+                session.decode_with_order(0, 0, None, Some((9..13, 0..1)), &order)
             };
             assert_eq!(decode(&ds).unwrap().components[0].samples, [2, 3, 4, 5]);
             ds.put_u16(tag::COLUMNS, Vr::US, 17);
             assert!(decode(&ds).is_err());
             ds.put_u16(tag::COLUMNS, Vr::US, 16);
         }
+    }
+
+    #[test]
+    fn adjusted_response_windows() {
+        let adjust = |size, offset, region| {
+            dicos::JpipSession::adjusted_window((300, 200), 9..30, 7..10, size, offset, region)
+        };
+        assert_eq!(
+            adjust(None, None, None).unwrap(),
+            ((300, 200), 9..30, 7..10)
+        );
+        assert_eq!(
+            adjust(Some("150,100"), Some("1,2"), None).unwrap(),
+            ((150, 100), 1..22, 2..5)
+        );
+        assert_eq!(
+            adjust(None, None, Some("1,1")).unwrap(),
+            ((300, 200), 9..10, 7..8)
+        );
+        for bad in [
+            "",
+            "+1,2",
+            "0,2",
+            "1,2,3",
+            "292,1",
+            "4294967295,1",
+            "1,2\r\n",
+        ] {
+            assert!(adjust(None, None, Some(bad)).is_err());
+        }
+        assert!(adjust(Some("10,10"), None, None).is_err());
     }
 
     #[test]

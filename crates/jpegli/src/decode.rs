@@ -136,6 +136,15 @@ pub fn decode_planes(data: &[u8], width: u32, height: u32) -> Result<Vec<Compone
     Ok(decode_image(data, width, height)?.planes)
 }
 
+/// Decode native planes, requiring predictor 1 in every scan.
+pub fn decode_planes_sv1(
+    data: &[u8],
+    width: u32,
+    height: u32,
+) -> Result<Vec<Component>, CodecError> {
+    Ok(decode_image_sv1(data, width, height)?.planes)
+}
+
 /// Native planes in frame order and their coding settings in scan order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecodedImage {
@@ -144,10 +153,22 @@ pub struct DecodedImage {
     pub scans: Vec<ScanSpec>,
 }
 
+/// DC definitions and component selectors in effect at one scan header.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScanTables {
+    pub tables: HuffmanTables,
+    pub selectors: Vec<u8>,
+}
+
 /// Decode native planes and report the settings used for each scan.
 /// Point transforms are reversed by restoring discarded bits as zeros.
 pub fn decode_image(data: &[u8], width: u32, height: u32) -> Result<DecodedImage, CodecError> {
     decode_components(data, width, height, None, false)
+}
+
+/// Decode native planes and scan settings, requiring predictor 1 in every scan.
+pub fn decode_image_sv1(data: &[u8], width: u32, height: u32) -> Result<DecodedImage, CodecError> {
+    decode_components(data, width, height, None, true)
 }
 
 /// JPEG Lossless DC tables retained across abbreviated streams (T.81 B.4–B.5).
@@ -155,7 +176,7 @@ pub fn decode_image(data: &[u8], width: u32, height: u32) -> Result<DecodedImage
 /// Create one table set per independent sequence. A successful installation
 /// or image decode replaces only the destinations it defines. Failed operations
 /// leave the previous tables intact.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HuffmanTables {
     pub(crate) dc: [Option<HuffmanTable>; 4],
 }
@@ -191,9 +212,44 @@ impl HuffmanTables {
         width: u32,
         height: u32,
     ) -> Result<DecodedImage, CodecError> {
+        self.decode_with_tables(data, width, height, false, None)
+    }
+
+    /// Decode a complete or abbreviated image, requiring predictor 1 in every scan.
+    /// A rejected scan leaves all installed destinations unchanged.
+    pub fn decode_image_sv1(
+        &mut self,
+        data: &[u8],
+        width: u32,
+        height: u32,
+    ) -> Result<DecodedImage, CodecError> {
+        self.decode_with_tables(data, width, height, true, None)
+    }
+
+    /// Decode and retain the DC table state at each SOS in scan order.
+    /// Ordinary decoding avoids cloning tables for every scan.
+    pub fn decode_image_with_history(
+        &mut self,
+        data: &[u8],
+        width: u32,
+        height: u32,
+    ) -> Result<(DecodedImage, Vec<ScanTables>), CodecError> {
+        let mut history = Vec::new();
+        let image = self.decode_with_tables(data, width, height, false, Some(&mut history))?;
+        Ok((image, history))
+    }
+
+    fn decode_with_tables(
+        &mut self,
+        data: &[u8],
+        width: u32,
+        height: u32,
+        sv1: bool,
+        history: Option<&mut Vec<ScanTables>>,
+    ) -> Result<DecodedImage, CodecError> {
         let mut dec = Decoder::new();
         dec.dc_tables.clone_from(&self.dc);
-        let image = decode_stream(data, width, height, None, false, &mut dec)?;
+        let image = decode_stream(data, width, height, None, sv1, &mut dec, history)?;
         self.dc = dec.dc_tables;
         Ok(image)
     }
@@ -206,7 +262,15 @@ fn decode_components(
     expected: Option<usize>,
     sv1: bool,
 ) -> Result<DecodedImage, CodecError> {
-    decode_stream(data, width, height, expected, sv1, &mut Decoder::new())
+    decode_stream(
+        data,
+        width,
+        height,
+        expected,
+        sv1,
+        &mut Decoder::new(),
+        None,
+    )
 }
 
 fn decode_stream(
@@ -216,6 +280,7 @@ fn decode_stream(
     expected: Option<usize>,
     sv1: bool,
     dec: &mut Decoder,
+    mut history: Option<&mut Vec<ScanTables>>,
 ) -> Result<DecodedImage, CodecError> {
     let mut cursor = Cursor::new(data);
 
@@ -352,6 +417,14 @@ fn decode_stream(
                 "restart interval {restart_interval} is not a multiple of MCU row width {} (H.1.1)",
                 layout.columns
             )));
+        }
+        if let Some(log) = history.as_deref_mut() {
+            log.push(ScanTables {
+                tables: HuffmanTables {
+                    dc: dec.dc_tables.clone(),
+                },
+                selectors: dec.scan.iter().map(|&(_, t)| t as u8).collect(),
+            });
         }
         scans.push(ScanSpec {
             components: dec.scan.iter().map(|&(c, _)| c).collect(),

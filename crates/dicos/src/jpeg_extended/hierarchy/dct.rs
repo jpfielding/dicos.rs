@@ -77,7 +77,15 @@ pub(in crate::jpeg_extended) fn encode(
         w: w.into(),
         h: h.into(),
     };
-    encode_levels(p, pixels, size, bits, quality, color, 2)
+    encode_levels(
+        p,
+        pixels,
+        size,
+        bits,
+        quality,
+        color,
+        (&[size.expansion()], false),
+    )
 }
 
 pub(super) fn encode_levels(
@@ -87,7 +95,7 @@ pub(super) fn encode_levels(
     bits: u8,
     quality: u8,
     color: Option<Color>,
-    levels: u8,
+    (expansions, correction): (&[u8], bool),
 ) -> Result<Vec<u8>> {
     let base = ordinary(p)?;
     let n = if color.is_some() { 3 } else { 1 };
@@ -97,7 +105,7 @@ pub(super) fn encode_levels(
     if let Some(mode) = color.filter(|c| *c != Color::Rgb) {
         return encode_ybr(p, pixels, size, bits, quality, mode);
     }
-    if levels == 1 {
+    if expansions.is_empty() {
         return encode_frame(
             base,
             pixels,
@@ -108,7 +116,7 @@ pub(super) fn encode_levels(
             color,
         );
     }
-    let mut reduced = Level::pyramid(size, pixels, n, levels, true);
+    let mut reduced = Level::pyramid(size, pixels, n, expansions, true);
     let coarse = reduced.pop().ok_or_else(invalid)?;
     let low = coarse.size;
     let first = encode_frame(
@@ -120,18 +128,6 @@ pub(super) fn encode_levels(
         quality,
         color,
     )?;
-    let mut reference = Level {
-        size: low,
-        pixels: read_samples(
-            base,
-            &first,
-            low.w as u32,
-            low.h as u32,
-            n as u8,
-            None,
-            None,
-        )?,
-    };
     let mut out = vec![255, 216];
     let mut rest = &first[2..];
     let mut dimensions = None;
@@ -152,6 +148,27 @@ pub(super) fn encode_levels(
         out.extend(seg.entropy);
     }
     let dimensions = dimensions.ok_or_else(invalid)?;
+    let mut reference = Level {
+        size: low,
+        pixels: if correction && reduced.is_empty() {
+            // Match the hierarchy IDCT rounding for the terminal residual.
+            out.extend([255, 217]);
+            let samples =
+                super::decode(p, &out, low.w as u16, low.h as u16, 1, None)?.interleave()?;
+            out.truncate(out.len() - 2);
+            samples
+        } else {
+            read_samples(
+                base,
+                &first,
+                low.w as u32,
+                low.h as u32,
+                n as u8,
+                None,
+                None,
+            )?
+        },
+    };
     let targets = reduced
         .iter()
         .rev()
@@ -161,7 +178,11 @@ pub(super) fn encode_levels(
         let (w, h) = (size.w as u16, size.h as u16);
         out[dimensions..dimensions + 2].copy_from_slice(&h.to_be_bytes());
         out[dimensions + 2..dimensions + 4].copy_from_slice(&w.to_be_bytes());
-        let exp = size.expansion();
+        let exp = expansions[level];
+        if correction && level == reduced.len() {
+            append_correction(&mut out, p, &reference, pixels, size, exp)?;
+            break;
+        }
         // A restart at every MCU makes each DC predictor zero. Half-scale
         // residuals fit the original precision. Doubling the quantizers cancels
         // the scaling without a level shift in the differential IDCT.
@@ -216,6 +237,59 @@ pub(super) fn encode_levels(
     Ok(out)
 }
 
+// The component combiner supplies the final SOF and precision. As for
+// predictive hierarchies, predictor 1 on these sums codes the residuals.
+fn append_correction(
+    out: &mut Vec<u8>,
+    p: &Process,
+    reference: &Level,
+    pixels: &[u16],
+    size: Size,
+    exp: u8,
+) -> Result<()> {
+    let mut sums = Vec::with_capacity(pixels.len());
+    for (i, &value) in pixels.iter().enumerate() {
+        let diff = value.wrapping_sub(reference.predict(i, size, 1, exp));
+        sums.push(super::predecessor(&sums, i, size.w, 1, 0).wrapping_add(diff));
+    }
+    let opts = oxiarc_jpeg::EncodeOptions {
+        process: oxiarc_jpeg::EncodeProcess::Lossless {
+            predictor: 1,
+            point_transform: 0,
+        },
+        entropy: p.entropy(),
+        precision: 16,
+        jpeg_color_space: Some(oxiarc_jpeg::ColorSpace::Luma),
+        ..Default::default()
+    };
+    let encoded = oxiarc_jpeg::encode_u16_to_vec_with_options(
+        &sums,
+        size.w as u16,
+        size.h as u16,
+        oxiarc_jpeg::InputColor::Luma,
+        &opts,
+    )
+    .map_err(backend(p.name))?;
+    put(out, 0xdf, &[exp]);
+    put(out, 0xdd, &[0, 0]);
+    let mut rest = &encoded[2..];
+    loop {
+        let seg = next(&mut rest)?;
+        match seg.code {
+            0xd9 => return Ok(()),
+            0xc4 | 0xcc => put(out, seg.code, seg.body),
+            0xda => {
+                let mut sos = seg.body.to_vec();
+                let ss = sos.len() - 3;
+                sos[ss] = 0;
+                put(out, 0xda, &sos);
+                out.extend(seg.entropy);
+            }
+            _ => (),
+        }
+    }
+}
+
 // Separate scans let each component use the same predictor and restart
 // rules as a grayscale hierarchy, even when an MCU spans several Y blocks.
 fn encode_ybr(
@@ -266,10 +340,17 @@ fn encode_ybr(
     )
 }
 
+pub(super) fn validate_dqt(data: &[u8]) -> Result<()> {
+    quantizers(data, |_, _| Ok(()))
+}
+
 fn quantizers(
     mut data: &[u8],
     mut visit: impl FnMut(usize, [u16; 64]) -> Result<()>,
 ) -> Result<()> {
+    if data.is_empty() {
+        return Err(invalid());
+    }
     while let Some((&id, rest)) = data.split_first() {
         if id & 0xec != 0 {
             return Err(invalid());

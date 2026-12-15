@@ -147,7 +147,7 @@ fn encode_planes<T>(
     w: &mut dyn Write,
 ) -> Result<(), CodecError> {
     let expected = pixel_count(width, height)?;
-    if expected != pixels.len() || (expected == 0 && channels != 1) {
+    if expected != pixels.len() {
         return Err(CodecError::DimensionMismatch {
             expected,
             actual: pixels.len(),

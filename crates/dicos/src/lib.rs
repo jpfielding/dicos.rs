@@ -56,7 +56,7 @@ mod padding;
 pub use padding::PixelPadding;
 mod palette;
 #[cfg(feature = "color-jpeg")]
-pub use baseline::{JpegBaselineColor, JpegBaselineOptions};
+pub use baseline::{JpegBaselineColor, JpegBaselineOptions, JpegBaselineSampling};
 pub use concatenation::Concatenation;
 pub use palette::{
     AlphaLut, EnhancedPalettes, Palette, PaletteTransform, RgbLut, SupplementalPalette,
@@ -90,7 +90,7 @@ mod rle_header;
 #[cfg(any(feature = "jpeg2k", feature = "htj2k"))]
 pub use jpeg2k::{JpipEnd, JpipStream};
 #[cfg(any(feature = "jpeg2k", feature = "htj2k"))]
-pub use jpip::JpipSession;
+pub use jpip::{JpipSession, JpipWindow};
 mod modality;
 mod real_world;
 pub use real_world::{RealWorldMapping, RealWorldTransform};
@@ -110,7 +110,7 @@ pub mod jpeg_extended;
 #[cfg(feature = "jpeg-xl")]
 mod jxl;
 #[cfg(feature = "jpeg-xl-encode")]
-pub use jxl::encode_jpeg_xl_cmyk;
+pub use jxl::{encode_jpeg_xl_cmyk, JpegXlPerceptual};
 #[cfg(feature = "jpeg-xl")]
 pub use jxl::{
     encode_jpeg_xl_gray, encode_jpeg_xl_gray_alpha, encode_jpeg_xl_planar,

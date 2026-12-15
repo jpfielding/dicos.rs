@@ -7,7 +7,7 @@
 ///
 /// The table stores both the canonical representation (bits/values) and
 /// pre-computed codes, sizes, and a fast 8-bit lookup table.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct HuffmanTable {
     /// Number of codes of each length (1-indexed: bits[i] = count of i-bit codes).
     pub bits: [u8; 17],

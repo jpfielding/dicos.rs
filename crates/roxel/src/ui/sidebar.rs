@@ -41,7 +41,7 @@ pub(crate) fn study_section(ui: &mut egui::Ui, state: &mut UiState) {
     ui.hyperlink_to(
         concat!("Codec support · v", env!("CARGO_PKG_VERSION")),
         "https://github.com/jpfielding/dicos.rs/blob/main/CODECS.md",
-    );
+    ).on_hover_text("Grayscale volumes encoded with native pixel data, DEFLATE, RLE, JPEG, JPEG-LS, JPEG 2000, HTJ2K or JPEG XL. Open the guide for format limits.");
 }
 
 /// The open study, styled as the selected item of the library and showing its

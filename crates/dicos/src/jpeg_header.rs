@@ -371,6 +371,25 @@ impl Tables {
     }
 }
 
+// T.81 B.2.3. Lossless scans have no AC table, spectral end or
+// successive approximation high bit. Al specifies the point transform.
+pub(crate) fn lossless_scan(
+    selectors: &[u8],
+    predictor: u8,
+    end: u8,
+    shift: u8,
+    bits: u16,
+) -> bool {
+    selectors.len() <= 8
+        && selectors
+            .chunks_exact(2)
+            .all(|c| matches!(c[1], 0 | 0x10 | 0x20 | 0x30))
+        && (1..=7).contains(&predictor)
+        && end == 0
+        && shift < 16
+        && u16::from(shift) < bits
+}
+
 pub(crate) fn check<'a>(
     data: &'a [u8],
     uid: &str,
@@ -518,14 +537,8 @@ pub(crate) fn check<'a>(
                 }
                 let valid = match marker {
                     0xc3 => {
-                        // T.81 B.2.3: DC table 0..=3, no AC table.
-                        components
-                            .chunks_exact(2)
-                            .all(|c| matches!(c[1], 0 | 0x10 | 0x20 | 0x30))
-                            && (1..=7).contains(&start)
+                        lossless_scan(components, start, end, shift, stored)
                             && (uid != JPEG_LOSSLESS_FIRST_ORDER || start == 1)
-                            && end == 0
-                            && u16::from(shift) < stored
                     }
                     0xf7 => {
                         let max = if max_value == 0 {

@@ -621,7 +621,18 @@ fn standalone_extra_channels() {
                 types.as_slice(),
                 [Channel::Black, Channel::Alpha { .. }]
             ));
+            #[cfg(not(feature = "icc"))]
             assert!(decoder.rgba_frame(0).is_err());
+            #[cfg(feature = "icc")]
+            {
+                let rgba = decoder.rgba_frame(0).unwrap();
+                let planes = decoder.planar_frame(0).unwrap();
+                assert!(rgba
+                    .data()
+                    .iter()
+                    .map(|p| p[3])
+                    .eq(planes[4].data().iter().copied()));
+            }
         }
         assert!(decoder.planar_frame(1).is_err());
         let planes = decoder.planar_frame(0).unwrap();
@@ -1512,6 +1523,7 @@ fn alpha_animation_layers() {
         .encode_layers((5, 3), &layers, depth, &extras)
         .unwrap();
     let decoder = dicos::JpegXlDecoder::new(&bytes).unwrap();
+    dicos::JpegXlDecoder::new_checked(&bytes).unwrap();
     let expected = [
         (40., 255.),
         (60., 255.),
@@ -1670,5 +1682,49 @@ fn referenced_animation_layers() {
         assert!(timing
             .encode_layers((5, 3), &[invalid], depth, &extras)
             .is_err());
+    }
+}
+
+#[test]
+fn checked_renderer_rejects_singleton_subsampling() {
+    use dicos::{
+        encode_jpeg_xl_planar_with_metadata, CodecError, JpegXlBitDepth, JpegXlDecoder,
+        JpegXlExtraChannel, JpegXlExtraChannelType,
+    };
+    let depth = JpegXlBitDepth::IntegerSample { bits_per_sample: 8 };
+    let extras = [JpegXlExtraChannel {
+        ty: JpegXlExtraChannelType::Alpha {
+            alpha_associated: false,
+        },
+        bit_depth: depth,
+        dim_shift: 2,
+        ..Default::default()
+    }];
+    for (w, h) in [(4u32, 17u32), (17, 4), (5, 17), (17, 5)] {
+        let (sw, sh) = (w.div_ceil(4), h.div_ceil(4));
+        let planes = [
+            GrayImage::new(w, h, 42u32),
+            GrayImage::from_data(
+                sw,
+                sh,
+                (0..sw * sh)
+                    .map(|i| if i % 2 == 0 { 0 } else { 255 })
+                    .collect(),
+            )
+            .unwrap(),
+        ];
+        let data = encode_jpeg_xl_planar_with_metadata(&planes, depth, &extras).unwrap();
+        assert_eq!(JpegXlDecoder::new(&data).unwrap().dimensions(), (w, h));
+        if sw == 1 || sh == 1 {
+            assert!(matches!(
+                JpegXlDecoder::new_checked(&data),
+                Err(CodecError::Unsupported(_))
+            ));
+        } else {
+            JpegXlDecoder::new_checked(&data)
+                .unwrap()
+                .rgba_frame(0)
+                .unwrap();
+        }
     }
 }

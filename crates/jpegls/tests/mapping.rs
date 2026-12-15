@@ -417,3 +417,19 @@ fn unused_mapping_definitions_preserve_samples() {
         assert!(decode_image(&data).is_err());
     }
 }
+
+#[test]
+fn hp_mapping_must_cover_restored_rgb_indices() {
+    let mut opts = EncodeOptions::default();
+    opts.color_transform = jpegls::ColorTransform::Hp1;
+    opts.interleave_mode = InterleaveMode::Line;
+    opts.presets = Some(PresetParameters {
+        max_value: 127,
+        ..Default::default()
+    });
+    opts.mapping_tables = vec![Some(table(1, 1, 128)), None, None];
+    // All coded indices are zero, but the restored red index is 128.
+    let mut bytes = Vec::new();
+    assert!(encode_image(&[128, 0, 128], 1, 1, 3, &opts, &mut bytes).is_err());
+    assert!(bytes.is_empty());
+}

@@ -23,7 +23,7 @@ Add the package under the plain import name:
 
 ```toml
 [dependencies]
-jpegrle = { package = "pure_jpegrle", version = "3.0" }
+jpegrle = { package = "pure_jpegrle", version = "3.1" }
 ```
 
 ### Encoding
@@ -52,6 +52,9 @@ header offsets, run boundaries and expanded length. The encoder pads each
 segment to an even byte count per [PS3.5 G.3](https://dicom.nema.org/medical/dicom/current/output/chtml/part05/sect_G.3.html).
 The decoder also accepts frames with unpadded internal segments, as found in
 `rtdose_rle.dcm`, when segment offsets and decoded lengths agree.
+Use `decode_byte_planes_strict(data, width, height)` to require even segment
+lengths and nonzero dimensions. The default APIs allow zero width or height
+only with empty sample buffers and empty segments.
 
 ## RLE Algorithm
 

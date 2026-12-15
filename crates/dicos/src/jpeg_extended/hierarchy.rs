@@ -120,7 +120,7 @@ pub fn encode_hierarchical_planes_with_schedule(
     uid: &str,
     schedule: &[&[usize]],
 ) -> Result<Vec<u8>> {
-    encode_planes(planes.iter(), bits, quality, uid, (1, 1), schedule)
+    encode_planes(planes.iter(), bits, quality, uid, (1, 1), schedule, None)
 }
 
 /// Encode native Y, Cb and Cr planes without resampling or color conversion.
@@ -178,6 +178,7 @@ pub fn encode_hierarchical_ybr_with_schedule(
         uid,
         sampling(color)?,
         schedule,
+        None,
     )
 }
 
@@ -194,6 +195,79 @@ pub fn encode_hierarchical_lossless_ybr(
     encode_hierarchical_ybr(planes, bits, 0, color, uid)
 }
 
+/// Encode a base frame followed by 1–31 differential frames, each containing
+/// all planes. EXP values in decoding order are 0 (same resolution), 0x10
+/// (horizontal), 0x01 (vertical), or 0x11 (both). The final grid is the input
+/// size. For DCT processes, `correction` makes the last step predictive, using
+/// the reconstruction of this decoder as the reference.
+pub fn encode_hierarchical_planes_with_expansions(
+    planes: &[crate::GrayImage<u16>],
+    bits: u8,
+    quality: u8,
+    uid: &str,
+    expansions: &[u8],
+    correction: bool,
+) -> Result<Vec<u8>> {
+    encode_expansions(
+        planes.iter(),
+        bits,
+        quality,
+        uid,
+        (1, 1),
+        expansions,
+        correction,
+    )
+}
+
+/// Encode native sampled Y, Cb and Cr with the steps described in
+/// [`encode_hierarchical_planes_with_expansions`].
+pub fn encode_hierarchical_ybr_with_expansions(
+    planes: [&crate::GrayImage<u16>; 3],
+    bits: u8,
+    quality: u8,
+    color: Color,
+    uid: &str,
+    expansions: &[u8],
+    correction: bool,
+) -> Result<Vec<u8>> {
+    encode_expansions(
+        planes.into_iter(),
+        bits,
+        quality,
+        uid,
+        sampling(color)?,
+        expansions,
+        correction,
+    )
+}
+
+fn encode_expansions<'a>(
+    planes: impl ExactSizeIterator<Item = &'a crate::GrayImage<u16>>,
+    bits: u8,
+    quality: u8,
+    uid: &str,
+    sampling: (usize, usize),
+    expansions: &[u8],
+    correction: bool,
+) -> Result<Vec<u8>> {
+    if !(1..32).contains(&expansions.len())
+        || expansions.iter().any(|&v| v & !0x11 != 0)
+        || planes.len() > 255
+    {
+        return Err(invalid());
+    }
+    let all: Vec<_> = (0..planes.len()).collect();
+    encode_planes(
+        planes,
+        bits,
+        quality,
+        uid,
+        sampling,
+        &vec![&all[..]; expansions.len() + 1],
+        Some((expansions, correction)),
+    )
+}
+
 fn encode_planes<'a>(
     planes: impl ExactSizeIterator<Item = &'a crate::GrayImage<u16>>,
     bits: u8,
@@ -201,6 +275,7 @@ fn encode_planes<'a>(
     uid: &str,
     (sx, sy): (usize, usize),
     schedule: &[&[usize]],
+    steps: Option<(&[u8], bool)>,
 ) -> Result<Vec<u8>> {
     let p = process(uid)
         .filter(|p| p.hierarchical_dct() || p.hierarchical_lossless())
@@ -223,7 +298,39 @@ fn encode_planes<'a>(
     {
         return Err(invalid());
     }
-    let schedule = Schedule::new(schedule, n, size, (sx, sy))?;
+    let mut schedule = Schedule::new(schedule, n, size, (sx, sy))?;
+    if let Some((expansions, correction)) = steps {
+        if correction && !p.hierarchical_dct() {
+            return Err(invalid());
+        }
+        let mut grid = size;
+        for (i, &exp) in expansions.iter().enumerate().rev() {
+            schedule.frames[i + 1].expansion = exp;
+            grid = grid.reduced(exp);
+            schedule.frames[i].grid = grid;
+        }
+        schedule.frames.last_mut().ok_or_else(invalid)?.correction = correction;
+        // Repeated refinements can retain many full-size levels. Enforce the
+        // decoder's cumulative work limits before allocating the pyramid.
+        let mut remaining = if p.hierarchical_dct() {
+            1usize << 23
+        } else {
+            2usize << 28
+        };
+        for frame in &schedule.frames {
+            let grid = frame.grid;
+            if frame.correction {
+                continue;
+            }
+            let count = if p.hierarchical_dct() {
+                let (x, y) = if n == 1 { (1, 1) } else { (sx, sy) };
+                grid.w.div_ceil(8 * x) * grid.h.div_ceil(8 * y) * (x * y + n - 1)
+            } else {
+                grid.w * grid.h * n
+            };
+            remaining = remaining.checked_sub(count).ok_or_else(invalid)?;
+        }
+    }
     if p.hierarchical_dct()
         && schedule
             .depths
@@ -249,11 +356,21 @@ fn encode_planes<'a>(
             {
                 return Err(invalid());
             }
-            let levels = schedule.depths[c];
+            let default = [0x11; 31];
+            let (expansions, correction) =
+                steps.unwrap_or((&default[..usize::from(schedule.depths[c] - 1)], false));
             if p.hierarchical_dct() {
-                dct::encode_levels(p, img.data(), Size { w, h }, bits, quality, None, levels)
+                dct::encode_levels(
+                    p,
+                    img.data(),
+                    Size { w, h },
+                    bits,
+                    quality,
+                    None,
+                    (expansions, correction),
+                )
             } else {
-                p.encode_lossless_levels(img.data(), Size { w, h }, bits, false, levels)
+                p.encode_lossless_levels(img.data(), Size { w, h }, bits, false, expansions)
             }
         })
         .collect::<Result<Vec<_>>>()?;
@@ -263,6 +380,8 @@ fn encode_planes<'a>(
 struct ScheduledFrame<'a> {
     components: &'a [usize],
     differential: bool,
+    expansion: u8,
+    correction: bool,
     grid: Size,
 }
 
@@ -300,6 +419,8 @@ impl<'a> Schedule<'a> {
             frames.push(ScheduledFrame {
                 components,
                 differential,
+                expansion: 0,
+                correction: false,
                 grid,
             });
         }
@@ -320,6 +441,7 @@ impl<'a> Schedule<'a> {
             for _ in 1..depth {
                 frame.grid = frame.grid.reduced(0x11);
             }
+            frame.expansion = frame.grid.expansion();
         }
         Ok(Self { depths, frames })
     }
@@ -351,7 +473,7 @@ fn combine(
     let mut restart = false;
     for frame in frames {
         let grid = frame.grid;
-        if p.hierarchical_lossless() {
+        if p.hierarchical_lossless() || frame.correction {
             budget = budget
                 .checked_sub(grid.w * grid.h * frame.components.len())
                 .ok_or_else(invalid)?;
@@ -377,10 +499,19 @@ fn combine(
             }
             put(&mut out, p.sof - 4, &header);
         } else {
-            if grid.expansion() != 0 {
-                put(&mut out, 0xdf, &[grid.expansion()]);
+            if frame.expansion != 0 {
+                put(&mut out, 0xdf, &[frame.expansion]);
             }
-            put(&mut out, p.sof, &header);
+            let sof = if frame.correction {
+                if p.sof >= 0xc9 {
+                    0xcf
+                } else {
+                    0xc7
+                }
+            } else {
+                p.sof
+            };
+            put(&mut out, sof, &header);
         }
         for (slot, &c) in frame.components.iter().enumerate() {
             let input = &mut inputs[c];
@@ -610,16 +741,18 @@ impl Level {
     }
 
     // Keep only reduced levels. The caller owns the full-resolution samples.
-    fn pyramid(size: Size, pixels: &[u16], n: usize, depth: u8, dct: bool) -> Vec<Self> {
-        let mut levels: Vec<Self> = Vec::with_capacity(usize::from(depth - 1));
-        for _ in 1..depth {
+    fn pyramid(size: Size, pixels: &[u16], n: usize, expansions: &[u8], dct: bool) -> Vec<Self> {
+        let mut levels: Vec<Self> = Vec::with_capacity(expansions.len());
+        for &exp in expansions.iter().rev() {
             let (grid, src) = levels.last().map_or((size, pixels), Self::samples);
-            let low = grid.reduced(0x11);
+            let low = grid.reduced(exp);
+            let dx = usize::from(exp >> 4);
+            let dy = usize::from(exp & 1);
             let mut samples = Vec::with_capacity(low.w * low.h * n);
-            for y in (0..grid.h).step_by(2) {
-                let bottom = (y + 1).min(grid.h - 1);
-                for x in (0..grid.w).step_by(2) {
-                    let right = (x + 1).min(grid.w - 1);
+            for y in (0..grid.h).step_by(1 + dy) {
+                let bottom = (y + dy).min(grid.h - 1);
+                for x in (0..grid.w).step_by(1 + dx) {
+                    let right = (x + dx).min(grid.w - 1);
                     for c in 0..n {
                         let at = |y: usize, x: usize| src[(y * grid.w + x) * n + c];
                         samples.push(if dct {
@@ -699,7 +832,7 @@ impl Process {
             w: usize::from(w),
             h: usize::from(h),
         };
-        self.encode_lossless_levels(pixels, size, bits as u8, rgb, 2)
+        self.encode_lossless_levels(pixels, size, bits as u8, rgb, &[size.expansion()])
     }
 
     fn encode_lossless_levels(
@@ -708,10 +841,10 @@ impl Process {
         size: Size,
         bits: u8,
         rgb: bool,
-        levels: u8,
+        expansions: &[u8],
     ) -> Result<Vec<u8>> {
         let n = if rgb { 3 } else { 1 };
-        let reduced = Level::pyramid(size, pixels, n, levels, false);
+        let reduced = Level::pyramid(size, pixels, n, expansions, false);
         let mut reference: Option<&Level> = None;
         let mut out = vec![255, 216];
         let mut dhp = vec![bits];
@@ -719,13 +852,13 @@ impl Process {
         dhp.extend((size.w as u16).to_be_bytes());
         dhp.push(n as u8);
         // Use the component identifiers chosen by the backend.
-        for level in reduced.iter().rev().map(Some).chain([None]) {
+        for (step, level) in reduced.iter().rev().map(Some).chain([None]).enumerate() {
             let (shape, target) = level.map_or((size, pixels), Level::samples);
             let differential = reference.is_some();
             let mut sums = Vec::new();
             let (samples, precision) = if let Some(base) = reference {
                 sums.reserve(target.len());
-                let exp = shape.expansion();
+                let exp = expansions[step - 1];
                 for (i, &value) in target.iter().enumerate() {
                     let diff = value.wrapping_sub(base.predict(i, shape, n, exp));
                     sums.push(predecessor(&sums, i, shape.w * n, n, 0).wrapping_add(diff));
@@ -968,6 +1101,8 @@ pub(super) fn decode(
                 }
                 if let Some(d) = &mut dct {
                     d.update(seg)?;
+                } else if seg.code == 0xdb {
+                    dct::validate_dqt(seg.body)?;
                 }
             }
             0xc0..=0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf => {
@@ -1056,6 +1191,14 @@ impl PredictiveTables {
             let scan = next(rest)?;
             match scan.code {
                 0xe0..=0xef | 0xfe => continue,
+                0xdb => {
+                    if let Some(d) = &mut dct {
+                        d.update(scan)?;
+                    } else {
+                        dct::validate_dqt(scan.body)?;
+                    }
+                    continue;
+                }
                 0xc4 | 0xcc | 0xdd => {
                     self.update(&scan)?;
                     put(&mut bytes, scan.code, scan.body);

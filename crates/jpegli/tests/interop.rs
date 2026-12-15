@@ -421,6 +421,8 @@ fn decode_abbreviated_cjpeg_fixtures() {
         let start = stream.windows(2).position(|s| s == [0xff, 0xc4]).unwrap();
         let len = u16::from_be_bytes([stream[start + 2], stream[start + 3]]) as usize;
         let mut learned = jpegli::HuffmanTables::default();
+        let standalone = jpegli::decode_image_sv1(&stream, width, height);
+        let native = jpegli::decode_planes_sv1(&stream, width, height);
         learned.decode_image(&stream, width, height).unwrap();
         let mut snapshot = vec![];
         learned.write_tables(&mut snapshot).unwrap();
@@ -431,6 +433,16 @@ fn decode_abbreviated_cjpeg_fixtures() {
         assert_eq!(snapshot, tables);
         decoder.install(&snapshot).unwrap();
         let image = decoder.decode_image(&stream, width, height).unwrap();
+        let strict = decoder.decode_image_sv1(&stream, width, height);
+        if fixture.jpg.contains("_psv1") || fixture.jpg == "g16_restart.jpg" {
+            assert_eq!(strict.unwrap(), image);
+            assert_eq!(standalone.unwrap(), image);
+            assert_eq!(native.unwrap(), image.planes);
+        } else {
+            assert!(strict.unwrap_err().to_string().contains("predictor 1"));
+            assert!(standalone.unwrap_err().to_string().contains("predictor 1"));
+            assert!(native.unwrap_err().to_string().contains("predictor 1"));
+        }
         for p in &mut pixels {
             *p = (*p >> fixture.point_transform) << fixture.point_transform;
         }

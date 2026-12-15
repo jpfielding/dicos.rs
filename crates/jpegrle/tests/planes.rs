@@ -67,3 +67,45 @@ fn raw_decode_checks_the_final_slot_and_combined_output_size() {
         assert!(decode_byte_planes(&data, 1, 1).is_err());
     }
 }
+
+#[test]
+fn strict_requires_each_segment_to_be_even() {
+    let planes = [[1, 2], [3, 4]];
+    let mut frame = Vec::new();
+    encode_byte_planes(&planes, 2, 1, &mut frame).unwrap();
+    assert_eq!(
+        jpegrle::decode_byte_planes_strict(&frame, 2, 1).unwrap(),
+        planes
+    );
+    frame[67] = 1;
+    assert!(jpegrle::decode_byte_planes_strict(&frame, 2, 1).is_err());
+    // Remove both pads, leaving an even frame with an odd second offset.
+    frame.pop();
+    frame.remove(67);
+    frame[8] = 67;
+    assert_eq!(decode_byte_planes(&frame, 2, 1).unwrap(), planes);
+    assert_eq!(jpegrle::decode(&frame, 2, 1).unwrap().0, [0x0103, 0x0204]);
+    assert!(jpegrle::decode_byte_planes_strict(&frame, 2, 1).is_err());
+}
+
+#[test]
+fn empty_dimensions_round_trip_only_in_compatibility_mode() {
+    for (w, h) in [(0, 0), (0, 3), (3, 0)] {
+        let mut frame = Vec::new();
+        for bits in [8, 16] {
+            frame.clear();
+            jpegrle::encode_rgb(&[], w, h, bits, &mut frame).unwrap();
+            assert!(jpegrle::decode_rgb(&frame, w, h, bits).unwrap().is_empty());
+            assert!(jpegrle::decode_byte_planes_strict(&frame, w, h).is_err());
+        }
+        frame.clear();
+        jpegrle::encode_rgb32(&[], w, h, &mut frame).unwrap();
+        assert!(jpegrle::decode_rgb32(&frame, w, h).unwrap().is_empty());
+        assert_eq!(
+            decode_byte_planes(&frame, w, h).unwrap(),
+            vec![Vec::<u8>::new(); 12]
+        );
+        frame.extend([0, 1]);
+        assert!(decode_byte_planes(&frame, w, h).is_err());
+    }
+}

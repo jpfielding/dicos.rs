@@ -46,8 +46,8 @@ mod huffman;
 mod scan;
 
 pub use decode::{
-    decode, decode_image, decode_planes, decode_rgb, decode_rgb_sv1, decode_sv1, DecodedImage,
-    HuffmanTables,
+    decode, decode_image, decode_image_sv1, decode_planes, decode_planes_sv1, decode_rgb,
+    decode_rgb_sv1, decode_sv1, DecodedImage, HuffmanTables, ScanTables,
 };
 pub use encode::{
     encode, encode_abbreviated, encode_planes, encode_rgb, encode_with_options, EncodeOptions,

@@ -311,6 +311,10 @@ impl Layer<'_> {
                 let plane = image.components.get(id).ok_or_else(invalid)?;
                 let precision = column.map_or(plane.precision, |col| col.bits);
                 S::check(precision)?;
+                let signed = column.map_or(plane.signed, |col| col.signed);
+                // Palette parsing normalizes signed values for display. Restore
+                // the signed word before exposing planes, including IEEE bits.
+                let bias = if signed { 1i64 << (precision - 1) } else { 0 };
                 let mut samples = Vec::with_capacity(width as usize * height as usize);
                 for y in 0..height {
                     let sy = source.axes[1].sample(y, reduction, image.height);
@@ -322,7 +326,7 @@ impl Layer<'_> {
                             .unwrap_or_default();
                         samples.push(if let Some(col) = column {
                             let i = v.value(plane.signed).clamp(0, col.entries.len() as i64 - 1);
-                            S::word(col.entries[i as usize])
+                            S::word(col.entries[i as usize] - bias)
                         } else {
                             v
                         });
@@ -332,7 +336,7 @@ impl Layer<'_> {
                     width,
                     height,
                     precision,
-                    signed: column.is_none() && plane.signed,
+                    signed,
                     sampling: (1, 1),
                     samples,
                 });

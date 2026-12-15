@@ -11,7 +11,8 @@ mod encode;
 mod packbits;
 
 pub use decode::{
-    decode, decode_byte_planes, decode_gray, decode_gray32, decode_rgb, decode_rgb32,
+    decode, decode_byte_planes, decode_byte_planes_strict, decode_gray, decode_gray32, decode_rgb,
+    decode_rgb32,
 };
 pub use encode::{
     encode, encode_byte_planes, encode_gray, encode_gray32, encode_rgb, encode_rgb32,

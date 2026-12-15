@@ -16,7 +16,6 @@ pub(crate) enum Scan<'a, 'b> {
 /// Capture all strips, including those decoded before a later LSE 13.
 pub(crate) struct ScanBounds {
     pub near: u8,
-    pub max_val_changed: bool,
     pub max_val: i32,
 }
 
@@ -24,14 +23,12 @@ impl ScanBounds {
     pub fn new(ctx: &ContextModel) -> Result<Self, CodecError> {
         Ok(Self {
             near: ctx.effective_near()?,
-            max_val_changed: false,
             max_val: ctx.max_val,
         })
     }
 
     pub fn include(&mut self, ctx: &ContextModel) -> Result<(), CodecError> {
         self.near = self.near.max(ctx.effective_near()?);
-        self.max_val_changed |= self.max_val != ctx.max_val;
         self.max_val = self.max_val.max(ctx.max_val);
         Ok(())
     }

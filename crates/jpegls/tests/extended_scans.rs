@@ -265,7 +265,7 @@ fn near_before_sos_overrides_header_and_resets_thresholds() {
 }
 
 #[test]
-fn hp_transform_requires_constant_maxval_after_model_resets() {
+fn hp_transform_uses_frame_precision_across_model_resets() {
     use jpegls::{InterleaveMode, NearChange, PresetParameters};
     for arithmetic in [false, true] {
         let mut opts = EncodeOptions::default();
@@ -290,10 +290,20 @@ fn hp_transform_requires_constant_maxval_after_model_resets() {
         assert_eq!(decode_image(&bytes).unwrap().samples, [0; 48]);
         let sos = bytes.windows(2).position(|w| w == [0xff, 0xda]).unwrap();
         bytes.splice(sos..sos, *b"\xff\xe8\x00\x07mrfx\x01");
-        assert!(decode_image(&bytes).is_err());
+        // Coded (0, 0, 0) inverts to (128, 0, 128) even after MAXVAL drops.
+        let mut rgb = [128; 48];
+        rgb[16..32].fill(0);
+        assert_eq!(decode_image(&bytes).unwrap().samples, rgb);
 
         opts.color_transform = jpegls::ColorTransform::Hp1;
-        opts.near_changes[1].presets.as_mut().unwrap().0.max_value = 255;
+        let mut encoded = Vec::new();
+        encode_image(&rgb, 4, 4, 3, &opts, &mut encoded).unwrap();
+        assert_eq!(decode_image(&encoded).unwrap().samples, rgb);
+        // Black transforms to (128, 0, 128), outside the second strip.
+        bytes.clear();
+        assert!(encode_image(&[0; 48], 4, 4, 3, &opts, &mut bytes).is_err());
+        assert!(bytes.is_empty());
+        opts.near_changes[1].presets.as_mut().unwrap().0.max_value = 128;
         bytes.clear();
         encode_image(&[0; 48], 4, 4, 3, &opts, &mut bytes).unwrap();
         assert_eq!(decode_image(&bytes).unwrap().samples, [0; 48]);

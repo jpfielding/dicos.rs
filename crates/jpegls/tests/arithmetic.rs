@@ -206,3 +206,15 @@ fn scan_coding_annex_i_payloads() {
     encode_image(&samples, 256, 256, 2, &opts, &mut encoded).unwrap();
     assert!(encoded == expected);
 }
+
+#[test]
+fn arithmetic_rejects_fixed_length_start_before_sos() {
+    // T.870 E.1 explicitly excludes fixed-length arithmetic coding.
+    let mut opts = EncodeOptions::default();
+    opts.arithmetic = true;
+    let mut bytes = Vec::new();
+    encode_image(&[0; 4], 2, 2, 1, &opts, &mut bytes).unwrap();
+    let sos = bytes.windows(2).position(|w| w == [0xff, 0xda]).unwrap();
+    bytes.splice(sos..sos, [0xff, 0xf8, 0, 7, 9, 0, 0, 0, 0]);
+    assert!(decode_image(&bytes).is_err());
+}

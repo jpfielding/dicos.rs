@@ -383,6 +383,12 @@ pub fn encode_sampled_image(
                 .fold(max_pixel, u16::max),
         ),
     };
+    let hp = opts.color_transform != crate::ColorTransform::None;
+    let precision = if hp && opts.precision.is_none() && precision > 8 {
+        16
+    } else {
+        precision
+    };
     if !opts.mapping_tables.is_empty() && opts.mapping_tables.len() != components {
         return Err(CodecError::InvalidData(
             "expected one mapping selector per component".into(),
@@ -422,7 +428,7 @@ pub fn encode_sampled_image(
             ));
         }
         opts.color_transform
-            .validate(components, max_val, near, scan.interleave_mode as u8)?;
+            .validate(components, precision, near, scan.interleave_mode as u8)?;
         let order = scan.planes(&planes, &mut seen)?;
         let rows = if scan.interleave_mode == InterleaveMode::Line {
             order[0].height.div_ceil(usize::from(order[0].sampling.1))
@@ -484,11 +490,6 @@ pub fn encode_sampled_image(
             if let Some((preset, t4)) = change.presets {
                 active_max = preset.validate(precision, i32::from(change.near))?;
                 largest_max = largest_max.max(active_max);
-                if active_max != max_val && opts.color_transform != crate::ColorTransform::None {
-                    return Err(CodecError::Unsupported(
-                        "changing MAXVAL with a JPEG-LS HP transform".into(),
-                    ));
-                }
                 if t4 != 0 && !(i32::from(change.near) + 1..=active_max).contains(&i32::from(t4)) {
                     return Err(CodecError::InvalidData(
                         "invalid JPEG-LS fourth threshold".into(),
@@ -524,7 +525,11 @@ pub fn encode_sampled_image(
         // can later raise MAXVAL, and section 7 maps after inverse lifting.
         for &c in &scan.components {
             let Some(table) = selected(&c) else { continue };
-            let restored_max = lifting_max(c).unwrap_or(largest_max);
+            let restored_max = if hp {
+                (1 << precision) - 1
+            } else {
+                lifting_max(c).unwrap_or(largest_max)
+            };
             if restored_max > max_val {
                 let plane = planes[c];
                 check_reconstruction |= opts.max_near() != 0;
@@ -589,11 +594,11 @@ pub fn encode_sampled_image(
     } else {
         transformed = samples.to_vec();
         opts.color_transform
-            .apply(&mut transformed, orders[0].1, false);
+            .apply(&mut transformed, precision, false);
         &transformed
     };
     // MAXVAL bounds the coded residuals, which may differ from the input planes.
-    let max_pixel = if opts.lifting_transform.is_some() {
+    let max_pixel = if opts.lifting_transform.is_some() || hp {
         samples.iter().copied().max().unwrap_or(0)
     } else {
         max_pixel

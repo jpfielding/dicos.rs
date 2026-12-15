@@ -195,3 +195,83 @@ fn libjpeg_baseline_sampling_factors() {
         djpeg(stream, 3, actual.data().as_flattened());
     }
 }
+
+#[test]
+fn encoder_sampling_factors() {
+    use dicos::{JpegBaselineOptions, JpegBaselineSampling::*};
+    let frames = [RgbImage::from_data(
+        33,
+        19,
+        (0..33 * 19)
+            .map(|i| {
+                let v = i * 7 % 256;
+                [v, v / 2, 255 - v]
+            })
+            .collect(),
+    )
+    .unwrap()];
+    assert_eq!(JpegBaselineOptions::default().sampling, S422);
+    for (sampling, factors) in [
+        (S444, 0x11),
+        (S422, 0x21),
+        (S420, 0x22),
+        (S440, 0x12),
+        (S411, 0x41),
+    ] {
+        let mut opts = JpegBaselineOptions::new(90);
+        opts.sampling = sampling;
+        opts.optimize_huffman = true;
+        opts.restart_interval = 2;
+        for direct in [false, true] {
+            let mut ds = Dataset::new();
+            if direct {
+                ds.set_jpeg_baseline_ybr_frames_with_options(&frames, &opts)
+                    .unwrap();
+            } else {
+                ds.set_jpeg_baseline_rgb_frames_with_options(
+                    &frames,
+                    JpegBaselineColor::YbrFull422,
+                    &opts,
+                )
+                .unwrap();
+            }
+            assert_baseline(&ds, opts.quality);
+            let data = ds.pixel_data().unwrap().encapsulated_frame(0).unwrap();
+            let sof = data
+                .windows(19)
+                .find(|s| s[..4] == [0xff, 0xc0, 0, 17])
+                .unwrap();
+            assert_eq!([sof[11], sof[14], sof[17]], [factors, 0x11, 0x11]);
+            let actual = ds.rgb_frame(0).unwrap();
+            if std::env::var_os("DICOS_INTEROP").is_some() {
+                djpeg(data, 3, actual.data().as_flattened());
+            }
+        }
+    }
+}
+
+#[test]
+fn quality_changes_quantization_and_reconstruction() {
+    let pixels = (0..256).map(|i| ((i * 67 + i / 9) % 256) as u16).collect();
+    let original = GrayImage::from_data(16, 16, pixels).unwrap();
+    let measure = |quality| {
+        let mut ds = Dataset::new();
+        ds.set_jpeg_baseline_frames(std::slice::from_ref(&original), quality)
+            .unwrap();
+        let bytes = ds.pixel_data().unwrap().encapsulated_frame(0).unwrap();
+        let dqt = bytes.windows(2).position(|p| p == [255, 219]).unwrap();
+        assert_eq!(bytes[dqt + 4], 0);
+        let table_sum: u32 = bytes[dqt + 5..dqt + 69].iter().map(|&x| u32::from(x)).sum();
+        let decoded = ds.gray_frame(0).unwrap();
+        let error: u32 = decoded
+            .data()
+            .iter()
+            .zip(original.data())
+            .map(|(&a, &b)| u32::from(a.abs_diff(b)))
+            .sum();
+        (table_sum, error)
+    };
+    let low = measure(10);
+    let high = measure(95);
+    assert!(low.0 > high.0 && low.1 > high.1);
+}

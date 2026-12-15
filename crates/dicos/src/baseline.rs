@@ -9,12 +9,30 @@ use oxiarc_jpeg::{
 };
 use std::io::Write;
 
+/// Chroma sampling in the JPEG codestream for full-range YCbCr.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum JpegBaselineSampling {
+    /// Full chroma resolution.
+    S444,
+    /// Half horizontal chroma resolution.
+    #[default]
+    S422,
+    /// Half horizontal and vertical chroma resolution.
+    S420,
+    /// Half vertical chroma resolution.
+    S440,
+    /// Quarter horizontal chroma resolution.
+    S411,
+}
+
 /// JPEG Baseline encoding controls shared by grayscale, RGB and YBR frames.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct JpegBaselineOptions {
     /// Quality from 1 to 100. Even 100 is lossy.
     pub quality: u8,
+    /// YCbCr sampling. Grayscale and independent RGB ignore this setting.
+    pub sampling: JpegBaselineSampling,
     /// Number of minimum coded units between restart markers. Zero disables them.
     pub restart_interval: u16,
     /// Generate Huffman tables from each frame's symbol frequencies.
@@ -32,6 +50,7 @@ impl JpegBaselineOptions {
     pub const fn new(quality: u8) -> Self {
         Self {
             quality,
+            sampling: JpegBaselineSampling::S422,
             restart_interval: 0,
             optimize_huffman: false,
         }
@@ -57,7 +76,7 @@ impl JpegBaselineOptions {
 /// Color representation stored by the JPEG Baseline encoder.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum JpegBaselineColor {
-    /// Convert to YCbCr and halve the horizontal resolution of both chroma channels.
+    /// Convert to YCbCr with 4:2:2 sampling unless overridden by [`JpegBaselineOptions::sampling`].
     #[default]
     YbrFull422,
     /// Encode R, G and B independently at full resolution.
@@ -74,7 +93,16 @@ impl JpegBaselineColor {
     ) -> Result<(), crate::DicosError> {
         let (w, h) = jpeg_dimensions(frame.width(), frame.height())?;
         let (space, subsampling) = match self {
-            Self::YbrFull422 => (ColorSpace::Ycbcr, Subsampling::S422),
+            Self::YbrFull422 => (
+                ColorSpace::Ycbcr,
+                match options.sampling {
+                    JpegBaselineSampling::S444 => Subsampling::S444,
+                    JpegBaselineSampling::S422 => Subsampling::S422,
+                    JpegBaselineSampling::S420 => Subsampling::S420,
+                    JpegBaselineSampling::S440 => Subsampling::S440,
+                    JpegBaselineSampling::S411 => Subsampling::S411,
+                },
+            ),
             Self::Rgb => (ColorSpace::Rgb, Subsampling::S444),
         };
         let opts = EncodeOptions {

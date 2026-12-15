@@ -144,10 +144,51 @@ fn abbreviated_scans_use_external_then_inline_tables() {
         assert!(decode_image(&image, 64, 64).is_err());
         let mut decoder = HuffmanTables::default();
         decoder.install(&tables).unwrap();
-        let decoded = decoder.decode_image(&image, 64, 64).unwrap();
+        let initial = decoder.clone();
+        let (decoded, history) = decoder.decode_image_with_history(&image, 64, 64).unwrap();
+        assert_eq!(
+            initial.clone().decode_image_sv1(&image, 64, 64).unwrap(),
+            decoded
+        );
+        assert_eq!(history[0].tables, initial);
+        assert_eq!(history.last().map(|s| &s.tables), Some(&decoder));
+        if separate {
+            assert_eq!(history.len(), 4);
+            assert!(history.iter().all(|s| s.selectors == [0]));
+            for pair in history.windows(2) {
+                assert_ne!(pair[0].tables, pair[1].tables);
+            }
+            let mut historical = vec![];
+            history[0].tables.write_tables(&mut historical).unwrap();
+            assert_eq!(historical, tables);
+            // A later scan redefines destination zero before the SV1 violation.
+            let mut bad = image.clone();
+            let sos = bad.windows(2).rposition(|s| s == [255, 218]).unwrap();
+            bad[sos + 7] = 2;
+            let mut strict = initial.clone();
+            let err = strict.decode_image_sv1(&bad, 64, 64).unwrap_err();
+            assert!(err.to_string().contains("scan 4"));
+            assert_eq!(strict, initial);
+            assert!(strict.decode_image(&bad, 64, 64).is_ok());
+        }
         assert!(decoded.planes == planes);
         let mut complete = vec![];
         encode_planes(&planes, 64, 64, &opts, &mut complete).unwrap();
+        assert_eq!(
+            jpegli::decode_image_sv1(&complete, 64, 64).unwrap(),
+            decoded
+        );
+        assert_eq!(
+            jpegli::decode_planes_sv1(&complete, 64, 64).unwrap(),
+            planes
+        );
+        if separate {
+            let sos = complete.windows(2).rposition(|s| s == [255, 218]).unwrap();
+            let mut bad = complete.clone();
+            bad[sos + 7] = 2;
+            assert!(jpegli::decode_planes_sv1(&bad, 64, 64).is_err());
+            assert!(jpegli::decode_image_sv1(&bad, 64, 64).is_err());
+        }
         let mut restored = image;
         let start = restored.windows(2).position(|s| s == [0xff, 0xdd]).unwrap();
         restored.splice(start..start, tables[2..tables.len() - 2].iter().copied());
@@ -295,7 +336,11 @@ fn reuse_sparse_dc_tables_across_images() {
             .unwrap();
         assert_eq!(selectors(&image), expected);
         assert!(!image.windows(2).any(|s| s == [255, 196]));
-        assert_eq!(tables.decode_image(&image, 8, 8).unwrap().planes, planes);
+        let (decoded, history) = tables.decode_image_with_history(&image, 8, 8).unwrap();
+        assert_eq!(history[0].selectors, expected.map(|v| v >> 4));
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].tables, tables);
+        assert_eq!(decoded.planes, planes);
         planes.swap(0, 1);
     }
     opts.separate_scans = true;

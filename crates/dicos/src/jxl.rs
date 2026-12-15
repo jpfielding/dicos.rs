@@ -39,7 +39,7 @@ fn sample_count(w: u32, h: u32, channels: usize) -> Result<usize, CodecError> {
 #[cfg(feature = "jpeg-xl-encode")]
 mod encode;
 #[cfg(feature = "jpeg-xl-encode")]
-pub use encode::encode_jpeg_xl_cmyk;
+pub use encode::{encode_jpeg_xl_cmyk, JpegXlPerceptual};
 mod modular;
 pub(crate) use modular::Modular;
 pub use modular::{

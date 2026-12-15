@@ -164,6 +164,49 @@ fn openjpeg_wide_pgx() {
             );
         }
     }
+    // OpenJPEG's encoder loses low bits on some wide inputs. Its decoder
+    // can still verify our full-range output below its 31-plane cutoff.
+    for levels in [0, 2] {
+        let mut opts = Jpeg2kOptions::default();
+        opts.num_decomp_levels = levels;
+        for bits in 25..=if levels == 0 { 30 } else { 29 } {
+            opts.precision = bits;
+            let mask = (1u32 << bits) - 1;
+            for signed in [false, true] {
+                opts.signed = signed;
+                let pixels: Vec<_> = (0..4096u32)
+                    .map(|i| {
+                        let x = match i {
+                            0 => 0,
+                            1 => mask,
+                            _ => i.wrapping_mul(42571231) & mask,
+                        };
+                        if signed {
+                            x.wrapping_sub(1 << (bits - 1))
+                        } else {
+                            x
+                        }
+                    })
+                    .collect();
+                let mut encoded = Vec::new();
+                j2k::encode_gray32(&pixels, 64, 64, &opts, &mut encoded).unwrap();
+                std::fs::write(dir.join("wide.j2k"), encoded).unwrap();
+                let result = Command::new("opj_decompress")
+                    .current_dir(&dir)
+                    .args(["-i", "wide.j2k", "-o", "wide.pgx"])
+                    .output()
+                    .unwrap();
+                assert!(result.status.success(), "{result:?}");
+                let sign = if signed { '-' } else { '+' };
+                let mut expected = format!("PG ML {sign} {bits} 64 64\n").into_bytes();
+                expected.extend(pixels.iter().flat_map(|v| v.to_be_bytes()));
+                assert!(
+                    std::fs::read(dir.join("wide_0.pgx")).unwrap() == expected,
+                    "OpenJPEG decode {bits} {sign}, {levels} levels"
+                );
+            }
+        }
+    }
     std::fs::remove_dir_all(dir).unwrap();
 }
 

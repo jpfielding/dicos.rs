@@ -4,10 +4,11 @@ use super::groups::Extension;
 use super::{invalid, next_box, CodecError, DecodeOptions, JpxFile};
 use std::{collections::BTreeMap, time::Duration};
 
-/// One display update in straight RGBA, scaled to 0..=65535.
+/// One display update in straight RGBA. Integer samples use 0..=65535.
+/// Floating-point colors preserve their range and alpha uses 0..=1.
 #[derive(Debug)]
-pub struct JpxFrame {
-    pub pixels: Vec<[u16; 4]>,
+pub struct JpxFrame<S = u16> {
+    pub pixels: Vec<[S; 4]>,
     /// Time from the start of this pass, unknown after an indefinite pause
     /// until the next explicit extension start.
     pub start: Option<Duration>,
@@ -17,7 +18,7 @@ pub struct JpxFrame {
 
 /// A single pass through a JPX presentation. Each pass starts
 /// transparent. Restart the iterator for each additional global repetition.
-pub struct JpxAnimation<'f, 'a> {
+pub struct JpxAnimation<'f, 'a, S = u16> {
     file: &'f JpxFile<'a>,
     dimensions: [u32; 2],
     repeats: u8,
@@ -27,14 +28,14 @@ pub struct JpxAnimation<'f, 'a> {
     layers: Layers,
     thread: usize,
     extensions: &'f [Extension<'a>],
-    primary: Option<Vec<[u16; 4]>>,
+    primary: Option<Vec<[S; 4]>>,
     frames_left: Option<usize>,
     time: Option<Duration>,
     position: u64,
     remaining: usize,
     max_bytes: usize,
     options: DecodeOptions,
-    background: Vec<[u16; 4]>,
+    background: Vec<[S; 4]>,
     done: bool,
 }
 
@@ -172,6 +173,28 @@ impl<'a> JpxFile<'a> {
         max_instructions: usize,
         options: DecodeOptions,
     ) -> Result<Option<JpxAnimation<'_, 'a>>, CodecError> {
+        self.start(max_bytes, max_instructions, options, u16::MAX_SAMPLES)
+    }
+
+    /// Play the primary composition with floating-point source-over blending.
+    /// Mixed integer and floating-point layers are supported. See
+    /// [Self::decode_layer_rgba_f32] for sample ranges.
+    pub fn animation_f32(
+        &self,
+        max_bytes: usize,
+        max_instructions: usize,
+        options: DecodeOptions,
+    ) -> Result<Option<JpxAnimation<'_, 'a, f32>>, CodecError> {
+        self.start(max_bytes, max_instructions, options, u32::MAX_SAMPLES)
+    }
+
+    fn start<S>(
+        &self,
+        max_bytes: usize,
+        max_instructions: usize,
+        options: DecodeOptions,
+        sample_limit: u64,
+    ) -> Result<Option<JpxAnimation<'_, 'a, S>>, CodecError> {
         let Some(mut boxes) = self.composition else {
             return Ok(None);
         };
@@ -187,7 +210,7 @@ impl<'a> JpxFile<'a> {
         let width = br.read_u32()?;
         let repeats = br.read_u8()?;
         let area = u64::from(width) * u64::from(height);
-        let limit = u16::MAX_SAMPLES.min(options.max_samples.unwrap_or(usize::MAX) as u64);
+        let limit = sample_limit.min(options.max_samples.unwrap_or(usize::MAX) as u64);
         if area == 0 || area > limit / 4 {
             return Err(CodecError::InvalidData(
                 "invalid JPX canvas or sample limit exceeded".into(),
@@ -245,11 +268,45 @@ impl<'a> JpxFile<'a> {
         max_instructions: usize,
         options: DecodeOptions,
     ) -> Result<JpxAnimation<'_, 'a>, CodecError> {
+        self.start_presentation(
+            index,
+            max_bytes,
+            max_instructions,
+            options,
+            u16::MAX_SAMPLES,
+        )
+    }
+
+    /// Floating-point counterpart of [Self::presentation].
+    pub fn presentation_f32(
+        &self,
+        index: usize,
+        max_bytes: usize,
+        max_instructions: usize,
+        options: DecodeOptions,
+    ) -> Result<JpxAnimation<'_, 'a, f32>, CodecError> {
+        self.start_presentation(
+            index,
+            max_bytes,
+            max_instructions,
+            options,
+            u32::MAX_SAMPLES,
+        )
+    }
+
+    fn start_presentation<S>(
+        &self,
+        index: usize,
+        max_bytes: usize,
+        max_instructions: usize,
+        options: DecodeOptions,
+        sample_limit: u64,
+    ) -> Result<JpxAnimation<'_, 'a, S>, CodecError> {
         if index >= self.presentation_count() {
             return Err(invalid());
         }
         let mut animation = self
-            .animation(max_bytes, max_instructions, options)?
+            .start(max_bytes, max_instructions, options, sample_limit)?
             .ok_or_else(invalid)?;
         animation.thread = index;
         animation.extensions = active(&self.extensions);
@@ -264,7 +321,7 @@ fn active<'f, 'a>(mut extensions: &'f [Extension<'a>]) -> &'f [Extension<'a>] {
     extensions
 }
 
-impl JpxAnimation<'_, '_> {
+impl<S> JpxAnimation<'_, '_, S> {
     /// Canvas width and height in samples after reduction.
     pub fn dimensions(&self) -> (u32, u32) {
         (self.dimensions[0], self.dimensions[1])
@@ -314,19 +371,21 @@ impl JpxAnimation<'_, '_> {
         }
     }
 
-    fn frame(&mut self) -> Result<Option<JpxFrame>, CodecError> {
+    fn frame(&mut self) -> Result<Option<JpxFrame<S>>, CodecError>
+    where
+        S: CanvasSample,
+    {
         let mut canvas = None;
         while let Some((index, inst)) = self.instruction()? {
             if !inst.persist && inst.life == 0 {
                 continue;
             }
-            let layer = self.file.layer(index, self.max_bytes)?;
-            let image = self.file.render_layer(index, &layer, self.options)?;
+            let image = S::render(self.file, index, self.max_bytes, self.options)?;
             // M.5.3.2.1: the closing instruction controls persistence
             // for the whole frame, including earlier zero-life draws.
             let pixels = canvas.get_or_insert_with(|| {
                 if self.background.is_empty() {
-                    vec![[0; 4]; (self.dimensions[0] * self.dimensions[1]) as usize]
+                    vec![[S::default(); 4]; (self.dimensions[0] * self.dimensions[1]) as usize]
                 } else {
                     self.background.clone()
                 }
@@ -355,7 +414,10 @@ impl JpxAnimation<'_, '_> {
         }))
     }
 
-    fn advance(&mut self) -> Result<Option<JpxFrame>, CodecError> {
+    fn advance(&mut self) -> Result<Option<JpxFrame<S>>, CodecError>
+    where
+        S: CanvasSample,
+    {
         loop {
             if let Some(mut frame) = self.frame()? {
                 if let Some(left) = &mut self.frames_left {
@@ -405,8 +467,8 @@ impl JpxAnimation<'_, '_> {
     }
 }
 
-impl Iterator for JpxAnimation<'_, '_> {
-    type Item = Result<JpxFrame, CodecError>;
+impl<S: CanvasSample> Iterator for JpxAnimation<'_, '_, S> {
+    type Item = Result<JpxFrame<S>, CodecError>;
     fn next(&mut self) -> Option<Self::Item> {
         if self.done {
             return None;
@@ -420,11 +482,11 @@ impl Iterator for JpxAnimation<'_, '_> {
 }
 
 impl Instruction {
-    fn draw(
+    fn draw<S: CanvasSample>(
         &self,
-        image: &Rendered<u16, 4>,
+        image: &Rendered<S, 4>,
         shift: u32,
-        canvas: &mut [[u16; 4]],
+        canvas: &mut [[S; 4]],
         screen: [u32; 2],
     ) -> Result<(), CodecError> {
         let bounds = image.bounds;
@@ -498,10 +560,66 @@ impl Instruction {
                 };
                 let src = image.pixels[((top + sy) * source.width() + left + sx) as usize];
                 let dst = &mut canvas[((oy + y) * screen[0] + ox + x) as usize];
-                over(dst, src, image.max as u64);
+                S::composite(dst, src, image.max as u64);
             }
         }
         Ok(())
+    }
+}
+
+trait CanvasSample: Copy + Default {
+    fn render(
+        file: &JpxFile<'_>,
+        index: usize,
+        max_bytes: usize,
+        opts: DecodeOptions,
+    ) -> Result<Rendered<Self, 4>, CodecError>;
+    fn composite(dst: &mut [Self; 4], src: [Self; 4], max: u64);
+}
+
+impl CanvasSample for u16 {
+    fn render(
+        file: &JpxFile<'_>,
+        index: usize,
+        max_bytes: usize,
+        opts: DecodeOptions,
+    ) -> Result<Rendered<Self, 4>, CodecError> {
+        let layer = file.layer(index, max_bytes)?;
+        file.render_layer(index, &layer, opts)
+    }
+
+    fn composite(dst: &mut [Self; 4], src: [Self; 4], max: u64) {
+        over(dst, src, max)
+    }
+}
+
+impl CanvasSample for f32 {
+    fn render(
+        file: &JpxFile<'_>,
+        index: usize,
+        max_bytes: usize,
+        opts: DecodeOptions,
+    ) -> Result<Rendered<Self, 4>, CodecError> {
+        let layer = file.layer(index, max_bytes)?;
+        file.render_float(index, &layer, opts)
+    }
+
+    fn composite(dst: &mut [Self; 4], src: [Self; 4], _max: u64) {
+        if src[3] == 0. {
+            return;
+        }
+        // Avoid evaluating the color of a transparent background, including NaNs.
+        if src[3] == 1. || dst[3] == 0. {
+            *dst = src;
+            return;
+        }
+        let a = f64::from(src[3]);
+        let back = f64::from(dst[3]) * (1. - a);
+        let alpha = a + back;
+        for c in 0..3 {
+            dst[c] = ((f64::from(src[c]) * a + f64::from(dst[c]) * back) / alpha) as f32;
+        }
+        dst[3] = alpha as f32;
     }
 }
 

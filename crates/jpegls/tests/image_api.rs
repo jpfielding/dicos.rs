@@ -744,3 +744,61 @@ fn encode_deferred_lse_height() {
     assert!(jpegls::encode_with_options(&[1], 1, 1, &opts, &mut data).is_err());
     assert!(data.is_empty());
 }
+
+#[test]
+fn four_component_high_precision_interruption_vectors() {
+    // T.87 A.7.2 and sample interleave: a zero-length run, then four
+    // RItype=0 interruptions with errors -1, 1, 2, 3. Mapped errors are
+    // 1, 2, 4, 6. Starting A=2^(P-6), N=1 gives k=P-6 twice, then P-7
+    // twice. Each quotient is zero. Pad the last byte with zeroes.
+    for (precision, entropy) in [
+        (12, &[0x41, 0x85, 0x24, 0xc0][..]),
+        (16, &[0x40, 0x18, 0x05, 0x02, 0x40, 0xc0][..]),
+    ] {
+        let mut stream = vec![
+            0xff, 0xd8, 0xff, 0xf7, 0, 20, precision, 0, 1, 0, 1, 4, 1, 0x11, 0, 2, 0x11, 0, 3,
+            0x11, 0, 4, 0x11, 0, 0xff, 0xda, 0, 14, 4, 1, 0, 2, 0, 3, 0, 4, 0, 0, 2, 0,
+        ];
+        stream.extend_from_slice(entropy);
+        stream.extend_from_slice(&[0xff, 0xd9]);
+        let samples = [u16::MAX >> (16 - precision), 1, 2, 3];
+        assert_eq!(decode_image(&stream).unwrap().samples, samples);
+        let mut opts = EncodeOptions::default();
+        opts.precision = Some(precision);
+        opts.interleave_mode = jpegls::InterleaveMode::Sample;
+        let mut actual = Vec::new();
+        encode_image(&samples, 1, 1, 4, &opts, &mut actual).unwrap();
+        assert_eq!(actual, stream);
+    }
+}
+
+#[test]
+fn hp_precision_is_independent_of_preset_maximum() {
+    use jpegls::{ColorTransform, InterleaveMode, PresetParameters};
+    let mut opts = EncodeOptions::default();
+    opts.interleave_mode = InterleaveMode::Sample;
+    opts.color_transform = ColorTransform::Hp1;
+    opts.presets = Some(PresetParameters {
+        max_value: 255,
+        ..Default::default()
+    });
+    // 16-bit HP1 maps these samples to (1, 2, 3).
+    let rgb = [32771, 2, 32773];
+    let mut bytes = Vec::new();
+    encode_image(&rgb, 1, 1, 3, &opts, &mut bytes).unwrap();
+    assert_eq!(decode_image(&bytes).unwrap().samples, rgb);
+    let pos = bytes.windows(4).position(|v| v == b"mrfx").unwrap();
+    bytes[pos + 4] = 0;
+    assert_eq!(decode_image(&bytes).unwrap().samples, [1, 2, 3]);
+
+    bytes[pos + 4] = 2;
+    assert_eq!(decode_image(&bytes).unwrap().samples, [32771, 2, 49157]);
+    bytes[pos + 4] = 3;
+    assert_eq!(decode_image(&bytes).unwrap().samples, [49155, 16384, 49154]);
+
+    opts.precision = Some(12);
+    assert!(encode_image(&[0; 3], 1, 1, 3, &opts, &mut Vec::new()).is_err());
+    bytes[pos + 4] = 1;
+    bytes[6] = 12;
+    assert!(decode_image(&bytes).is_err());
+}

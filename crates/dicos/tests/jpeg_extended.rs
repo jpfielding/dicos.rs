@@ -142,7 +142,14 @@ fn compare_with_libjpeg_turbo() {
             image.data().iter().map(|&[c, m, y]| [c, m, y, 0]).collect(),
         )
         .unwrap();
-        for mode in [CmykColor::Cmyk, CmykColor::Ycck420] {
+        for mode in [
+            CmykColor::Cmyk,
+            CmykColor::Ycck444,
+            CmykColor::Ycck422,
+            CmykColor::Ycck420,
+            CmykColor::Ycck440,
+            CmykColor::Ycck411,
+        ] {
             let bytes = encode_cmyk(&inks, bits, 100, JPEG_EXTENDED, mode).unwrap();
             let decoded = decode_cmyk(&bytes, 19, 13).unwrap();
             let mut ppm = format!("P6\n19 13\n{max}\n").into_bytes();
@@ -180,7 +187,12 @@ fn compare_with_libjpeg_turbo() {
             }
             assert!(actual == pixels, "{bits} {color:?} differs from djpeg");
         }
-        for photo in ["RGB", "YBR_FULL_422"] {
+        for (color, sampling) in COLORS {
+            let photo = match color {
+                Color::Rgb => "RGB",
+                Color::Ycbcr444 => "YBR_FULL",
+                _ => "YBR_FULL_422",
+            };
             let max = (1u16 << bits) - 1;
             let mut ppm = format!("P6\n19 13\n{max}\n").into_bytes();
             let start = ppm.len();
@@ -205,16 +217,20 @@ fn compare_with_libjpeg_turbo() {
                     .all(|(i, v)| v == ((i as u16).wrapping_mul(113) & max)));
             }
             let mut args = vec!["-precision", &precision, "-quality", "7", "-restart", "1B"];
+            let factors = format!("{}x{},1x1,1x1", sampling >> 4, sampling & 15);
             if photo == "RGB" {
                 args.push("-rgb");
             } else {
-                args.extend(["-sample", "2x1,1x1,1x1"]);
+                args.extend(["-sample", &factors]);
             }
             let encoded = run("cjpeg", &args, &ppm);
             assert_eq!(
                 sniff_codec(&encoded).unwrap().transfer_syntax_uid(),
                 JPEG_EXTENDED
             );
+            let sof = encoded.windows(2).position(|p| p == [0xff, 0xc1]).unwrap();
+            assert_eq!(encoded[sof + 4], bits);
+            assert_eq!(encoded[sof + 11], sampling);
             let reference = run("djpeg", &["-dct", "int"], &encoded);
             assert_eq!(reference.len(), ppm.len());
             assert_eq!(&reference[..start], &ppm[..start]);
@@ -233,7 +249,7 @@ fn compare_with_libjpeg_turbo() {
                 };
                 assert!(
                     v.abs_diff(expected) <= u16::from(photo != "RGB"),
-                    "{photo} {bits}: {v} vs {expected}"
+                    "{color:?} {bits}: {v} vs {expected}"
                 );
             }
             ds.put_u16(tag::BITS_STORED, Vr::US, 7);
@@ -535,4 +551,54 @@ fn independent_lossless_channels() {
     assert!(opts
         .encode_cmyk(&Image::new(2, 2, [0, 0, 4096, 0]))
         .is_err());
+}
+
+#[test]
+fn extended_color_preserves_spatial_gradients_but_dataset_output_is_gray_only() {
+    // Cross multiple MCUs even at 4:1:1, ending on partial blocks in both axes.
+    for bits in [8, 12] {
+        let scale = 1u16 << (bits - 8);
+        let image = RgbImage::from_data(
+            67,
+            35,
+            (0..35u16)
+                .flat_map(|y| {
+                    (0..67u16).map(move |x| {
+                        [16 + 3 * x, 24 + 5 * y, 230 - 2 * x - 2 * y].map(|v| v * scale)
+                    })
+                })
+                .collect(),
+        )
+        .unwrap();
+        for (color, _) in COLORS {
+            let data = encode_rgb(&image, bits, 100, color).unwrap();
+            let decoded = decode_rgb(&data, 67, 35).unwrap();
+            // Allow chroma averaging across four neighboring columns plus rounding.
+            let tolerance = if matches!(color, Color::Rgb) {
+                1
+            } else {
+                8 * scale
+            };
+            for (i, (actual, expected)) in decoded.data().iter().zip(image.data()).enumerate() {
+                assert!(
+                    actual
+                        .iter()
+                        .zip(expected)
+                        .all(|(a, b)| a.abs_diff(*b) <= tolerance),
+                    "{bits} {color:?} pixel {i}: {actual:?} vs {expected:?}"
+                );
+            }
+            let mut ds = Dataset::new();
+            assert!(ds
+                .set_legacy_jpeg_rgb_frames_with_color(
+                    std::slice::from_ref(&image),
+                    bits,
+                    100,
+                    JPEG_EXTENDED,
+                    color
+                )
+                .is_err());
+            assert_eq!(ds, Dataset::new());
+        }
+    }
 }

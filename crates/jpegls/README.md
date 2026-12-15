@@ -250,7 +250,8 @@ recognizes the extensions from the LSE segments.
   coding parameters at that row. A zero fourth threshold emits LSE 1.
   A nonzero value emits LSE 12. With component lifting, each strip's
   MAXVAL must cover the transformed samples and cannot exceed MAXTRANS.
-  Keep MAXVAL constant with HP color transforms.
+  HP transforms use the frame precision for modular arithmetic. Each
+  strip’s transformed samples must fit its active MAXVAL.
   If a smaller MAXVAL leaves the previous row outside the coding range,
   the Golomb encoder signals fixed-length coding for the transition MCU
   row unless a restart already clears the predictors.
@@ -331,7 +332,7 @@ Add the package under the plain import name:
 
 ```toml
 [dependencies]
-jpegls = { package = "pure_jpegls", version = "3.0" }
+jpegls = { package = "pure_jpegls", version = "3.1" }
 ```
 
 ### Encoding

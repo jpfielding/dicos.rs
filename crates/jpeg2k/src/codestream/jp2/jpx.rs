@@ -1,5 +1,5 @@
 //! JPX codestream access (T.801 Annex M). Codestreams and compositing
-//! layers are different index spaces. No layer rendering is implied here.
+//! layers are different index spaces.
 use super::{next_box, CodecError, DecodeOptions, PlanarImage, SIGNATURE};
 use crate::{decode_planar32, ComponentPlane};
 use std::{borrow::Cow, collections::BTreeMap};
@@ -7,6 +7,8 @@ mod composition;
 pub use composition::{JpxAnimation, JpxFrame};
 mod groups;
 mod registration;
+mod writer;
+pub use writer::{encode_jpx, JpxLayer};
 
 type Fields<'a> = BTreeMap<[u8; 4], Cow<'a, [u8]>>;
 
@@ -15,7 +17,7 @@ fn invalid() -> CodecError {
 }
 
 fn unsupported() -> CodecError {
-    CodecError::Unsupported("expected direct JPX binary16 or binary32 channels".into())
+    CodecError::Unsupported("expected JPX binary16 or binary32 channels".into())
 }
 
 /// Borrow a JPX file. Contiguous codestreams and fragment tables are
@@ -244,9 +246,10 @@ impl<'a> JpxFile<'a> {
         self.decode_layer_float32(0, max_bytes, opts)
     }
 
-    /// Decode a direct-channel layer with binary16 or binary32 pixel formats.
-    /// Returns native planes with source precision retained. No color conversion,
-    /// palette lookup or layer composition is applied. The byte budget includes
+    /// Decode a layer with binary16 or binary32 pixel formats.
+    /// Direct channels retain native sampling. Mapped or registered channels
+    /// are returned on the common layer grid, after palette lookup and before
+    /// color conversion or layer composition. The byte budget includes
     /// the stream and referenced header payloads.
     pub fn decode_layer_float32(
         &self,
@@ -255,11 +258,40 @@ impl<'a> JpxFile<'a> {
         opts: DecodeOptions,
     ) -> Result<PlanarImage<f32>, CodecError> {
         let layer = self.layer(index, max_bytes)?;
-        let fields = &layer.fields;
-        if layer.has_mapping() {
-            return Err(unsupported());
+        let image = self.float_words(index, &layer, opts, false)?;
+        let mut components = Vec::with_capacity(image.components.len());
+        for plane in image.components {
+            let depth = plane.precision;
+            let samples = plane
+                .samples
+                .into_iter()
+                .map(|v| float_value(v, depth))
+                .collect();
+            components.push(ComponentPlane {
+                width: plane.width,
+                height: plane.height,
+                precision: depth,
+                signed: plane.signed,
+                sampling: plane.sampling,
+                samples,
+            });
         }
-        let format = fields.get(b"pxfm").ok_or_else(unsupported)?.as_ref();
+        Ok(PlanarImage {
+            width: image.width,
+            height: image.height,
+            origin: image.origin,
+            components,
+        })
+    }
+
+    fn float_words(
+        &self,
+        index: usize,
+        layer: &registration::Layer<'_>,
+        opts: DecodeOptions,
+        expand: bool,
+    ) -> Result<PlanarImage<u32>, CodecError> {
+        let format = layer.fields.get(b"pxfm").ok_or_else(unsupported)?.as_ref();
         let [hi, lo, records @ ..] = format else {
             return Err(invalid());
         };
@@ -280,7 +312,7 @@ impl<'a> JpxFile<'a> {
                 _ => return Err(unsupported()),
             };
         }
-        let image = if layer.registered {
+        let image = if expand || layer.registered || layer.has_mapping() {
             layer.planes::<u32>(self, opts, count)?
         } else {
             decode_planar32(&self.codestream(index, layer.stream_budget)?, opts)?
@@ -288,37 +320,23 @@ impl<'a> JpxFile<'a> {
         if image.components.len() != count {
             return Err(invalid());
         }
-        let mut components = Vec::with_capacity(count);
-        for (plane, depth) in image.components.into_iter().zip(depths) {
-            if plane.precision != depth {
-                return Err(invalid());
-            }
-            let samples = plane
-                .samples
-                .into_iter()
-                .map(|v| {
-                    if depth == 16 {
-                        half::f16::from_bits(v as u16).to_f32()
-                    } else {
-                        f32::from_bits(v)
-                    }
-                })
-                .collect();
-            components.push(ComponentPlane {
-                width: plane.width,
-                height: plane.height,
-                precision: depth,
-                signed: plane.signed,
-                sampling: plane.sampling,
-                samples,
-            });
+        if image
+            .components
+            .iter()
+            .zip(depths)
+            .any(|(p, depth)| p.precision != depth)
+        {
+            return Err(invalid());
         }
-        Ok(PlanarImage {
-            width: image.width,
-            height: image.height,
-            origin: image.origin,
-            components,
-        })
+        Ok(image)
+    }
+}
+
+fn float_value(v: u32, depth: u8) -> f32 {
+    if depth == 16 {
+        half::f16::from_bits(v as u16).to_f32()
+    } else {
+        f32::from_bits(v)
     }
 }
 
@@ -342,12 +360,122 @@ impl<'a> JpxFile<'a> {
         Ok(self.render_layer(index, &layer, opts)?.pixels)
     }
 
-    fn render_layer(
+    /// Render a layer as straight floating-point RGBA. Binary16 and binary32
+    /// grayscale and sRGB retain their range. Alpha must be finite in 0..=1.
+    /// Integer layers are rendered as in [Self::decode_layer_rgba] and normalized.
+    pub fn decode_layer_rgba_f32(
+        &self,
+        index: usize,
+        max_bytes: usize,
+        opts: DecodeOptions,
+    ) -> Result<Vec<[f32; 4]>, CodecError> {
+        let layer = self.layer(index, max_bytes)?;
+        Ok(self.render_float(index, &layer, opts)?.pixels)
+    }
+
+    fn render_float(
         &self,
         index: usize,
         layer: &registration::Layer<'_>,
         opts: DecodeOptions,
-    ) -> Result<super::Rendered<u16, 4>, CodecError> {
+    ) -> Result<super::Rendered<f32, 4>, CodecError> {
+        use super::Sample;
+        let bounds = super::Rect::origin(layer.width, layer.height);
+        let limit = u32::MAX_SAMPLES.min(opts.max_samples.unwrap_or(usize::MAX) as u64);
+        if bounds.area() > limit / 4 {
+            return Err(CodecError::InvalidData(
+                "JPX RGBA sample limit exceeded".into(),
+            ));
+        }
+        if !layer.fields.contains_key(b"pxfm") {
+            let image = self.render_layer::<u64>(index, layer, opts)?;
+            let max = image.max as f64;
+            return Ok(super::Rendered {
+                bounds: image.bounds,
+                pixels: image
+                    .pixels
+                    .into_iter()
+                    .map(|p| p.map(|v| (v as f64 / max) as f32))
+                    .collect(),
+                max: 1,
+            });
+        }
+        let field = |key: &[u8; 4]| layer.fields.get(key).map(AsRef::as_ref);
+        let (colors, profile) = match field(b"colr") {
+            Some([1, _, _, 0, 0, 0, 16]) => (3, None),
+            Some([1, _, _, 0, 0, 0, 17]) => (1, None),
+            Some([method @ (2 | 3), _, _, data @ ..]) => {
+                let profile = super::icc::Profile::from_box(*method, data)?;
+                (profile.channels(), Some(profile))
+            }
+            _ => {
+                return Err(CodecError::Unsupported(
+                    "floating-point JPX color space".into(),
+                ))
+            }
+        };
+        let header = super::Header {
+            definitions: field(b"cdef"),
+            opacity: field(b"opct"),
+            ..Default::default()
+        };
+        let image = self.float_words(index, layer, opts, true)?;
+        let order = header.order(colors, image.components.len())?;
+        let depths = order.rgb.map(|c| image.components[c].precision);
+        let key = match header.opacity {
+            Some([2, _, bytes @ ..]) => Some(chroma_key(bytes, &depths[..colors])?),
+            _ => None,
+        };
+        let count = image.width as usize * image.height as usize;
+        let mut pixels = vec![[0.; 4]; count];
+        for (i, pixel) in pixels.iter_mut().enumerate() {
+            let word = |c: usize| {
+                let plane = &image.components[c];
+                plane.samples[i] & (u32::MAX >> (32 - plane.precision))
+            };
+            let sample = |c: usize| float_value(word(c), image.components[c].precision);
+            let alpha = if key.is_some_and(|k| k == order.rgb.map(|c| i64::from(word(c)))) {
+                0.
+            } else {
+                order.alpha.map_or(1., sample)
+            };
+            if !(0.0..=1.0).contains(&alpha) {
+                return Err(invalid());
+            }
+            let values = order.rgb.map(|c| {
+                if order.premultiplied {
+                    if alpha == 0. {
+                        0.
+                    } else {
+                        sample(c) / alpha
+                    }
+                } else {
+                    sample(c)
+                }
+            });
+            let [r, g, b] = if let Some(profile) = &profile {
+                let max = i64::from(u32::MAX);
+                profile
+                    .render(values.map(f64::from), max)?
+                    .map(|v| (v as f64 / max as f64) as f32)
+            } else {
+                values
+            };
+            *pixel = [r, g, b, alpha];
+        }
+        Ok(super::Rendered {
+            bounds,
+            pixels,
+            max: 1,
+        })
+    }
+
+    fn render_layer<S: super::Sample>(
+        &self,
+        index: usize,
+        layer: &registration::Layer<'_>,
+        opts: DecodeOptions,
+    ) -> Result<super::Rendered<S, 4>, CodecError> {
         let fields = &layer.fields;
         if fields.contains_key(b"pxfm") {
             return Err(CodecError::Unsupported("explicit JPX pixel format".into()));
@@ -363,7 +491,7 @@ impl<'a> JpxFile<'a> {
             ..Default::default()
         };
         if layer.registered {
-            let image = layer.planes::<u16>(self, opts, 4)?;
+            let image = layer.planes::<S>(self, opts, 4)?;
             let infos: Vec<_> = image
                 .components
                 .iter()

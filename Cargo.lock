@@ -792,7 +792,7 @@ checksum = "f27ae1dd37df86211c42e150270f82743308803d90a6f6e6651cd730d5e1732f"
 
 [[package]]
 name = "dicos"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "bytemuck",
  "byteorder",
@@ -2699,7 +2699,7 @@ dependencies = [
 
 [[package]]
 name = "pure_jpeg2k"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "half",
  "htj2k",
@@ -2710,7 +2710,7 @@ dependencies = [
 
 [[package]]
 name = "pure_jpegli"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "proptest",
  "thiserror 2.0.18",
@@ -2718,7 +2718,7 @@ dependencies = [
 
 [[package]]
 name = "pure_jpegls"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "proptest",
  "thiserror 2.0.18",
@@ -2726,7 +2726,7 @@ dependencies = [
 
 [[package]]
 name = "pure_jpegrle"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "proptest",
  "thiserror 2.0.18",
@@ -2938,7 +2938,7 @@ dependencies = [
 
 [[package]]
 name = "roxel"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "bytemuck",
  "console_error_panic_hook",

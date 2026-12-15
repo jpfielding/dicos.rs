@@ -248,10 +248,51 @@ fn standalone_cmyk() {
     let file = std::fs::read(root.join("jxl/cmyk_layers.jxl")).unwrap();
     let original = JpegXlDecoder::new(&file).unwrap();
     let profile = original.original_icc().unwrap();
+    // jixel defaults to YCbCr for perceptual CMYK. Exercise an external
+    // producer's layout as well as the direct CMY writer below.
+    let config = jixel::EncodeConfig::default().with_quality(95.);
+    let ycbcr = jixel::encode_image_cmyk(
+        &[10, 60, 100, 150].repeat(45),
+        9,
+        5,
+        profile,
+        jixel::InkConvention::Amount,
+        &config,
+    )
+    .unwrap();
+    let indirect = JpegXlDecoder::new_checked(&ycbcr).unwrap();
+    assert_eq!(indirect.rendered_icc(), profile);
+    let planes = indirect.planar_frame(0).unwrap();
+    assert_eq!(planes.len(), 4);
+    for (plane, ink) in planes.iter().zip([10., 60., 100., 150.]) {
+        assert!(plane
+            .data()
+            .iter()
+            .all(|v| (v - (1. - ink / 255.)).abs() < 0.02));
+    }
+    #[cfg(feature = "icc")]
+    indirect.rgba_frame(0).unwrap();
     for bits in [8, 10, 12, 16] {
         let max = u16::MAX >> (16 - bits);
         let image =
             Image::from_data(17, 5, (0..85).map(|i| [0, max, i, max - i]).collect()).unwrap();
+        let perceptual = dicos::JpegXlPerceptual::new(95)
+            .unwrap()
+            .encode_cmyk(&image, bits, profile)
+            .unwrap();
+        let lossy = JpegXlDecoder::new_checked(&perceptual).unwrap();
+        assert_eq!(lossy.original_icc(), Some(profile));
+        let rendered = lossy.planar_frame(0).unwrap();
+        assert_eq!(rendered.len(), 4);
+        for (c, plane) in rendered.iter().enumerate() {
+            for (v, pixel) in plane.data().iter().zip(image.data()) {
+                let expected = 1. - f32::from(pixel[c]) / f32::from(max);
+                assert!(
+                    (v - expected).abs() < 0.08,
+                    "{bits} bits channel {c} got {v} expected {expected}"
+                );
+            }
+        }
         let bytes = encode_jpeg_xl_cmyk(&image, bits, profile).unwrap();
         let decoder = JpegXlDecoder::new(&bytes).unwrap();
         assert_eq!(decoder.original_icc(), Some(profile));
@@ -271,7 +312,151 @@ fn standalone_cmyk() {
             }
         }
     }
+    #[cfg(feature = "icc")]
+    {
+        // LittleCMS 2.20 transicc -s -t1, relative colorimetric to sRGB.
+        let inks = Image::from_data(
+            5,
+            1,
+            vec![
+                [0u16; 4],
+                [255, 0, 0, 0],
+                [0, 255, 0, 0],
+                [0, 0, 255, 0],
+                [0, 0, 0, 255],
+            ],
+        )
+        .unwrap();
+        let reference = [
+            [255., 255., 255.],
+            [0., 175.9701, 239.5779],
+            [236.5882, 39.3810, 143.7429],
+            [255., 242.2165, 21.1267],
+            [55.0847, 52.8995, 53.3744],
+        ];
+        let bytes = encode_jpeg_xl_cmyk(&inks, 8, profile).unwrap();
+        let pixels = JpegXlDecoder::new_checked(&bytes)
+            .unwrap()
+            .rgba_frame(0)
+            .unwrap();
+        for (pixel, expected) in pixels.data().iter().zip(reference) {
+            assert_eq!(pixel[3], 1.0);
+            for c in 0..3 {
+                assert!((pixel[c] * 255. - expected[c]).abs() < 0.1);
+            }
+        }
+    }
     let image = Image::new(1, 1, [256; 4]);
     assert!(encode_jpeg_xl_cmyk(&image, 8, profile).is_err());
     assert!(encode_jpeg_xl_cmyk(&image, 16, &profile[..100]).is_err());
+}
+
+#[test]
+fn perceptual_alpha_and_float() {
+    use dicos::{img::Image, JpegXlBitDepth, JpegXlDecoder, JpegXlPerceptual};
+    let writer = JpegXlPerceptual::new(95).unwrap();
+    for bits in [8, 10, 12, 16] {
+        let (_, rgb) = ramp(bits);
+        let max = u16::MAX >> (16 - bits);
+        let rgba = Image::from_data(
+            67,
+            41,
+            rgb.data().iter().map(|&[r, g, b]| [r, g, b, g]).collect(),
+        )
+        .unwrap();
+        let ga =
+            Image::from_data(67, 41, rgb.data().iter().map(|&[r, g, _]| [r, g]).collect()).unwrap();
+        for bytes in [
+            writer.encode(&rgba, bits).unwrap(),
+            writer.encode(&ga, bits).unwrap(),
+        ] {
+            let decoder = JpegXlDecoder::new(&bytes).unwrap();
+            assert_eq!(decoder.alpha_associated(), Some(false));
+            let output = decoder.rgba_frame(0).unwrap();
+            assert_eq!((output.width(), output.height()), (67, 41));
+            for (p, q) in output.data().iter().zip(rgba.data()) {
+                assert_eq!((p[3] * f32::from(max)).round() as u16, q[3], "bits={bits}");
+            }
+        }
+    }
+    let (_, rgb) = ramp(16);
+    let rgb = Image::from_data(
+        67,
+        41,
+        rgb.data()
+            .iter()
+            .map(|p| p.map(|v| f32::from(v) / 65535.))
+            .collect(),
+    )
+    .unwrap();
+    let gray = Image::from_data(67, 41, rgb.data().iter().map(|p| [p[0]]).collect()).unwrap();
+    let rgba = Image::from_data(
+        67,
+        41,
+        rgb.data().iter().map(|&[r, g, b]| [r, g, b, g]).collect(),
+    )
+    .unwrap();
+    for bits in [16, 32] {
+        for (channels, bytes) in [
+            (1, writer.encode_float(&gray, bits).unwrap()),
+            (3, writer.encode_float(&rgb, bits).unwrap()),
+            (4, writer.encode_float(&rgba, bits).unwrap()),
+        ] {
+            let decoder = JpegXlDecoder::new(&bytes).unwrap();
+            assert!(
+                matches!(decoder.bit_depth(),JpegXlBitDepth::FloatSample{bits_per_sample,..} if bits_per_sample==u32::from(bits))
+            );
+            let output = decoder.rgba_frame(0).unwrap();
+            for (p, q) in output.data().iter().zip(rgba.data()) {
+                assert!((p[0] - q[0]).abs() < 0.12);
+                let a = if channels == 4 { q[3] } else { 1. };
+                assert!((p[3] - a).abs() < 0.00002);
+            }
+        }
+    }
+    assert!(writer
+        .encode_float(&Image::new(1, 1, [f32::NAN]), 32)
+        .is_err());
+    assert!(writer
+        .encode_float(&Image::new(1, 1, [0.5; 2]), 16)
+        .is_err());
+    assert!(writer.encode(&Image::new(1, 1, [1024; 4]), 10).is_err());
+    assert!(JpegXlPerceptual::new(0).is_err());
+    assert!(JpegXlPerceptual::new(101).is_err());
+}
+
+#[cfg(feature = "color-jpeg")]
+#[test]
+fn deferred_height_jpeg_recompression() {
+    use dicos::{JpegBaselineColor as Color, PixelData, Value};
+    let (gray, rgb) = ramp(8);
+    for color in [None, Some(Color::Rgb), Some(Color::YbrFull422)] {
+        let mut ds = Dataset::new();
+        if let Some(color) = color {
+            ds.set_jpeg_baseline_rgb_frames_with_color(std::slice::from_ref(&rgb), 91, color)
+                .unwrap();
+        } else {
+            ds.set_jpeg_baseline_frames(std::slice::from_ref(&gray), 91)
+                .unwrap();
+        }
+        let Value::PixelData(PixelData::Encapsulated { frames, .. }) =
+            &mut ds.get_mut(tag::PIXEL_DATA).unwrap().value
+        else {
+            panic!()
+        };
+        let jpeg = &mut frames[0];
+        let sof = jpeg.windows(2).position(|w| w == [255, 192]).unwrap();
+        jpeg[sof + 5..sof + 7].fill(0);
+        let eoi = jpeg.windows(2).rposition(|w| w == [255, 217]).unwrap();
+        jpeg.splice(eoi..eoi, [255, 220, 0, 4, 0, 41]);
+        let expected = jpeg.clone();
+        ds.recompress_jpeg_baseline().unwrap();
+        let mut ds = round_trip(&ds);
+        assert_eq!(ds.reconstruct_jpeg_frame(0).unwrap(), expected);
+        ds.restore_jpeg_baseline().unwrap();
+        assert_eq!(
+            ds.pixel_data().unwrap().encapsulated_frame(0).unwrap(),
+            expected
+        );
+    }
 }

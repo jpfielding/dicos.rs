@@ -1004,7 +1004,10 @@ impl Dataset {
                     }),
                 )?
             }
-            transfer::EXPLICIT_VR_LITTLE_ENDIAN | transfer::DEFLATED_EXPLICIT_VR => {
+            transfer::EXPLICIT_VR_LITTLE_ENDIAN
+            | transfer::IMPLICIT_VR_LITTLE_ENDIAN
+            | transfer::EXPLICIT_VR_BIG_ENDIAN
+            | transfer::DEFLATED_EXPLICIT_VR => {
                 PixelData::native(frames.iter().map(words).collect())
             }
             transfer::DEFLATED_IMAGE_FRAME | transfer::ENCAPSULATED_UNCOMPRESSED => {

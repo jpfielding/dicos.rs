@@ -5,11 +5,13 @@
 //! [`Dataset::set_jpeg_extended_frames`] for DICOM. The SOF1 color functions
 //! operate on standalone JPEG streams.
 mod hierarchy;
+mod scans;
 pub(crate) use hierarchy::dct::geiis_range_recovery;
 pub use hierarchy::{
     decode_hierarchical_planes, encode_hierarchical_lossless_ybr, encode_hierarchical_planes,
-    encode_hierarchical_planes_with_levels, encode_hierarchical_planes_with_schedule,
-    encode_hierarchical_ybr, encode_hierarchical_ybr_with_levels,
+    encode_hierarchical_planes_with_expansions, encode_hierarchical_planes_with_levels,
+    encode_hierarchical_planes_with_schedule, encode_hierarchical_ybr,
+    encode_hierarchical_ybr_with_expansions, encode_hierarchical_ybr_with_levels,
     encode_hierarchical_ybr_with_schedule,
 };
 
@@ -210,51 +212,19 @@ impl Codec for Process {
     }
 }
 
-// T.81 Annex G: SOF2/SOF10 identify both progressive modes. Spectral
-// selection alone has zero Ah and Al in every SOS. Skip marker payloads
-// (including APP data), stuffed FF bytes and restart markers.
-fn successive(data: &[u8]) -> Option<bool> {
-    let mut rest = crate::jpeg_header::skip_fill(data).strip_prefix(&[255, 216])?;
-    let mut saw_scan = false;
-    while !rest.is_empty() {
-        let prefix = rest.iter().position(|&b| b == 0xff)?;
-        rest = &rest[prefix + 1..];
-        while rest.first() == Some(&0xff) {
-            rest = &rest[1..];
-        }
-        let (&code, body) = rest.split_first()?;
-        rest = body;
-        match code {
-            0 | 1 | 0xd0..=0xd7 => continue,
-            0xd9 => return saw_scan.then_some(false),
-            0xd8 => return None,
-            _ => {}
-        }
-        let len = usize::from(u16::from_be_bytes(rest.get(..2)?.try_into().ok()?));
-        if len < 2 {
-            return None;
-        }
-        let segment = rest.get(..len)?;
-        if code == 0xda {
-            if len != 6 + 2 * usize::from(*segment.get(2)?) {
-                return None;
-            }
-            saw_scan = true;
-            if segment[len - 1] != 0 {
-                return Some(true);
-            }
-        }
-        rest = &rest[len..];
-    }
-    None
-}
-
 pub(crate) fn sniff(data: &[u8], sof: u8) -> Option<&'static dyn Codec> {
     if sof == 0xde {
         return hierarchy::identify(&crate::jpeg_header::resolve_heights(data).ok()?)
             .map(|p| p as &dyn Codec);
     }
-    let spectral = matches!(sof, 0xc2 | 0xca) && !successive(data)?;
+    let spectral = match sof {
+        0xc2 | 0xca => !scans::validate(data, sof)?,
+        0xcb => {
+            scans::validate(data, sof)?;
+            false
+        }
+        _ => false,
+    };
     PROCESSES
         .iter()
         .find(|p| p.sof == sof && p.spectral() == spectral)
@@ -344,12 +314,13 @@ fn decode_standalone<const N: usize>(
     let sof = jpeg_sof_index(data)
         .map(|i| data[i])
         .ok_or_else(|| CodecError::InvalidData("missing JPEG frame header".into()))?;
+    let spectral = matches!(sof, 0xc2 | 0xca) && scans::validate(data, sof) == Some(false);
     let p = match sof {
         0xc0 => &BASELINE,
         0xc3 => &LOSSLESS,
         0xc1 | 0xc2 | 0xc9..=0xcb => PROCESSES
             .iter()
-            .find(|p| p.sof == sof && !p.spectral())
+            .find(|p| p.sof == sof && p.spectral() == spectral)
             .ok_or_else(|| CodecError::Unsupported("unsupported JPEG process".into()))?,
         _ => return Err(CodecError::Unsupported("unsupported JPEG process".into())),
     };
@@ -418,7 +389,9 @@ fn read_samples(
                 | (0xc2 | 0xca, CodingProcess::Progressive, _)
                 | (0xc3 | 0xcb, CodingProcess::Lossless, _)
         )
-        || (process.spectral() && successive(data) != Some(false))
+        || (matches!(process.sof, 0xc2 | 0xca | 0xc3 | 0xcb)
+            && scans::validate(data, process.sof)
+                != Some(matches!(process.sof, 0xc2 | 0xca) && !process.spectral()))
     {
         return Err(CodecError::InvalidData(
             "JPEG process, precision or dimensions disagree with transfer syntax or image layout"

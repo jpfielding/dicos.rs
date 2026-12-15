@@ -284,3 +284,89 @@ fn scheduled_headers_preserve_group_order_and_native_sampling() {
     );
     assert_eq!(selectors, [1, 3, 2, 1, 2, 1, 3]);
 }
+
+#[test]
+fn explicit_axes_and_terminal_predictive_step() {
+    for p in super::super::PROCESSES
+        .iter()
+        .filter(|p| p.hierarchical_dct() || p.hierarchical_lossless())
+    {
+        for bits in [8, 12] {
+            let plane = |w, h| {
+                crate::GrayImage::from_data(
+                    w,
+                    h,
+                    (0..w * h)
+                        .map(|v| ((v * 131 + v * v * 23) % (1 << bits)) as u16)
+                        .collect(),
+                )
+                .unwrap()
+            };
+            let y = plane(17, 13);
+            let cb = plane(9, 7);
+            let cr = plane(9, 7);
+            for steps in [&[0x10, 1, 0][..], &[0, 1, 0x10], &[0x11]] {
+                let bytes = encode_hierarchical_ybr_with_expansions(
+                    [&y, &cb, &cr],
+                    bits,
+                    64,
+                    Color::Ycbcr420,
+                    p.uid,
+                    steps,
+                    p.hierarchical_dct(),
+                )
+                .unwrap();
+                let mut rest = &bytes[2..];
+                let mut axes = Vec::new();
+                let mut exp = 0;
+                let mut last = 0;
+                loop {
+                    let seg = next(&mut rest).unwrap();
+                    match seg.code {
+                        0xdf => exp = seg.body[0],
+                        0xc5..=0xc7 | 0xcd..=0xcf => {
+                            axes.push(exp);
+                            exp = 0;
+                            last = seg.code;
+                        }
+                        0xd9 => break,
+                        _ => (),
+                    }
+                }
+                assert_eq!(axes, steps);
+                assert_eq!(last, if p.sof >= 0xc9 { 0xcf } else { 0xc7 });
+                let decoded = decode_hierarchical_planes(&bytes, 17, 13).unwrap();
+                for (a, b) in decoded.iter().zip([&y, &cb, &cr]) {
+                    assert_eq!(a.data(), b.data(), "{} {bits} {steps:?}", p.uid);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn reject_invalid_expansions_and_quantizers() {
+    let planes = [crate::GrayImage::new(7, 5, 127)];
+    for p in super::super::PROCESSES
+        .iter()
+        .filter(|p| p.hierarchical_dct() || p.hierarchical_lossless())
+    {
+        let encode = |steps: &[u8], correction| {
+            encode_hierarchical_planes_with_expansions(&planes, 8, 70, p.uid, steps, correction)
+        };
+        for steps in [&[][..], &[0x12], &[0; 32]] {
+            assert!(encode(steps, false).is_err());
+        }
+        if p.hierarchical_lossless() {
+            assert!(encode(&[0], true).is_err());
+        }
+        let bytes = encode(&[0, 0x10, 1], false).unwrap();
+        decode_hierarchical_planes(&bytes, 7, 5).unwrap();
+        for bad in [vec![], vec![0; 65], vec![4; 65], vec![1; 64], vec![16; 128]] {
+            let mut stream = vec![255, 216];
+            put(&mut stream, 0xdb, &bad);
+            stream.extend(&bytes[2..]);
+            assert!(decode_hierarchical_planes(&stream, 7, 5).is_err());
+        }
+    }
+}

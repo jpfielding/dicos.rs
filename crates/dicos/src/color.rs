@@ -240,7 +240,10 @@ impl Dataset {
             }
         };
         let pd = match uid {
-            transfer::EXPLICIT_VR_LITTLE_ENDIAN | transfer::DEFLATED_EXPLICIT_VR => {
+            transfer::EXPLICIT_VR_LITTLE_ENDIAN
+            | transfer::IMPLICIT_VR_LITTLE_ENDIAN
+            | transfer::EXPLICIT_VR_BIG_ENDIAN
+            | transfer::DEFLATED_EXPLICIT_VR => {
                 PixelData::native(frames.iter().map(|f| layout.samples(f).collect()).collect())
             }
             transfer::DEFLATED_IMAGE_FRAME | transfer::ENCAPSULATED_UNCOMPRESSED => {
@@ -342,14 +345,15 @@ impl Dataset {
                     Ok(format.encode(w, h, |i, c| f.data()[i][c] as i32, out)?)
                 })?
             }
-            transfer::EXPLICIT_VR_LITTLE_ENDIAN | transfer::DEFLATED_EXPLICIT_VR => {
-                PixelData::native(
-                    frames
-                        .iter()
-                        .map(|f| bytemuck::cast_slice(f.data()).to_vec())
-                        .collect(),
-                )
-            }
+            transfer::EXPLICIT_VR_LITTLE_ENDIAN
+            | transfer::IMPLICIT_VR_LITTLE_ENDIAN
+            | transfer::EXPLICIT_VR_BIG_ENDIAN
+            | transfer::DEFLATED_EXPLICIT_VR => PixelData::native(
+                frames
+                    .iter()
+                    .map(|f| bytemuck::cast_slice(f.data()).to_vec())
+                    .collect(),
+            ),
             transfer::DEFLATED_IMAGE_FRAME | transfer::ENCAPSULATED_UNCOMPRESSED => {
                 encode_frames(frames, |f, out| {
                     crate::native_frame::encode_words(
@@ -1372,20 +1376,21 @@ impl Dataset {
                     .iter()
                     .map(|frame| frame.data().iter().flatten().copied().map(u64::from)),
             )?,
-            transfer::EXPLICIT_VR_LITTLE_ENDIAN | transfer::DEFLATED_EXPLICIT_VR => {
-                PixelData::native(
-                    frames
-                        .iter()
-                        .map(|f| {
-                            f.data()
-                                .iter()
-                                .flatten()
-                                .flat_map(|&v| [v as u16, (v >> 16) as u16])
-                                .collect()
-                        })
-                        .collect(),
-                )
-            }
+            transfer::EXPLICIT_VR_LITTLE_ENDIAN
+            | transfer::IMPLICIT_VR_LITTLE_ENDIAN
+            | transfer::EXPLICIT_VR_BIG_ENDIAN
+            | transfer::DEFLATED_EXPLICIT_VR => PixelData::native(
+                frames
+                    .iter()
+                    .map(|f| {
+                        f.data()
+                            .iter()
+                            .flatten()
+                            .flat_map(|&v| [v as u16, (v >> 16) as u16])
+                            .collect()
+                    })
+                    .collect(),
+            ),
             transfer::DEFLATED_IMAGE_FRAME | transfer::ENCAPSULATED_UNCOMPRESSED => {
                 encode_frames(frames, |f, out| {
                     #[cfg(target_endian = "little")]

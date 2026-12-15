@@ -6,13 +6,18 @@ mod hdr;
 pub use hdr::{decode_jph_hdr, HdrImage};
 mod icc;
 mod jpx;
+mod layout;
 mod resolution;
 use super::{
     decode_standard, validated_header, ByteReader, CodecError, DecodeOptions, Jpeg2kOptions,
     PlanarImage, Sample,
 };
 use crate::geometry::Rect;
-pub use jpx::{JpxAnimation, JpxFile, JpxFrame};
+pub use jpx::{encode_jpx, JpxAnimation, JpxFile, JpxFrame, JpxLayer};
+pub use layout::{
+    encode_jp2_with_layout, encode_jp2_with_layout32, encode_jp2_with_layout64, Jp2Association,
+    Jp2Channel, Jp2Layout, Jp2PaletteColumn,
+};
 pub use resolution::{GridDensity, Jp2Resolution};
 use std::io::Write;
 
@@ -285,6 +290,7 @@ struct ChannelOrder {
 
 struct PaletteColumn {
     bits: u8,
+    signed: bool,
     entries: Vec<i64>,
 }
 
@@ -300,28 +306,37 @@ fn parse_palette(bytes: &[u8]) -> Result<Vec<PaletteColumn>, CodecError> {
         return Err(malformed());
     }
     let (depths, data) = rest.split_at(count);
-    if depths.iter().any(|&d| d >= 38) {
+    if depths.iter().any(|&d| d & 127 >= 38) {
         return Err(CodecError::Unsupported(
-            "JP2 palette requires unsigned depths up to 38 bits".into(),
+            "JP2 palette requires depths up to 38 bits".into(),
         ));
     }
-    let stride: usize = depths.iter().map(|d| usize::from(d / 8 + 1)).sum();
+    let stride: usize = depths.iter().map(|d| usize::from((d & 127) / 8 + 1)).sum();
     if data.len() != entries * stride {
         return Err(malformed());
     }
     let mut columns: Vec<_> = depths
         .iter()
         .map(|d| PaletteColumn {
-            bits: d + 1,
+            bits: (d & 127) + 1,
+            signed: d & 128 != 0,
             entries: Vec::with_capacity(entries),
         })
         .collect();
     for mut row in data.chunks_exact(stride) {
-        for column in &mut columns {
+        for (column, depth) in columns.iter_mut().zip(depths) {
             let (field, rest) = row.split_at(usize::from(column.bits.div_ceil(8)));
             row = rest;
             let value = field.iter().fold(0i64, |v, &b| (v << 8) | i64::from(b));
-            column.entries.push(value & ((1i64 << column.bits) - 1));
+            // Flipping the sign bit maps two's complement to display range.
+            let bias = if depth & 128 != 0 {
+                1i64 << (column.bits - 1)
+            } else {
+                0
+            };
+            column
+                .entries
+                .push((value ^ bias) & ((1i64 << column.bits) - 1));
         }
     }
     Ok(columns)
@@ -376,8 +391,7 @@ impl Channels {
             let info = infos.get(source).ok_or_else(malformed)?;
             let bits = match (&palette, column) {
                 (Some(p), Some(col)) => p[col].bits,
-                _ if !info.signed => info.precision,
-                _ => return Err(CodecError::Unsupported("signed JP2 color".into())),
+                _ => info.precision,
             };
             S::check(bits)?;
             precision[i] = bits;
@@ -407,6 +421,7 @@ impl Channels {
                     let entries = &table[col].entries;
                     entries[v.clamp(0, entries.len() as i64 - 1) as usize]
                 }
+                _ if p.signed => v + (1i64 << (p.precision - 1)),
                 _ => v,
             }
         };
@@ -637,13 +652,16 @@ pub(super) fn encode_rgba<S: Sample>(
         height,
         &[options.precision - 1; 4],
         options,
-        Jp2ColorSpace::Srgb,
+        (
+            Jp2ColorSpace::Srgb,
+            &Jp2Layout::new(Jp2ColorSpace::Srgb).boxes(4, options.high_throughput)?,
+        ),
         &stream,
         w,
     )
 }
 
-/// Interpretation of the supplied unsigned JP2 color planes. No conversion
+/// Interpretation of the supplied JP2 color planes. No conversion
 /// is applied to the samples before codestream encoding.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -686,9 +704,8 @@ impl Jp2ColorSpace<'_> {
     }
 }
 
-/// Write a JP2 file or, with `high_throughput`, a JPH file. JPH also
-/// accepts signed native planes with [`Jp2ColorSpace::Unspecified`].
-/// For unsigned color data supply one grayscale plane
+/// Write a JP2 file or, with `high_throughput`, a JPH file. Signed channels are
+/// biased by half their range for display. Supply one grayscale plane
 /// or three color planes in the order specified by [`Jp2ColorSpace`].
 /// An optional final plane is straight whole-image opacity.
 /// Precision, sampling and origin come from the image as in [`crate::encode_planar`].
@@ -698,7 +715,7 @@ pub fn encode_jp2_planar(
     options: &Jpeg2kOptions,
     w: &mut dyn Write,
 ) -> Result<(), CodecError> {
-    encode_image(image, color, options, w)
+    encode_image(image, Jp2Layout::new(color), options, w)
 }
 
 /// Like [`encode_jp2_planar`], accepting 32-bit words.
@@ -708,7 +725,7 @@ pub fn encode_jp2_planar32(
     options: &Jpeg2kOptions,
     w: &mut dyn Write,
 ) -> Result<(), CodecError> {
-    encode_image(image, color, options, w)
+    encode_image(image, Jp2Layout::new(color), options, w)
 }
 
 /// Like [`encode_jp2_planar`], accepting 64-bit words with up to 38 significant bits.
@@ -718,24 +735,16 @@ pub fn encode_jp2_planar64(
     options: &Jpeg2kOptions,
     w: &mut dyn Write,
 ) -> Result<(), CodecError> {
-    encode_image(image, color, options, w)
+    encode_image(image, Jp2Layout::new(color), options, w)
 }
 
 fn encode_image<S: Sample>(
     image: &PlanarImage<S>,
-    color: Jp2ColorSpace<'_>,
+    layout: Jp2Layout<'_>,
     options: &Jpeg2kOptions,
     w: &mut dyn Write,
 ) -> Result<(), CodecError> {
-    let count = image.components.len();
-    let colors = color.channels(options.high_throughput, count)?;
-    if !(colors..=colors + 1).contains(&count)
-        || (color != Jp2ColorSpace::Unspecified && image.components.iter().any(|p| p.signed))
-    {
-        return Err(CodecError::InvalidData(
-            "expected unsigned JP2 color planes and optional opacity".into(),
-        ));
-    }
+    let boxes = layout.boxes(image.components.len(), options.high_throughput)?;
     if options.requires_raw_part2() {
         return Err(CodecError::Unsupported(
             "Part 2 extensions require a raw codestream".into(),
@@ -753,7 +762,7 @@ fn encode_image<S: Sample>(
         image.height,
         &depths,
         options,
-        color,
+        (layout.color, &boxes),
         &stream,
         w,
     )
@@ -764,7 +773,7 @@ fn write_file(
     height: u32,
     depths: &[u8],
     options: &Jpeg2kOptions,
-    color: Jp2ColorSpace<'_>,
+    (color, boxes): (Jp2ColorSpace<'_>, &[u8]),
     stream: &[u8],
     w: &mut dyn Write,
 ) -> Result<(), CodecError> {
@@ -774,8 +783,6 @@ fn write_file(
     let mixed = depths.iter().any(|&d| d != depths[0]);
     let bpcc_len = if mixed { 8 + u32::from(count) } else { 0 };
     let unspecified = color == Jp2ColorSpace::Unspecified;
-    let alpha = !unspecified && matches!(count, 2 | 4);
-    let cdef_len = if alpha { 10 + 6 * u32::from(count) } else { 0 };
     let mut cicp = [0u8; 7];
     let (method, payload): (u8, &[u8]) = match color {
         Jp2ColorSpace::Gray => (1, &[0, 0, 0, 17]),
@@ -803,7 +810,11 @@ fn write_file(
         .ok()
         .and_then(|n| {
             n.checked_add(
-                8 + 22 + bpcc_len + color_header + cdef_len + options.jp2_resolution.box_len(),
+                8 + 22
+                    + bpcc_len
+                    + color_header
+                    + boxes.len() as u32
+                    + options.jp2_resolution.box_len(),
             )
         })
         .ok_or_else(too_large)?;
@@ -839,17 +850,7 @@ fn write_file(
         out.write_bytes(&[method, 0, 0]);
         out.write_bytes(payload);
     }
-    if alpha {
-        out.write_u32(cdef_len);
-        out.write_bytes(b"cdef");
-        out.write_u16(count);
-        for c in 0..count {
-            let opacity = c + 1 == count;
-            out.write_u16(c);
-            out.write_u16(u16::from(opacity));
-            out.write_u16(if opacity { 0 } else { c + 1 });
-        }
-    }
+    out.write_bytes(boxes);
     options.jp2_resolution.write(&mut out);
     out.write_u32(stream_len);
     out.write_bytes(b"jp2c");
@@ -1029,6 +1030,7 @@ mod tests {
         ] {
             assert!(encode_jp2_planar32(&image, color, &options, &mut bytes).is_err());
         }
+        // Positive 3 is outside the signed two-bit range.
         image.components[1].signed = true;
         assert!(encode_jp2_planar32(&image, Jp2ColorSpace::Gray, &options, &mut bytes).is_err());
         assert!(bytes.is_empty());

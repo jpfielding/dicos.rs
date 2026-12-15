@@ -15,6 +15,7 @@
 use crate::error::CodecError;
 
 pub mod error;
+pub mod rate;
 
 // `bitstream` still carries the bit-granularity `BitReader`/`BitWriter` helpers
 // that the conformant pipeline does not use (packet I/O has its own stuffing bit
@@ -51,10 +52,12 @@ pub use codestream::{
     decode_rgb64, decode_rgba, decode_rgba32, decode_rgba64, decode_window64, decode_with_options,
     encode, encode_component_planes, encode_component_wavelet, encode_gray32, encode_gray64,
     encode_jp2_planar, encode_jp2_planar32, encode_jp2_planar64, encode_jp2_rgba,
-    encode_jp2_rgba32, encode_jp2_rgba64, encode_planar, encode_planar32, encode_planar64,
+    encode_jp2_rgba32, encode_jp2_rgba64, encode_jp2_with_layout, encode_jp2_with_layout32,
+    encode_jp2_with_layout64, encode_jpx, encode_planar, encode_planar32, encode_planar64,
     encode_rgb, encode_rgb32, encode_rgb64, part2_component_count, reassemble_jpt,
-    reassemble_jpt_with_order, ComponentPlane, DecodeOptions, GridDensity, Jp2ColorSpace,
-    Jp2Resolution, JpipEnd, JpipStream, JpxAnimation, JpxFile, JpxFrame, LegacyPolicy, PlanarImage,
+    reassemble_jpt_with_order, ComponentPlane, DecodeOptions, GridDensity, Jp2Association,
+    Jp2Channel, Jp2ColorSpace, Jp2Layout, Jp2PaletteColumn, Jp2Resolution, JpipEnd, JpipStream,
+    JpxAnimation, JpxFile, JpxFrame, JpxLayer, LegacyPolicy, PlanarImage,
 };
 #[cfg(feature = "htj2k")]
 pub use codestream::{decode_jph_hdr, HdrImage};
@@ -284,6 +287,13 @@ pub enum ComponentTransform {
     /// One level of reversible 5/3 or irreversible 9/7.
     #[default]
     Wavelet,
+    /// Standard 5/3 or 9/7 component wavelet with explicit grid geometry.
+    MultilevelWavelet {
+        /// Number of dyadic decomposition levels (1–32).
+        levels: u8,
+        /// Reference-grid offset of the first frame.
+        origin: u32,
+    },
     /// Raw Annex J component wavelet using a custom Annex G/H kernel.
     CustomWavelet {
         /// Applied independently to each channel across frames.
@@ -322,7 +332,10 @@ impl ComponentTransform {
     /// Required frames per collection, or `None` for variable-length transforms.
     pub fn frames_per_collection(&self) -> Result<Option<usize>, CodecError> {
         let n = match self {
-            Self::Wavelet | Self::CustomWavelet { .. } | Self::PreviousFrame => return Ok(None),
+            Self::Wavelet
+            | Self::MultilevelWavelet { .. }
+            | Self::CustomWavelet { .. }
+            | Self::PreviousFrame => return Ok(None),
             Self::IrreversibleMatrix {
                 frames,
                 analysis,
@@ -506,12 +519,16 @@ impl Jpeg2kOptions {
         for transform in
             std::iter::once(&self.part2_transform).chain(self.part2_tile_transforms.values())
         {
-            if let ComponentTransform::CustomWavelet { kernel, levels, .. } = transform {
+            if let ComponentTransform::MultilevelWavelet { levels, .. }
+            | ComponentTransform::CustomWavelet { levels, .. } = transform
+            {
                 if !(1..=32).contains(levels) {
                     return Err(CodecError::InvalidData(
                         "component wavelet levels must be in 1..=32".into(),
                     ));
                 }
+            }
+            if let ComponentTransform::CustomWavelet { kernel, .. } = transform {
                 kernel.validate(self.quantization.is_lossy(), self.wavelet_parameter_format)?;
             }
         }

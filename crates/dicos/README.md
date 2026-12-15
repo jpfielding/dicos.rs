@@ -1763,7 +1763,7 @@ Add `dicos` to your `Cargo.toml`:
 dicos = "1.0"
 
 # Enable compression codecs as needed:
-# dicos = { version = "3.0", features = ["all-codecs"] }
+# dicos = { version = "3.1", features = ["all-codecs"] }
 ```
 
 ### Reading a DICOS File
@@ -1896,6 +1896,11 @@ response bodies. Enforce transport limits separately in your HTTP client.
    index of every tile-part in original order, even outside the window.
    Arrival order can differ and using it can silently corrupt pixels.
 4. Send the GET URL returned by `session.close_url()` if present.
+
+Use `JpipSession::adjusted_window` for the effective response grid and
+bounds. `JpipSession::tile_part_order` derives an ordering from trusted
+SOT records and their original offsets. The caller supplies transport
+and verifies that the index belongs to the requested stream.
 
 The channel supports [T.808](https://www.itu.int/rec/T-REC-T.808) HTTP
 transport on the provider origin. It rejects host and port overrides,
@@ -2134,6 +2139,8 @@ Use `set_jpeg_baseline_rgb_frames` for RGB input.
 For restart markers or per-frame Huffman tables, create
 `JpegBaselineOptions::new(quality)`. Set `restart_interval` in minimum
 coded units and `optimize_huffman` to generate tables from the frame.
+For YCbCr, `JpegBaselineOptions::sampling` selects `S444`, `S422` (default),
+`S420`, `S440` or `S411`. Direct RGB stays full-resolution.
 The defaults use no restart markers and standard tables. Pass the options
 by reference to `set_jpeg_baseline_frames_with_options`,
 `set_jpeg_baseline_rgb_frames_with_options` (after the color argument)
@@ -2260,6 +2267,13 @@ for all eight hierarchical transfer syntaxes. Both encoders default to
 two levels. For a shared schedule, use `encode_hierarchical_planes_with_levels` or
 `encode_hierarchical_ybr_with_levels` with a final level count of 2–32.
 Each reduction rounds up. Additional levels at 1×1 refine the same grid.
+
+For explicit expansion on each axis, use
+`encode_hierarchical_planes_with_expansions` or
+`encode_hierarchical_ybr_with_expansions`. Each step selects the same grid
+(`0`), horizontal (`0x10`), vertical (`0x01`) or both axes (`0x11`).
+For DCT hierarchies the final step can use a predictive correction relative
+to the local decoder's reconstructed reference.
 
 For independent component depths, pass a frame schedule to
 `encode_hierarchical_planes_with_schedule` or
@@ -2454,7 +2468,8 @@ For standalone JPEG XL files, `JpegXlDecoder::new(&bytes)?` exposes
 `bit_depth()` and `extra_channels()`. Use `planar_frame(index)?` to read
 the oriented grayscale, RGB or CMY planes followed by extra channels in
 declaration order. This keeps spot colors separate and preserves the black
-plane of a CMYK image. CMYK requires the planar reader.
+plane of a CMYK image. With `icc`, `rgba_frame` converts CMYK to sRGB using the embedded profile.
+Use `planar_frame` for the original separations.
 
 For grayscale and RGB use `frame_count()` and `rgba_frame(index)?` to
 read displayed frames in any order, including animation. Each output is an
@@ -2496,6 +2511,12 @@ plane, set `dim_shift` to 0, 1, 2 or 3 and divide each canvas dimension
 by 1, 2, 4 or 8 respectively, rounding up. For example, a 257 × 259
 canvas with `dim_shift = 2` takes a 65 × 65 plane. Supply the sampled
 values directly. The writer does not resample the input.
+
+Use `JpegXlDecoder::new_checked` to reject known risky subsampling and
+mixed-blend layouts, including those in hidden frames. This conservative
+check can also reject constant planes that would have rendered correctly.
+With `jpeg-xl-encode`, `JpegXlPerceptual` adds standalone integer and
+floating-point input with optional alpha and a CMYK path with ICC.
 
 **Decoder limitation.** The Rust renderer (`malmal-jxl-render` 0.12.4)
 can interpolate incorrect values when a subsampled extra plane is only
@@ -3016,6 +3037,26 @@ The `Codec` trait uses 16-bit words. JPEG Baseline and Extended are lossy and ha
 | JPEG-LS | ISO/IEC 14495-1 (LOCO-I) | `pure_jpegls` | `jpegls` | `jpegls` | `1.2.840.10008.1.2.4.80` |
 | JPEG Lossless | ITU-T T.81 Annex H (DPCM) | `pure_jpegli` | `jpegli` | `jpegli` | `1.2.840.10008.1.2.4.70` |
 | JPEG 2000 | ITU-T T.800 (Wavelet) | `pure_jpeg2k` | `jpeg2k` | `jpeg2k` | `1.2.840.10008.1.2.4.90` |
+
+Use the registry with a dataset to preserve pixel metadata across codecs.
+
+```rust
+use dicos::{codec_registry::{decode_typed_frame, encode_typed_frames, Frame},
+            transfer, Dataset, RgbImage32};
+
+let mut ds = Dataset::new();
+let image = RgbImage32::new(3, 2, [1, 2, u32::MAX]);
+encode_typed_frames(&mut ds, std::slice::from_ref(&image), 32,
+                    transfer::DEFLATED_IMAGE_FRAME)?;
+assert_eq!(decode_typed_frame(&ds, 0)?, Frame::Rgb32(image));
+# Ok::<(), dicos::DicosError>(())
+```
+
+The typed API dispatches signed and unsigned grayscale and unsigned RGB
+using 16-, 32- or 64-bit Rust sample types. Decoding expands palette and
+YBR images to RGB. Use the dedicated readers for palette indices, original
+YBR values or floating point. The existing raw `Codec` trait carries
+grayscale words and does not infer metadata.
 
 The codec registry provides three ways to resolve a codec:
 

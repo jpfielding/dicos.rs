@@ -211,7 +211,7 @@ pub struct EncodeOptions {
     /// Bitstream profile.
     pub profile: Profile,
     /// Explicit sample precision in bits (`2..=16`). `None` derives it from the
-    /// data (at least 8), preserving legacy behavior.
+    /// data (at least 8). HP transforms round up to 8 or 16 bits.
     pub precision: Option<u8>,
     /// Wire layout for multi-component scans. The in-memory buffer stays planar.
     pub interleave_mode: InterleaveMode,

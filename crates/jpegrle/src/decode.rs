@@ -17,7 +17,17 @@ pub fn decode_byte_planes(
     width: u32,
     height: u32,
 ) -> Result<Vec<Vec<u8>>, CodecError> {
-    decode_segments(data, width, height, 1..=15)
+    decode_segments(data, width, height, 1..=15, false)
+}
+
+/// Decode byte planes with positive dimensions and even-length segments.
+/// As in [`decode_byte_planes`], the only permitted trailing byte is a zero pad.
+pub fn decode_byte_planes_strict(
+    data: &[u8],
+    width: u32,
+    height: u32,
+) -> Result<Vec<Vec<u8>>, CodecError> {
+    decode_segments(data, width, height, 1..=15, true)
 }
 
 /// Decode DICOM RLE compressed data into a 16-bit grayscale pixel buffer.
@@ -56,7 +66,7 @@ fn gray_samples(data: &[u8], width: u32, height: u32, bits: u16) -> Result<Vec<u
         16 => 2..=2,
         _ => 1..=1,
     };
-    let segments = decode_segments(data, width, height, expected)?;
+    let segments = decode_segments(data, width, height, expected, false)?;
     if bits == 1 && segments[0].iter().any(|&v| v > 1) {
         return Err(CodecError::InvalidData(
             "nonzero binary sample padding".into(),
@@ -81,7 +91,7 @@ pub fn decode_rgb(
     }
     let stride = usize::from(bits / 8);
     let count = 3 * stride;
-    let segments = decode_segments(data, width, height, count..=count)?;
+    let segments = decode_segments(data, width, height, count..=count, false)?;
     Ok((0..segments[0].len())
         .map(|i| std::array::from_fn(|channel| sample(&segments[channel * stride..][..stride], i)))
         .collect())
@@ -89,7 +99,7 @@ pub fn decode_rgb(
 
 /// Decode four most-significant-byte-first monochrome planes.
 pub fn decode_gray32(data: &[u8], width: u32, height: u32) -> Result<Vec<u32>, CodecError> {
-    let planes = decode_segments(data, width, height, 4..=4)?;
+    let planes = decode_segments(data, width, height, 4..=4, false)?;
     Ok((0..planes[0].len())
         .map(|i| u32::from_be_bytes(std::array::from_fn(|b| planes[b][i])))
         .collect())
@@ -97,7 +107,7 @@ pub fn decode_gray32(data: &[u8], width: u32, height: u32) -> Result<Vec<u32>, C
 
 /// Decode twelve byte planes, most significant byte first per channel.
 pub fn decode_rgb32(data: &[u8], width: u32, height: u32) -> Result<Vec<[u32; 3]>, CodecError> {
-    let planes = decode_segments(data, width, height, 12..=12)?;
+    let planes = decode_segments(data, width, height, 12..=12, false)?;
     Ok((0..planes[0].len())
         .map(|i| {
             std::array::from_fn(|c| {
@@ -120,6 +130,7 @@ fn decode_segments(
     width: u32,
     height: u32,
     expected: std::ops::RangeInclusive<usize>,
+    strict: bool,
 ) -> Result<Vec<Vec<u8>>, CodecError> {
     if data.len() < HEADER_SIZE {
         return Err(CodecError::Truncated {
@@ -164,6 +175,9 @@ fn decode_segments(
             allowed: "expanded frame <= 268435456 16-bit words",
         })?;
 
+    if strict && num_pixels == 0 {
+        return Err(CodecError::InvalidData("empty RLE image".into()));
+    }
     if offsets[0] != HEADER_SIZE as u32 || offsets[num_segments..].iter().any(|&v| v != 0) {
         return Err(CodecError::InvalidData(
             "invalid first or unused RLE segment offset".into(),
@@ -192,6 +206,12 @@ fn decode_segments(
         }
 
         let seg_data = &data[start..end];
+        if strict && seg_data.len() % 2 != 0 {
+            return Err(CodecError::InvalidData(format!(
+                "odd length for RLE segment {}",
+                i + 1
+            )));
+        }
         // PackBits uses a zero output limit to mean unbounded decoding.
         if num_pixels == 0 && !seg_data.is_empty() {
             return Err(CodecError::InvalidData(

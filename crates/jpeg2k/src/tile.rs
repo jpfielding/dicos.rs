@@ -456,6 +456,7 @@ pub fn encode_components<T: dwt::Coefficient>(
                                 bh,
                                 mb + u32::from(styles[c].roi),
                                 &options.preview_layers,
+                                styles[c].cod.cb_style.vertical_causal,
                             );
                             if styles[c].cod.block_coding != crate::markers::BlockCoding::Mixed {
                                 blocks.push(ht?);

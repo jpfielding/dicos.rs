@@ -297,4 +297,4 @@ impl Dataset {
 #[cfg(any(feature = "jpeg2k", feature = "htj2k"))]
 mod session;
 #[cfg(any(feature = "jpeg2k", feature = "htj2k"))]
-pub use session::JpipSession;
+pub use session::{JpipSession, JpipWindow};

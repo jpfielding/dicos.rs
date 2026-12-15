@@ -67,14 +67,57 @@ impl From<u32> for JpegXlFrameInfo<'_> {
     }
 }
 
+// malmal-jxl-render 0.12.4 attempts to truncate three base color planes
+// to four after a YCbCr transform with an identity CMYK profile. Use its
+// CMS hook to keep CMY in the base planes and K as an extra channel.
+// The renderer complements all four channels before invoking this hook.
+struct PreserveCmyk;
+type CmsError = Box<dyn std::error::Error + Send + Sync>;
+
+impl jxl_oxide::ColorManagementSystem for PreserveCmyk {
+    fn prepare_transform(
+        &self,
+        from: &[u8],
+        _: &[u8],
+        _: jxl_oxide::RenderingIntent,
+    ) -> Result<Box<dyn jxl_oxide::PreparedTransform>, CmsError> {
+        if from.get(16..20) != Some(b"CMYK") {
+            return Err("expected CMYK input".into());
+        }
+        Ok(Box::new(Self))
+    }
+}
+
+impl jxl_oxide::PreparedTransform for PreserveCmyk {
+    fn num_input_channels(&self) -> usize {
+        4
+    }
+    fn num_output_channels(&self) -> usize {
+        3
+    }
+    fn transform(&self, channels: &mut [&mut [f32]]) -> Result<(), CmsError> {
+        if channels.len() != 4 {
+            return Err("expected four CMYK planes".into());
+        }
+        for channel in channels {
+            for value in channel.iter_mut() {
+                *value = 1.0 - *value;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// A standalone JPEG XL codestream or container, including animated images.
 /// DICOM datasets use the separate single-frame readers on [`crate::Dataset`].
 ///
 /// The current renderer can interpolate incorrect values when a subsampled
 /// extra channel is one sample wide or tall before upsampling. This affects
-/// planar output and any RGBA output using that channel.
+/// planar output and any RGBA output using that channel. Use
+/// [Self::new_checked] to reject layouts with known rendering risks.
 pub struct JpegXlDecoder {
     image: JxlImage,
+    cmyk: bool,
 }
 
 impl JpegXlDecoder {
@@ -89,7 +132,69 @@ impl JpegXlDecoder {
             ));
         }
         prepare_render(&mut image)?;
-        Ok(Self { image })
+        let cmyk = image.pixel_format().has_black();
+        if cmyk
+            && (0..image.num_loaded_keyframes())
+                .any(|i| image.frame_header(i).is_some_and(|h| h.do_ycbcr))
+        {
+            image.set_cms(PreserveCmyk);
+            // Linear transfer ensures no extra transfer function is applied
+            // after the hook. Keep reporting the original device profile.
+            image.request_color_encoding(jxl_oxide::EnumColourEncoding::srgb_linear(
+                jxl_oxide::RenderingIntent::Relative,
+            ));
+        }
+        Ok(Self { image, cmyk })
+    }
+
+    /// Parse and reject known renderer hazards before returning any pixels.
+    ///
+    /// This checks every frame, including hidden reference layers. It is
+    /// conservative even for constant planes and for layers that later frames
+    /// overwrite. [Self::new] remains available for metadata inspection and
+    /// applications that can tolerate these layouts.
+    pub fn new_checked(data: &[u8]) -> Result<Self, CodecError> {
+        use jxl_oxide::frame::BlendMode::Replace;
+        let decoder = Self::new(data)?;
+        let canvas = &decoder.image.image_header().size;
+        for index in 0..decoder.image.num_loaded_frames() {
+            let frame = decoder
+                .image
+                .frame(index)
+                .ok_or_else(super::invalid)?
+                .header();
+            let narrow = |factor| {
+                factor > 1 && (frame.sample_width(factor) == 1 || frame.sample_height(factor) == 1)
+            };
+            if narrow(frame.upsampling)
+                || decoder
+                    .extra_channels()
+                    .iter()
+                    .zip(&frame.ec_upsampling)
+                    .any(|(ec, &up)| narrow(up.checked_shl(ec.dim_shift).unwrap_or(u32::MAX)))
+            {
+                return Err(CodecError::Unsupported(format!(
+                    "JPEG XL frame {index} has a subsampled plane one sample wide or tall"
+                )));
+            }
+            // The backend uses the color blend mode to decide whether *all*
+            // extra-channel source fields are present on full-canvas layers.
+            let full = frame.x0 <= 0
+                && frame.y0 <= 0
+                && i64::from(frame.x0) + i64::from(frame.width) >= i64::from(canvas.width)
+                && i64::from(frame.y0) + i64::from(frame.height) >= i64::from(canvas.height);
+            if full
+                && frame
+                    .ec_blending_info
+                    .iter()
+                    .any(|extra| (extra.mode == Replace) != (frame.blending_info.mode == Replace))
+            {
+                return Err(CodecError::Unsupported(format!(
+                    "JPEG XL frame {index} mixes replacement with other full-canvas blend modes"
+                )));
+            }
+        }
+        Ok(decoder)
     }
 
     /// Oriented canvas width and height in pixels.
@@ -215,22 +320,119 @@ impl JpegXlDecoder {
         self.image.original_icc()
     }
 
-    /// ICC profile describing rendered colors, before replication of grayscale.
+    /// ICC profile describing planar colors, before grayscale replication
+    /// or CMYK conversion to sRGB in [Self::rgba_frame].
     pub fn rendered_icc(&self) -> Vec<u8> {
+        if self.cmyk {
+            if let Some(profile) = self.original_icc() {
+                return profile.to_vec();
+            }
+        }
         self.image.rendered_icc()
+    }
+
+    fn composite_spots(&self, planes: &[Image<f32>], output: &mut Image<[f32; 4]>) {
+        for (ec, plane) in self.extra_channels().iter().zip(planes) {
+            if let JpegXlExtraChannelType::SpotColour {
+                red,
+                green,
+                blue,
+                solidity,
+            } = ec.ty
+            {
+                for (pixel, &sample) in output.data_mut().iter_mut().zip(plane.data()) {
+                    let mix = sample * solidity;
+                    for (v, spot) in pixel.iter_mut().zip([red, green, blue]) {
+                        *v = *v * (1.0 - mix) + spot * mix;
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "icc")]
+    fn cmyk_rgba(&self, index: usize) -> Result<Image<[f32; 4]>, CodecError> {
+        use rusty_icc::{Intent, Layout, Profile, Transform};
+        let icc_error = |source| CodecError::Backend {
+            codec: "ICC",
+            source: Box::new(source),
+        };
+        let profile = Profile::new_from_slice(self.original_icc().ok_or_else(super::invalid)?)
+            .map_err(icc_error)?;
+        let intent = match profile.header.rendering_intent {
+            0 => Intent::Perceptual,
+            1 => Intent::RelativeColorimetric,
+            2 => Intent::Saturation,
+            3 => Intent::AbsoluteColorimetric,
+            _ => return Err(super::invalid()),
+        };
+        let transform = Transform::new(
+            &profile,
+            Layout::Cmyka,
+            &Profile::new_srgb(),
+            Layout::Rgba,
+            intent,
+            Default::default(),
+        )
+        .map_err(icc_error)?;
+        let planes = self.planar_frame(index)?;
+        let extras = self.extra_channels();
+        if planes.len() != extras.len() + 3 {
+            return Err(super::invalid());
+        }
+        let k = extras
+            .iter()
+            .position(|ec| matches!(ec.ty, JpegXlExtraChannelType::Black))
+            .ok_or_else(super::invalid)?;
+        let alpha = extras.iter().position(|ec| ec.is_alpha());
+        let associated = self.alpha_associated() == Some(true);
+        let (w, h) = self.dimensions();
+        let mut output = Image::new(w, h, [0.; 4]);
+        const CHUNK: usize = 256;
+        let mut ink = [[0.0; 5]; CHUNK];
+        for (chunk, dest) in output.data_mut().chunks_mut(CHUNK).enumerate() {
+            for (j, pixel) in ink[..dest.len()].iter_mut().enumerate() {
+                let i = chunk * CHUNK + j;
+                let a = alpha.map_or(1.0, |a| planes[3 + a].data()[i]);
+                pixel[4] = a;
+                // JPEG XL stores inverted ink amounts. Remove association
+                // before applying the nonlinear color transform.
+                for (v, c) in pixel[..4].iter_mut().zip([0, 1, 2, 3 + k]) {
+                    let x = planes[c].data()[i];
+                    *v = 1.0 - if associated && a != 0.0 { x / a } else { x };
+                }
+            }
+            transform
+                .transform(ink[..dest.len()].as_flattened(), dest.as_flattened_mut())
+                .map_err(icc_error)?;
+            if associated {
+                for px in dest {
+                    let a = px[3];
+                    for c in &mut px[..3] {
+                        *c *= a;
+                    }
+                }
+            }
+        }
+        self.composite_spots(&planes[3..], &mut output);
+        Ok(output)
     }
 
     /// Render an oriented, composited frame by zero-based display index.
     /// Each integer channel's nominal range maps to 0..=1 without clipping.
     /// Floating-point samples retain their range. Grayscale is replicated across
     /// RGB. The first alpha retains its association and defaults to 1 when
-    /// absent. RGB spot colors are composited. For CMYK or separate extra
-    /// channels use [Self::planar_frame].
+    /// absent. RGB spot colors are composited. With the `icc` feature, CMYK
+    /// is converted to sRGB using its embedded profile and rendering intent.
+    /// Use [Self::planar_frame] to retain CMYK or separate extra channels.
     ///
     /// Subsampled alpha and spot colors can render incorrectly when their
     /// stored plane is only one sample wide or tall. See [Self::planar_frame].
     pub fn rgba_frame(&self, index: usize) -> Result<Image<[f32; 4]>, CodecError> {
-        if self.image.pixel_format().has_black() {
+        if self.cmyk {
+            #[cfg(feature = "icc")]
+            return self.cmyk_rgba(index);
+            #[cfg(not(feature = "icc"))]
             return Err(CodecError::Unsupported(
                 "use planar_frame for JPEG XL CMYK".into(),
             ));
@@ -257,22 +459,7 @@ impl JpegXlDecoder {
                 pixel[3] = alpha.map_or(1.0, |a| planes[colors + a].data()[i]);
             }
             if colors == 3 {
-                for (ec, plane) in self.extra_channels().iter().zip(&planes[colors..]) {
-                    if let JpegXlExtraChannelType::SpotColour {
-                        red,
-                        green,
-                        blue,
-                        solidity,
-                    } = ec.ty
-                    {
-                        for (pixel, &sample) in output.data_mut().iter_mut().zip(plane.data()) {
-                            let mix = sample * solidity;
-                            for (v, spot) in pixel.iter_mut().zip([red, green, blue]) {
-                                *v = *v * (1.0 - mix) + spot * mix;
-                            }
-                        }
-                    }
-                }
+                self.composite_spots(&planes[colors..], &mut output);
             }
             return Ok(output);
         }

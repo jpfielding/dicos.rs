@@ -1627,3 +1627,30 @@ mod tests {
         assert!(occupied.iter().all(|&slot| slot));
     }
 }
+
+#[test]
+fn checked_decoder_rejects_unprotected_mixed_blending() {
+    use super::JpegXlDecoder;
+    // Exercise a producer that writes the source fields as specified,
+    // without applying the high-level encoder's zero-slot workaround.
+    let mut stream = Bits::default();
+    let layout = Layout::interleaved(2);
+    let timing = JpegXlAnimation {
+        ticks_per_second_numerator: 25,
+        ticks_per_second_denominator: 1,
+        loop_count: 0,
+    };
+    stream
+        .header(4, 3, 8, layout, Some((timing, false)))
+        .unwrap();
+    let layer = LayerHeader {
+        size: (4, 3),
+        extra_blends: &[JpegXlBlend::Add],
+        info: 1.into(),
+        ..Default::default()
+    };
+    stream.frame_header(layout, Some((layer, false)), Some((4, 3)), true);
+    let frame = Modular::lossless(8).frame(4, 3, layout, |_| 32, &mut stream);
+    stream.append_frame(&frame).unwrap();
+    assert!(JpegXlDecoder::new_checked(&stream.bytes).is_err());
+}

@@ -3,6 +3,9 @@ use super::{invalid, Dataset, DicosError, URL};
 use crate::{JpipEnd, JpipStream};
 use std::{num::NonZeroU16, ops::Range};
 
+/// Effective grid size and half-open horizontal and vertical ranges.
+pub type JpipWindow = ((u32, u32), Range<u32>, Range<u32>);
+
 struct Channel {
     endpoint: String,
     id: String,
@@ -100,8 +103,52 @@ impl JpipSession<'_> {
         self.window_url(index, (w, h), 0..w, 0..h, None)
     }
 
+    /// Apply optional JPIP-fsiz, JPIP-roff and JPIP-rsiz response values
+    /// to the requested grid and half-open region. Missing fields retain
+    /// their request values. Returns the effective grid and ranges. Only
+    /// pass the ranges to [Self::decode_window] if the grid matches the
+    /// selected reduced image. No scaling or reduction is inferred.
+    pub fn adjusted_window(
+        size: (u32, u32),
+        x: Range<u32>,
+        y: Range<u32>,
+        fsiz: Option<&str>,
+        roff: Option<&str>,
+        rsiz: Option<&str>,
+    ) -> Result<JpipWindow, DicosError> {
+        let bad = || invalid(URL, "invalid JPIP response window");
+        let pair = |field: &str| {
+            let (a, b) = field
+                .trim_matches([' ', '\t'])
+                .split_once(',')
+                .ok_or_else(bad)?;
+            let number = |s: &str| {
+                if !s.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(bad());
+                }
+                s.parse::<u32>().map_err(|_| bad())
+            };
+            Ok::<_, DicosError>((number(a)?, number(b)?))
+        };
+        if x.is_empty() || y.is_empty() || x.end > size.0 || y.end > size.1 {
+            return Err(bad());
+        }
+        let grid = fsiz.map(pair).transpose()?.unwrap_or(size);
+        let (left, top) = roff.map(pair).transpose()?.unwrap_or((x.start, y.start));
+        let (w, h) = rsiz
+            .map(pair)
+            .transpose()?
+            .unwrap_or((x.end - x.start, y.end - y.start));
+        let right = left.checked_add(w).ok_or_else(bad)?;
+        let bottom = top.checked_add(h).ok_or_else(bad)?;
+        if w == 0 || h == 0 || right > grid.0 || bottom > grid.1 {
+            return Err(bad());
+        }
+        Ok((grid, left..right, top..bottom))
+    }
+
     /// Request a half-open region on the given rendition grid. The server
-    /// may adjust the view. Check JPIP-fsiz, JPIP-roff and JPIP-rsiz before
+    /// may adjust the view. Use [Self::adjusted_window] before
     /// selecting the reduction and region to decode.
     pub fn window_url(
         &self,
@@ -271,6 +318,50 @@ impl JpipSession<'_> {
                 .dataset
                 .decode_jpt_window(csn, &responses, reduce, max_layers, x, y),
         }
+    }
+
+    /// Recover the order for [Self::decode_with_order] from a trusted,
+    /// complete index of the same codestream. Each entry supplies the
+    /// original byte offset and 12-byte SOT marker segment. Never use JPIP
+    /// message offsets, which are relative to individual data-bins.
+    /// Checks continuity and per-tile numbering. Only the final Psot may
+    /// be zero. The caller must verify target identity and index coverage.
+    pub fn tile_part_order(entries: &[(u64, [u8; 12])]) -> Result<Vec<u16>, DicosError> {
+        let bad = || invalid(URL, "invalid JPIP tile-part index");
+        if entries.is_empty() {
+            return Err(bad());
+        }
+        let mut entries = entries.to_vec();
+        entries.sort_unstable_by_key(|e| e.0);
+        let mut tiles = std::collections::BTreeMap::<u16, (u8, u8)>::new();
+        let mut order = Vec::with_capacity(entries.len());
+        for (i, &(offset, sot)) in entries.iter().enumerate() {
+            let tile = u16::from_be_bytes([sot[4], sot[5]]);
+            let size = u32::from_be_bytes(sot[6..10].try_into().unwrap());
+            if sot[..4] != [255, 144, 0, 10] || tile == u16::MAX || (size != 0 && size < 14) {
+                return Err(bad());
+            }
+            let end = offset.checked_add(u64::from(size)).ok_or_else(bad)?;
+            if let Some(next) = entries.get(i + 1) {
+                if size == 0 || end != next.0 {
+                    return Err(bad());
+                }
+            }
+            let (count, total) = tiles.entry(tile).or_default();
+            if sot[10] != *count || (sot[11] != 0 && *total != 0 && sot[11] != *total) {
+                return Err(bad());
+            }
+            *count = count.checked_add(1).ok_or_else(bad)?;
+            *total = (*total).max(sot[11]);
+            order.push(tile);
+        }
+        if tiles
+            .values()
+            .any(|&(count, total)| total != 0 && count != total)
+        {
+            return Err(bad());
+        }
+        Ok(order)
     }
 
     /// Decode cached multi-tile PPM without a tile-part length table.

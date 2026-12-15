@@ -708,7 +708,7 @@ impl Pipeline {
 
 // Apply the component wavelet after converting the tile to float so the
 // spatial transform sees the full fractional coefficients (T.801 J.3.2).
-fn forward_97<T>(planes: &mut [Plane<T>], channels: usize) {
+fn forward_97<T>(planes: &mut [Plane<T>], channels: usize, levels: &[(usize, usize)]) {
     let mut samples: Vec<_> = planes
         .iter_mut()
         .map(|p| match p {
@@ -724,10 +724,12 @@ fn forward_97<T>(planes: &mut [Plane<T>], channels: usize) {
             for (v, p) in line.iter_mut().zip(samples[c..].iter().step_by(channels)) {
                 *v = p[i];
             }
-            crate::dwt::forward_97_line(&mut line, 1, &mut scratch, 0);
-            // Undo the spatial high-pass normalization, as in inverse().
-            for high in &mut line[frames.div_ceil(2)..] {
-                *high *= 2.0;
+            for &(n, phase) in levels.iter().rev() {
+                crate::dwt::forward_97_line(&mut line, 1, &mut scratch[..n], phase);
+                // Undo spatial normalization on this level's high-pass band.
+                for high in &mut line[(n + 1 - phase) / 2..n] {
+                    *high *= 2.0;
+                }
             }
             for (&v, p) in line.iter().zip(samples[c..].iter_mut().step_by(channels)) {
                 p[i] = v;
@@ -784,13 +786,22 @@ fn write_prediction(header: &mut super::ByteWriter, frames: usize, reversible: b
 
 // Array 2 is shared by all channels. Keep 64-bit elements intact across segments.
 fn write_array(header: &mut super::ByteWriter, field: u16, data: &[u8]) {
+    write_segments(header, 0xff74, field | 2, data);
+}
+
+fn write_segments(header: &mut super::ByteWriter, marker: u16, field: u16, data: &[u8]) {
     let chunks = data.chunks(65520);
     let last = chunks.len() - 1;
     for (part, chunk) in chunks.enumerate() {
-        header.write_u16(0xff74);
-        header.write_u16(chunk.len() as u16 + if part == 0 { 8 } else { 6 });
+        header.write_u16(marker);
+        let array = marker == 0xff74;
+        header.write_u16(chunk.len() as u16 + 5 + u16::from(array) + if part == 0 { 2 } else { 0 });
         header.write_u16(part as u16);
-        header.write_u16(field | 2);
+        if array {
+            header.write_u16(field);
+        } else {
+            header.write_u8(field as u8);
+        }
         if part == 0 {
             header.write_u16(last as u16);
         }
@@ -994,6 +1005,9 @@ fn coded_frames(
     frames: usize,
     reversible: bool,
 ) -> Result<usize, CodecError> {
+    if matches!(transform, ComponentTransform::PreviousFrame) && frames > 256 {
+        return Err(invalid());
+    }
     let fixed = transform.frames_per_collection()?;
     let fractional = matches!(
         transform,
@@ -1014,7 +1028,9 @@ fn coded_frames(
 
 fn kind(transform: &ComponentTransform) -> u8 {
     match transform {
-        ComponentTransform::Wavelet | ComponentTransform::CustomWavelet { .. } => 3,
+        ComponentTransform::Wavelet
+        | ComponentTransform::MultilevelWavelet { .. }
+        | ComponentTransform::CustomWavelet { .. } => 3,
         ComponentTransform::ReversibleMatrix(_) | ComponentTransform::IrreversibleMatrix { .. } => {
             1
         }
@@ -1053,12 +1069,19 @@ fn analyze(
     if let Some(kernel) = kernel {
         return kernel.analyze(planes, channels, precision);
     }
+    let levels = match transform {
+        ComponentTransform::Wavelet => vec![(frames, 0)],
+        ComponentTransform::MultilevelWavelet { levels, origin } => {
+            wavelet_levels(*origin, frames, *levels)?
+        }
+        _ => Vec::new(),
+    };
     if !reversible && kind == 3 {
         let mut values: Vec<_> = planes
             .into_iter()
             .map(|plane| Plane::<i64>::Float(plane.into_iter().map(|x| x as f32).collect()))
             .collect();
-        forward_97(&mut values, channels);
+        forward_97(&mut values, channels, &levels);
         return Ok(values);
     }
     if prediction {
@@ -1090,8 +1113,16 @@ fn analyze(
                     ComponentTransform::ReversibleDependency(a) => {
                         forward_dependency(&mut line, a, offsets[channel])?
                     }
-                    ComponentTransform::Wavelet => {
-                        crate::dwt::transform_53_line(&mut line, 1, &mut scratch, 0, false)
+                    ComponentTransform::Wavelet | ComponentTransform::MultilevelWavelet { .. } => {
+                        for &(n, phase) in levels.iter().rev() {
+                            crate::dwt::transform_53_line(
+                                &mut line,
+                                1,
+                                &mut scratch[..n],
+                                phase,
+                                false,
+                            );
+                        }
                     }
                     _ => unreachable!(),
                 }
@@ -1099,7 +1130,9 @@ fn analyze(
                     .iter()
                     .zip(planes[channel..].iter_mut().step_by(channels))
                 {
-                    if kind != 3 {
+                    if kind != 3
+                        || matches!(transform, ComponentTransform::MultilevelWavelet { .. })
+                    {
                         let magnitude = if v < 0 { !v } else { v };
                         *precision = (*precision).max(65 - magnitude.leading_zeros() as u8);
                     }
@@ -1145,13 +1178,8 @@ impl Encoding {
         } = *self;
         let prediction = matches!(transform, ComponentTransform::PreviousFrame);
         let kind = kind(transform);
-        let count = channels * frames;
-        let coded_count = channels * coded_frames;
-        header.write_u16(0xff75);
-        let collection_size = if kind == 3 { 12 } else { 8 };
-        header.write_u16((9 + collection_size * channels + coded_count + count) as u16);
-        header.write_bytes(&[0, 0, 1, 0, 0]);
-        header.write_u16(channels as u16);
+        let mut collections = super::ByteWriter::new();
+        collections.write_u16(channels as u16);
         // Irreversible dependency defaults to an offset of one, so signal
         // explicit zero offsets even for signed samples.
         // A one-frame 38-bit transform can use either of two adjacent
@@ -1171,27 +1199,37 @@ impl Encoding {
             }
         };
         for c in 0..channels {
-            header.write_u8(kind);
+            collections.write_u8(kind);
             for n in [coded_frames, frames] {
-                header.write_u16(n as u16);
+                let wide = n * channels > 256;
+                collections.write_u16(n as u16 | if wide { 0x8000 } else { 0 });
                 for index in (c..n * channels).step_by(channels) {
-                    header.write_u8(index as u8);
+                    if wide {
+                        collections.write_u16(index as u16);
+                    } else {
+                        collections.write_u8(index as u8);
+                    }
                 }
             }
             if kind != 3 {
-                header.write_bytes(&[
+                collections.write_bytes(&[
                     u8::from(reversible),
                     offset_id(c),
                     if kind == 1 || frames > 1 { 2 } else { 0 },
                 ]);
             } else if let ComponentTransform::CustomWavelet { levels, origin, .. } = transform {
-                header.write_bytes(&[*levels, offset_id(c), COMPONENT_KERNEL]);
-                header.write_u32(*origin);
+                collections.write_bytes(&[*levels, offset_id(c), COMPONENT_KERNEL]);
+                collections.write_u32(*origin);
             } else {
-                header.write_bytes(&[1, offset_id(c), u8::from(reversible)]);
-                header.write_u32(0);
+                let (levels, origin) = match transform {
+                    ComponentTransform::MultilevelWavelet { levels, origin } => (*levels, *origin),
+                    _ => (1, 0),
+                };
+                collections.write_bytes(&[levels, offset_id(c), u8::from(reversible)]);
+                collections.write_u32(origin);
             }
         }
+        write_segments(header, 0xff75, 1, &collections.into_bytes());
         match transform {
             ComponentTransform::PreviousFrame if frames > 1 => {
                 write_prediction(header, frames, reversible)
@@ -1213,20 +1251,18 @@ impl Encoding {
                 continue;
             };
             let offset = offset(c);
-            header.write_u16(0xff74);
             let wide = bits >= 32;
-            header.write_u16(8 + frames as u16 * if wide { 8 } else { 4 });
-            header.write_u16(0);
-            header.write_u16((if wide { 0x0e00 } else { 0x0600 }) | u16::from(id));
-            header.write_u16(0);
+            let field = (if wide { 0x0e00 } else { 0x0600 }) | u16::from(id);
+            let mut data = super::ByteWriter::new();
             for frame in 0..frames {
                 let offset = if prediction && frame != 0 { 0 } else { offset };
                 if wide {
-                    header.write_bytes(&(offset as f64).to_be_bytes());
+                    data.write_bytes(&(offset as f64).to_be_bytes());
                 } else {
-                    header.write_u32(offset as u32);
+                    data.write_u32(offset as u32);
                 }
             }
+            write_segments(header, 0xff74, field, &data.into_bytes());
         }
     }
 }
@@ -1242,7 +1278,7 @@ fn place_tile<T: Copy>(output: &mut [T], input: &[T], bounds: Rect, tile: Rect) 
     }
 }
 
-/// Encode 1–256 frame-major planes with `options.part2_transform`.
+/// Encode 1–16384 frame-major planes with `options.part2_transform`.
 /// Each frame contains `channels` adjacent planes. Supply actual sample
 /// values using the precision and signedness specified in `options`.
 /// Scalar quantization uses floating-point coefficients, including above 32 bits.
@@ -1259,7 +1295,7 @@ pub fn encode_component_planes(
     let count = planes.len();
     let bits = options.precision;
     let area = u64::from(width) * u64::from(height);
-    if !(1..=256).contains(&count)
+    if !(1..=16384).contains(&count)
         || channels == 0
         || count % channels != 0
         || !(1..=38).contains(&bits)
@@ -1274,7 +1310,7 @@ pub fn encode_component_planes(
     let transform = &options.part2_transform;
     let n = coded_frames(transform, frames, reversible)?;
     let coded_count = n * channels;
-    if coded_count > 256
+    if coded_count > 16384
         || area > super::MAX_IMAGE_AREA / coded_count as u64
         || options
             .component_coding

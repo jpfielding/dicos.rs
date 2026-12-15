@@ -228,20 +228,37 @@ jobs:
       - name: jpeg2k interop (decode + encode via opj_decompress)
         run: DICOS_INTEROP=1 cargo test -p pure_jpeg2k --test interop --test wide -- --nocapture
 
-      # jpegli: DECODE DIRECTION ONLY. The encode round-trip (encode_roundtrip_via_djpeg)
-      # needs djpeg from libjpeg-turbo >= 3.0 for JPEG-lossless; ubuntu ships
-      # 2.1.x, which cannot decode our lossless output. We therefore deliberately
-      # do NOT set DICOS_INTEROP and do NOT install djpeg, so that test self-skips
-      # and only decode_cjpeg_fixtures runs -- it reads checked-in .jpg fixtures
-      # and needs no external tool.
-      - name: jpegli interop (fixture decode only; encode needs libjpeg-turbo >= 3.0)
-        run: cargo test -p pure_jpegli --test interop -- --nocapture
-
-      # Ubuntu's djpeg supports 8-bit Baseline. Install after the lossless tests.
-      - name: Verify JPEG Baseline RGB output with djpeg
+      - name: JPEG Baseline, Extended and Lossless against libjpeg-turbo
         run: |
-          sudo apt-get install -y libjpeg-turbo-progs
-          DICOS_INTEROP=1 cargo test -p dicos --no-default-features --features color-jpeg --test color baseline_direct_rgb_preserves_independent_channels -- --exact
+          jpeg="$RUNNER_TEMP/jpeg-turbo"
+          mkdir -p "$jpeg"
+          curl -fsSL --retry 3 https://codeload.github.com/libjpeg-turbo/libjpeg-turbo/tar.gz/refs/tags/3.2.1 -o "$jpeg/source.tgz"
+          echo "6f5819c51649bce2571a23b1b0cd41eae2f57fc3f8908c7ec9e7047efb65ca13  $jpeg/source.tgz" | sha256sum -c -
+          tar -xzf "$jpeg/source.tgz" --strip-components=1 -C "$jpeg"
+          cmake -S "$jpeg" -B "$jpeg/build" -DENABLE_SHARED=OFF -DWITH_SIMD=OFF -DWITH_TESTS=OFF
+          cmake --build "$jpeg/build" --target cjpeg-static djpeg-static -j2
+          for tool in cjpeg djpeg; do
+            ln -s "$jpeg/build/$tool-static" "$jpeg/$tool"
+            "$jpeg/$tool" -version
+          done
+          export PATH="$jpeg:$PATH" DICOS_INTEROP=1
+          cargo test --locked -p pure_jpegli --test interop
+          cargo test --locked -p dicos --features color-jpeg,jpeg-extended --test jpeg_baseline --test jpeg_extended
+          cargo test --locked -p dicos --features color-jpeg --test color baseline_direct_rgb_preserves_independent_channels -- --exact
+
+      - name: Verify frame compression against zlib
+        run: cargo test --locked -p dicos --test deflate zlib_decodes_rust_frame -- --ignored --exact
+
+      - name: JPEG-LS Part 1 conformance (ITU-T T.87 Annex E)
+        run: |
+          dir="$RUNNER_TEMP/t87"
+          mkdir -p "$dir"
+          curl -fsSL --retry 3 'https://www.itu.int/rec/dologin_pub.asp?lang=e&id=T-REC-T.87-199806-I!!ZPF-E&type=items' -o "$dir/t87.zip"
+          echo "c54f20d167485399d2094d3375151d2ec31535d4c32d92fb929b15fc364ea41a  $dir/t87.zip" | sha256sum -c -
+          unzip -p "$dir/t87.zip" software/T87/Software.zip > "$dir/soft.zip"
+          unzip -p "$dir/soft.zip" software/T87/jlsimgV100.zip > "$dir/images.zip"
+          unzip -q "$dir/images.zip" -d "$dir"
+          T87_FIXTURES="$dir" cargo test --locked --release -p pure_jpegls --test interop annex_e -- --ignored --exact
 
       - name: JPEG-LS Part 2 conformance (ITU-T T.870 Annex I)
         run: |

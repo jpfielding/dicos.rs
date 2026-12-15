@@ -11,7 +11,7 @@ predictors **1–7**, **point transform** (reduced-domain coding), and
 the scan width in MCUs). Precision `2..=16`. Interop is verified against
 **libjpeg-turbo ≥ 3.0** (`cjpeg -lossless` / `djpeg`).
 
-Use `decode_sv1` or `decode_rgb_sv1` for DICOM transfer syntax
+Use `decode_sv1`, `decode_rgb_sv1`, `decode_planes_sv1` or `decode_image_sv1` for DICOM transfer syntax
 `1.2.840.10008.1.2.4.70`. They check predictor 1 at the start of every
 scan. For general Process 14 (`.57`), `decode` and `decode_rgb` accept
 all seven predictors.
@@ -81,7 +81,7 @@ Add the package under the plain import name:
 
 ```toml
 [dependencies]
-jpegli = { package = "pure_jpegli", version = "3.0" }
+jpegli = { package = "pure_jpegli", version = "3.1" }
 ```
 
 ### Encoding
@@ -165,6 +165,15 @@ the four DC table destinations across successful calls. Per-image restart
 intervals and scan settings reset for the next image. Optimized scans may
 replace earlier tables, so install the matching table stream before decoding
 each independently encoded image.
+
+For abbreviated SV1 images use `tables.decode_image_sv1`. A predictor
+mismatch in any scan leaves the installed tables unchanged.
+Use `let (image, history) = tables.decode_image_with_history(data, width, height)?;`
+to record the active tables. `history[i].tables` snapshots all active DC destinations at the start
+of scan `i`, including inherited definitions. `history[i].selectors[j]`
+identifies the destination used by `image.scans[i].components[j]`.
+Use `history[i].tables.write_tables(&mut snapshot)?` to export an
+earlier definition even after a later scan replaces it.
 
 Use `tables.write_tables(&mut snapshot)?` after a successful decode to
 save the current DC definitions, including their destination IDs. Install

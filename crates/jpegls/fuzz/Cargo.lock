@@ -88,7 +88,7 @@ dependencies = [
 
 [[package]]
 name = "pure_jpegls"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "thiserror",
 ]

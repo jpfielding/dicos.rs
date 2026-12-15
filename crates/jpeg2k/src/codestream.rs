@@ -1809,8 +1809,10 @@ mod mct;
 #[cfg(feature = "htj2k")]
 pub use jp2::{decode_jph_hdr, HdrImage};
 pub use jp2::{
-    encode_jp2_planar, encode_jp2_planar32, encode_jp2_planar64, GridDensity, Jp2ColorSpace,
-    Jp2Resolution, JpxAnimation, JpxFile, JpxFrame,
+    encode_jp2_planar, encode_jp2_planar32, encode_jp2_planar64, encode_jp2_with_layout,
+    encode_jp2_with_layout32, encode_jp2_with_layout64, encode_jpx, GridDensity, Jp2Association,
+    Jp2Channel, Jp2ColorSpace, Jp2Layout, Jp2PaletteColumn, Jp2Resolution, JpxAnimation, JpxFile,
+    JpxFrame, JpxLayer,
 };
 pub use mct::{encode_component_planes, encode_component_wavelet};
 

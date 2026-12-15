@@ -17,12 +17,12 @@ impl ColorTransform {
     pub(crate) fn validate(
         self,
         components: usize,
-        max: i32,
+        precision: u32,
         near: i32,
         ilv: u8,
     ) -> Result<(), CodecError> {
         if self != Self::None
-            && (components != 3 || !matches!(max, 255 | 65535) || near != 0 || ilv == 0)
+            && (components != 3 || !matches!(precision, 8 | 16) || near != 0 || ilv == 0)
         {
             return Err(CodecError::Unsupported(
                 "HP transform requires interleaved lossless 8/16-bit RGB".into(),
@@ -31,11 +31,14 @@ impl ColorTransform {
         Ok(())
     }
 
-    pub(crate) fn apply(self, samples: &mut [u16], max: i32, inverse: bool) {
+    pub(crate) fn apply(self, samples: &mut [u16], precision: u32, inverse: bool) {
         if self == Self::None {
             return;
         }
         let n = samples.len() / 3;
+        // APP8 mrfx uses the sample storage width (CharLS color_transform.hpp).
+        // LSE MAXVAL limits coded values, not the RGB modular arithmetic.
+        let max = (1i32 << precision) - 1;
         let bias = (max + 1) / 2;
         let (a, bc) = samples.split_at_mut(n);
         let (b, c) = bc.split_at_mut(n);

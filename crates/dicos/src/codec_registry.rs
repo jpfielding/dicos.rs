@@ -20,6 +20,9 @@
 //! share the lossless UID. Select signed encoding by name with `jpeg-2000-signed`.
 //! UID lookup keeps unsigned encoding and decodes either sign from SIZ.
 
+mod typed;
+pub use typed::{decode_typed_frame, encode_typed_frames, Frame, FrameSample};
+
 use crate::codec::Codec;
 pub use crate::color::decode_rgb_frame;
 #[cfg(any(feature = "color-jpeg", feature = "jpeg-extended", feature = "jpegli"))]

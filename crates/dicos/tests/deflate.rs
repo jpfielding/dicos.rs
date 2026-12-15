@@ -247,17 +247,31 @@ fn checked_dataset_rejects_legacy_gzip_footer() {
 #[test]
 fn independent_frame_block_types_and_padding() {
     use dicos::deflate::decode_frame;
-    // Python zlib, raw RFC 1951, input bytes 0..5 repeated.
-    // Level 0 (stored), Z_FIXED, and level 6 (dynamic Huffman).
-    for (count, stream) in [
-        (1, &b"\x01\x05\x00\xfa\xff\x00\x01\x02\x03\x04"[..]),
-        (10, b"\x63\x60\x64\x62\x66\x61\x20\x85\x00\x00"),
+    // Reproduce with Python 3 (zlib 1.2.12). The last stream keeps the
+    // dictionary across a sync flush, so the final block can refer back.
+    // import zlib as z
+    // for n, level, strategy in [(1,0,0), (10,6,z.Z_FIXED), (1000,6,0), (20,6,z.Z_FIXED)]:
+    //     c = z.compressobj(level, wbits=-15, strategy=strategy)
+    //     x = bytes(range(5)) * n
+    //     out = c.compress(x[:50]) + c.flush(z.Z_SYNC_FLUSH) if n == 20 else b""
+    //     print((out + c.compress(x[50:] if n == 20 else x) + c.flush()).hex())
+    for (count, header, stream) in [
+        (1, 0b001, &b"\x01\x05\x00\xfa\xff\x00\x01\x02\x03\x04"[..]),
+        (10, 0b011, b"\x63\x60\x64\x62\x66\x61\x20\x85\x00\x00"),
         (
             1000,
+            0b101,
             b"\xed\xc4\x39\x01\x00\x00\x08\x04\xa0\xf3\xe9\x9f\xd9\x14\x6e\x30\
             \x90\xea\xd9\x48\x92\x24\x49\x92\x24\x49\xfa\xec\x00",
         ),
+        (
+            20,
+            0b010,
+            b"\x62\x60\x64\x62\x66\x61\x20\x85\x00\x00\x00\x00\xff\xff\x23\x9d\x00\x00",
+        ),
     ] {
+        // Low three bits are BFINAL and BTYPE of the first block.
+        assert_eq!(stream[0] & 7, header);
         let expected = [0, 1, 2, 3, 4].repeat(count);
         assert_eq!(decode_frame(stream, expected.len()).unwrap(), expected);
         for end in 0..stream.len() {
@@ -270,8 +284,38 @@ fn independent_frame_block_types_and_padding() {
         } else {
             assert!(decode_frame(&padded, expected.len()).is_err());
         }
+        padded.push(0);
+        assert!(decode_frame(&padded, expected.len()).is_err());
+        padded.pop();
         *padded.last_mut().unwrap() = 1;
         assert!(decode_frame(&padded, expected.len()).is_err());
         assert!(decode_frame(&stream.repeat(2), expected.len()).is_err());
     }
+}
+
+#[test]
+#[ignore = "requires python3 with zlib"]
+fn zlib_decodes_rust_frame() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let mut encoded = Vec::new();
+    dicos::deflate::encode_frame(&[0, 1, 2, 3, 4].repeat(1000), &mut encoded).unwrap();
+    let mut child = Command::new("python3")
+        .args([
+            "-I",
+            "-c",
+            r#"
+import sys, zlib
+decoder = zlib.decompressobj(wbits=-15)
+pixels = decoder.decompress(sys.stdin.buffer.read())
+if not decoder.eof or decoder.unused_data or pixels != bytes(range(5)) * 1000:
+    sys.exit("expected exactly one complete raw DEFLATE frame")
+"#,
+        ])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(&encoded).unwrap();
+    assert!(child.wait().unwrap().success());
 }

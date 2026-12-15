@@ -6,6 +6,8 @@ use crate::{
 };
 use htj2k::coding::{decode_codeblock64, encode_codeblock64};
 
+mod refinement;
+
 // The 64-bit block decoder reads at most 57 MagSgn bits per sample.
 // A cleanup can consume missing_msbs + 2, including the sign bit.
 fn check_width(mb: u32) -> Result<(), CodecError> {
@@ -27,6 +29,7 @@ pub(crate) fn encode(
     h: usize,
     mb: u32,
     previews: &[u8],
+    vertical_causal: bool,
 ) -> Result<Option<CodedBlock>, CodecError> {
     if coeffs.iter().all(|&v| v == 0) {
         return Ok(None);
@@ -41,8 +44,7 @@ pub(crate) fn encode(
         .map(|&v| ((v < 0) as u64) << 63 | (v.unsigned_abs() as u64) << (63 - mb))
         .collect();
     let mut data = Vec::new();
-    // Each requested precision gets an independent cleanup. Empty
-    // intervening sets advance S_blk without adding body bytes.
+    // Empty intervening sets advance S_blk without adding body bytes.
     let peak = coeffs.iter().map(|v| v.unsigned_abs()).max().unwrap();
     let top = previews
         .iter()
@@ -52,7 +54,18 @@ pub(crate) fn encode(
         .unwrap_or(0);
     let mut segments = Vec::new();
     let mut plane_ends = Vec::new();
+    let mut num_passes = 3 * top + 1;
     for skip in (0..=top).rev() {
+        // When the last preview omitted just the low bit, finish its HT
+        // set with SigProp and MagRef instead of repeating the cleanup.
+        if skip == 0 && top > 0 && previews.last() == Some(&1) {
+            if let Some(bytes) = refinement::encode(coeffs, w, h, vertical_causal) {
+                segments.push((2, bytes.len()));
+                data.extend(bytes);
+                num_passes -= 1;
+                break;
+            }
+        }
         if skip != top {
             segments.push((2, 0));
         }
@@ -83,7 +96,7 @@ pub(crate) fn encode(
         data,
         segments,
         plane_ends,
-        num_passes: 3 * top + 1,
+        num_passes,
         num_bitplanes: top + 1,
     }))
 }
@@ -204,3 +217,6 @@ pub(crate) fn decode<T: Default + Copy>(
         })
         .collect()
 }
+
+#[cfg(test)]
+mod tests;

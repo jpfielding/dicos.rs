@@ -179,9 +179,12 @@ The optional `htj2k` feature adds Part 15 block coding via the pure Rust
 `htj2k` crate. Set `high_throughput = true` on both `Jpeg2kOptions` and
 `DecodeOptions` for raw HT codestreams. Part 1 remains the default.
 By default the encoder emits one cleanup pass per nonempty block.
-With `preview_layers` it emits independent cleanup passes at the requested
-precisions, skipping intermediate planes with empty sets. This adds
-redundancy. Set `DecodeOptions::max_layers` to reconstruct a preview.
+With `preview_layers` it emits cleanup passes at the requested precisions,
+skipping intermediate planes with empty sets. When the final preview
+withholds one bit (for example, `vec![5, 1]`), the final layer uses HT
+significance propagation and magnitude refinement to restore that bit.
+Blocks with isolated new coefficients that propagation cannot reach get
+a full cleanup instead. Set `DecodeOptions::max_layers` to reconstruct a preview.
 The encoder supports reversible, scalar derived and scalar expounded quantization,
 vertical causal coding, tiles, precincts, reduced resolution and all five
 progression orders. RPCL without progression changes emits a tile-part length
@@ -351,13 +354,19 @@ Both coded and reconstructed sample counts must fit the decode limit.
 Segmented MCT and MCC definitions may be interleaved and have a combined
 payload limit of 32 MiB per header.
 
-`encode_component_wavelet` accepts up to 256 frame-major planes of signed or
+`encode_component_wavelet` accepts up to 16,384 frame-major planes of signed or
 unsigned samples. It applies one wavelet level across frames
 independently for each channel. Reversible quantization uses integer 5/3.
 Scalar derived and expounded quantization use floating-point 9/7 across
 frames and within tiles. Fractional coefficients are retained until spatial
 quantization. The DICOS crate handles fragmentation and groups larger frame
 sets into separate codestreams.
+
+For multiple levels set `options.part2_transform` to
+`ComponentTransform::MultilevelWavelet { levels: 3, origin: 0 }` and call
+`encode_component_planes`. The origin sets the first frame's phase.
+The coded and reconstructed images each allow up to 16,384 planes.
+Previous-frame prediction and explicit transform arrays retain a 256-frame limit.
 
 Both component encoders accept 1–38 bit samples. Reversible coding uses
 integer coefficients. Scalar quantization uses floating-point spatial
@@ -393,7 +402,7 @@ per channel, provide an N × M analysis array and an M × N synthesis array.
 Only the synthesis array is stored. The caller chooses the reconstruction
 and any intentional dimensionality reduction. The encoder checks dimensions
 and finite coefficients, without assuming that the matrices are inverses.
-Both plane counts, including all channels, must fit within 256.
+For explicit matrices, each frame dimension must fit within 256.
 
 Use `Jpeg2kOptions::part2_tile_transforms` with `encode_component_planes` to
 override the default by zero-based tile index in raster order. For example,
@@ -480,7 +489,7 @@ Add the package under the plain import name:
 
 ```toml
 [dependencies]
-jpeg2k = { package = "pure_jpeg2k", version = "3.0" }
+jpeg2k = { package = "pure_jpeg2k", version = "3.1" }
 ```
 
 ### Encoding
@@ -578,6 +587,15 @@ keep the shifted magnitude width below 31 bits and leave selective bypass
 off. Testing found different preview pixels with Maxshift and bypass
 together. The Rust codec uses the pass ordering in
 [T.800 Table D.9](https://www.itu.int/rec/dologin_pub.asp?id=T-REC-T.800-201906-S%21%21PDF-E&lang=f&type=items#page=114).
+
+### Target byte size
+
+`rate::encode` and `rate::encode_rgb` first try the supplied settings.
+If the complete stream exceeds the budget, they search scalar quantization
+steps and return the finest tested fit with its actual quantizer. The
+fallback is lossy. Encoded sizes can vary nonmonotonically, so this is
+a ceiling on successful output, without an optimality guarantee. Use
+`rate::select` with an encoding closure for larger sample types.
 
 ### Lossy encoding
 
@@ -812,12 +830,16 @@ the selected resource. Reference zero selects the JPX file itself.
   mapped layer, including cross-references to image, color and channel
   definitions. The byte limit includes all selected streams and referenced
   header payloads.
-- `decode_layer_float32(index, max_bytes, options)` returns native planes
-  for a direct-channel layer with binary16 or binary32 in its Pixel Format
-  box, resampled to the common grid when explicitly registered. For a single
-  layer use `decode_float32(max_bytes, options)`. Samples
-  retain the original precision field. No color transform beyond the
-  codestream's inverse transforms is applied.
+- `decode_layer_float32(index, max_bytes, options)` returns binary16 or
+  binary32 planes specified by the Pixel Format box. Direct channels retain
+  native sampling. Mapped or registered layers use the common grid after
+  component selection and palette lookup. All planes retain the original
+  precision field. For a single layer use `decode_float32(max_bytes, options)`.
+- `decode_layer_rgba_f32(index, max_bytes, options)` returns straight RGBA.
+  Floating-point gray and sRGB may extend outside 0–1. Alpha must be finite
+  and within 0–1. Chroma keys compare the original sample words. ICC
+  conversion uses the same supported profiles as JP2 rendering. Integer
+  layers are normalized to 0–1, including wide integer samples.
 
 Use `layer_count()` to enumerate layers. `layer_dimensions(index, max_bytes)`
 reads the full-resolution dimensions from headers without assembling the
@@ -850,6 +872,37 @@ The preceding index-range condition uses a different lower bound for later
 extensions. Interoperability with those files needs independent confirmation.
 
 ### JPX composition and animation
+
+Use `encode_jpx` to package independent raw JPEG 2000 codestreams in display
+order. Each layer uses one codestream with gray, gray-alpha, RGB or RGBA
+channels. The writer copies compressed bytes unchanged. It validates the
+headers and composition before writing and leaves entropy validation to the
+decoder. HT block coding is unsupported by this writer.
+
+```rust
+use jpeg2k::{encode_jpx, JpxLayer};
+use std::time::Duration;
+
+fn overlay(background: &[u8], foreground: &[u8]) -> Result<Vec<u8>, jpeg2k::error::CodecError> {
+    let mut base = JpxLayer::new(background);
+    base.duration = Some(Duration::from_millis(500));
+    let mut overlay = JpxLayer::new(foreground);
+    overlay.offset = (16, 8);
+    overlay.size = Some((160, 90));
+    overlay.duration = Some(Duration::from_millis(500));
+    let mut bytes = Vec::new();
+    encode_jpx(&[base, overlay], 640, 480, Some(0), &mut bytes)?;
+    Ok(bytes)
+}
+```
+
+By default all layers draw a single still. Set a positive duration on the
+last layer of each frame or use `None` for an indefinite pause. The frame
+persists by default. Set `persist = false` on its closing layer to restore the
+previous background. A layer's optional crop uses source coordinates before
+scaling. Set `floating_point = true` for binary16 or binary32 sample words.
+Use `animation_f32` or `presentation_f32` to composite mixed integer and
+floating-point layers without clipping floating-point colors.
 
 `file.animation(max_bytes, max_instructions, options)?` returns `None` when
 there is no primary Composition box. Otherwise the iterator executes one
@@ -920,7 +973,7 @@ resample pixels or affect wavelet resolution levels.
 
 For JP2 input, `decode_rgb`, `decode_rgb32` and `decode_rgb64` render enumerated
 sRGB, grayscale and sYCC on the reference grid. They honor channel definitions,
-combine direct channels with unsigned palette columns, and replicate subsampled
+combine direct channels with signed or unsigned palette columns, and replicate subsampled
 planes. Each channel uses its own full range. RGB output uses the widest color
 channel's precision, independent of opacity and palette index depth.
 Grayscale values are repeated across RGB without rescaling. The decode
@@ -946,7 +999,7 @@ share the same precision and quantization. Reversible coding preserves opacity
 within the coefficient limits above. At 38 bits with zero decomposition,
 a zero sample exceeds the reversible magnitude limit.
 
-`encode_jp2_planar(&image, color, &options, writer)` writes unsigned native
+`encode_jp2_planar(&image, color, &options, writer)` writes signed or unsigned native
 planes. Choose `Jp2ColorSpace::Gray`, `Srgb`, `Sycc` or
 `RestrictedIcc(profile_bytes)` to describe the supplied samples. The writer
 preserves each plane's sampling grid and precision, records mixed depths in
@@ -957,7 +1010,11 @@ XYZ connection space. The writer checks the transform and presence of the
 description, copyright and media white point tags. It embeds the original
 bytes without validating every ICC field.
 Use `encode_jp2_planar32` or `encode_jp2_planar64` for wider sample words.
-Use raw `encode_planar` for signed planes.
+For indexed images, mixed direct and palette channels, explicit channel
+associations or premultiplied opacity, use `encode_jp2_with_layout` and
+its 32- and 64-bit variants. Each `Jp2Layout` describes the color space,
+palette columns and channel mappings. Supply premultiplied samples when
+selecting `Jp2Association::PremultipliedOpacity`.
 
 Use `decode_planar` or its wide variants to read the native planes, including
 palette indices, without interpreting JP2 color metadata.

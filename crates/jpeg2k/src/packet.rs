@@ -841,7 +841,7 @@ mod tests {
         // Two placeholders in layer 0. Layer 1 adds another placeholder,
         // cleanup, and SigProp. Layer 2 completes MagRef and skips a set
         // before the last cleanup. Length fields are written independently
-        // of the encoder, which only emits cleanup passes.
+        // of the encoder to exercise arbitrary segment boundaries.
         for (layer, passes, fields, expected) in [
             (0, 2, vec![(0, 4)], vec![(2, 0)]),
             (1, 3, vec![(12, 4), (3, 3)], vec![(2, 12), (1, 3)]),

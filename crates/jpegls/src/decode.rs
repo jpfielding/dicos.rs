@@ -1074,7 +1074,7 @@ impl<'a> Decoder<'a> {
         }
         let max_val = presets.validate(frame.precision, scan.near)?;
         self.transform
-            .validate(1, max_val, scan.near, scan.ilv as u8)?;
+            .validate(1, frame.precision, scan.near, scan.ilv as u8)?;
 
         let w = exp_width as usize;
         let h = exp_height as usize;
@@ -1117,7 +1117,7 @@ impl<'a> Decoder<'a> {
         let h = frame.height;
         let components = frame.components;
         self.transform
-            .validate(components, max_val, near, first_scan.ilv as u8)?;
+            .validate(components, frame.precision, near, first_scan.ilv as u8)?;
         let planes = crate::sampling::layout(w, h, &frame.sampling, self.transform)?;
         let stored = planes[components - 1].end();
         let count = if expand {
@@ -1158,15 +1158,9 @@ impl<'a> Decoder<'a> {
         while decoded < components {
             if decoded > 0 {
                 scan = self.next_scan(components, &mut presets)?;
-                let next_max = presets.validate(frame.precision, scan.near)?;
-                if self.transform != crate::ColorTransform::None && next_max != max_val {
-                    return Err(CodecError::InvalidData(
-                        "HP transform requires consistent MAXVAL".into(),
-                    ));
-                }
-                max_val = next_max;
+                max_val = presets.validate(frame.precision, scan.near)?;
                 self.transform
-                    .validate(components, max_val, scan.near, scan.ilv as u8)?;
+                    .validate(components, frame.precision, scan.near, scan.ilv as u8)?;
                 near = near.max(scan.near);
             }
             let mut spec = ScanSpec {
@@ -1232,11 +1226,6 @@ impl<'a> Decoder<'a> {
                     .map_err(|e| scan_error(e, scan_start + br.pos()))?;
                 (br.marker_pos(), bound)
             };
-            if self.transform != crate::ColorTransform::None && bound.max_val_changed {
-                return Err(CodecError::InvalidData(
-                    "HP transform requires consistent MAXVAL".into(),
-                ));
-            }
             for &index in &spec.components {
                 maxima[index] = bound.max_val;
             }
@@ -1280,7 +1269,7 @@ impl<'a> Decoder<'a> {
                 true,
             )?;
         }
-        self.transform.apply(&mut samples, max_val, true);
+        self.transform.apply(&mut samples, frame.precision, true);
         Ok(SampledImage {
             component_ids: frame.component_ids,
             color_transform: self.transform,

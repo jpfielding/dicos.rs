@@ -36,6 +36,10 @@ fn bag_ct_sample_is_ct() {
         "1.2.840.10008.5.1.4.1.1.2"
     );
     assert_eq!(first_string(&ds, tag::MODALITY), "CT");
+    let exposure = ds.xray_exposure().unwrap();
+    assert_eq!(exposure.time_ms, Some(500));
+    assert_eq!(exposure.current_ma, Some(300));
+    assert_eq!(exposure.exposure_mas, None);
     assert_eq!(
         first_string(&ds, tag::TRANSFER_SYNTAX_UID),
         "1.2.840.10008.1.2.1"
@@ -43,6 +47,12 @@ fn bag_ct_sample_is_ct() {
     assert!(ds.rows().is_some_and(|r| r > 0));
     assert!(ds.columns().is_some_and(|c| c > 0));
     assert!(ds.number_of_frames() >= 1);
+    let plane = ds.image_plane().unwrap().unwrap();
+    assert_eq!(plane.normal(), [0., 0., 1.]);
+    assert!(ds
+        .frame_geometry(0, dicos::GeometrySpace::Patient)
+        .unwrap()
+        .is_none());
 }
 
 #[test]

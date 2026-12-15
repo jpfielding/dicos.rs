@@ -1,34 +1,45 @@
-//! Reversible Color Transform (ITU-T T.800 Annex G).
+//! JPEG 2000 color transforms (ITU-T T.800 Annex G).
 //!
 //! For single-component (grayscale) images this is the identity transform.
-//! Provided for completeness; the DICOS codec uses single-component images.
+
+use crate::dwt::Coefficient;
 
 /// Forward RCT: RGB -> YCbCr (reversible).
 ///
 /// `r`, `g`, `b` are modified in place to become Y, Cb, Cr respectively.
-pub fn forward_rct_in_place(r: &mut [i32], g: &mut [i32], b: &mut [i32]) {
+pub fn forward_rct_in_place<T: Coefficient>(r: &mut [T], g: &mut [T], b: &mut [T]) {
     for i in 0..r.len() {
-        let ri = r[i];
-        let gi = g[i];
-        let bi = b[i];
-        r[i] = (ri + 2 * gi + bi) >> 2; // Y
-        g[i] = bi - gi; // Cb
-        b[i] = ri - gi; // Cr
+        let ri = r[i].into();
+        let gi = g[i].into();
+        let bi = b[i].into();
+        r[i] = T::from_i64((ri + 2 * gi + bi) >> 2); // Y
+        g[i] = T::from_i64(bi - gi); // Cb
+        b[i] = T::from_i64(ri - gi); // Cr
+    }
+}
+
+/// Forward ICT on level-shifted samples, retaining fractions for the 9/7 DWT.
+pub fn forward_ict_in_place(r: &mut [f32], g: &mut [f32], b: &mut [f32]) {
+    for ((r, g), b) in r.iter_mut().zip(g).zip(b) {
+        let (red, green, blue) = (*r, *g, *b);
+        *r = 0.299 * red + 0.587 * green + 0.114 * blue;
+        *g = -0.16875 * red - 0.33125 * green + 0.5 * blue;
+        *b = 0.5 * red - 0.41869 * green - 0.08131 * blue;
     }
 }
 
 /// Inverse RCT: YCbCr -> RGB (reversible).
 ///
 /// `y`, `cb`, `cr` are modified in place to become R, G, B respectively.
-pub fn inverse_rct_in_place(y: &mut [i32], cb: &mut [i32], cr: &mut [i32]) {
+pub fn inverse_rct_in_place<T: Coefficient>(y: &mut [T], cb: &mut [T], cr: &mut [T]) {
     for i in 0..y.len() {
-        let yi = y[i];
-        let cbi = cb[i];
-        let cri = cr[i];
-        let g = yi - ((cbi + cri) >> 2);
-        y[i] = cri + g; // R
-        cb[i] = g; // G
-        cr[i] = cbi + g; // B
+        let yi = y[i].into();
+        let cbi = cb[i].into();
+        let cri = cr[i].into();
+        let g = yi.saturating_sub(cbi.saturating_add(cri) >> 2);
+        y[i] = T::from_i64(cri.saturating_add(g)); // R
+        cb[i] = T::from_i64(g); // G
+        cr[i] = T::from_i64(cbi.saturating_add(g)); // B
     }
 }
 

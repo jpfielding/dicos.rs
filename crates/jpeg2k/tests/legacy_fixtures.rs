@@ -89,3 +89,33 @@ fn legacy_fixtures_rejected_by_standard_only() {
         );
     }
 }
+
+#[test]
+fn legacy_previews() {
+    use jpeg2k::{decode_with_options, DecodeOptions, LegacyPolicy};
+    for (name, w, h, _) in test_images() {
+        let data = std::fs::read(fixture_dir().join(format!("{name}.j2c"))).unwrap();
+        for reduce in 1..=6 {
+            let scale = 1u32 << reduce;
+            for legacy in [LegacyPolicy::Auto, LegacyPolicy::LegacyOnly] {
+                let mut opts = DecodeOptions::default();
+                opts.reduce = reduce;
+                opts.legacy = legacy;
+                let result = decode_with_options(&data, w, h, opts);
+                if w.min(h) <= scale / 2 {
+                    assert!(result.is_err());
+                    continue;
+                }
+                let (samples, width, height) = result.unwrap();
+                assert_eq!((width, height), (w.div_ceil(scale), h.div_ceil(scale)));
+                assert_eq!(samples.len(), (width * height) as usize);
+                if name == "flat-8x8" {
+                    assert!(samples.iter().all(|&v| v == 1234));
+                }
+                if name == "gradient-16x16" && reduce == 1 {
+                    assert_eq!(samples[9], 8205);
+                }
+            }
+        }
+    }
+}

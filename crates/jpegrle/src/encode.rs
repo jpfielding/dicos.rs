@@ -1,7 +1,7 @@
 use std::io::Write;
 
 use crate::error::CodecError;
-use crate::packbits::encode_packbits;
+use crate::packbits::encode_row;
 
 /// DICOM RLE header size in bytes.
 /// 4 bytes for segment count + 15 * 4 bytes for offsets = 64 bytes.
@@ -24,28 +24,153 @@ pub fn encode(
     height: u32,
     w: &mut dyn Write,
 ) -> Result<(), CodecError> {
-    let expected = (width as usize) * (height as usize);
-    if pixels.len() != expected {
+    encode_gray(pixels, width, height, 16, w)
+}
+
+/// Encode 1-, 8- or 16-bit grayscale samples. A binary sample occupies the
+/// low bit of a padded byte before PackBits compression (PS3.5 Annex G).
+pub fn encode_gray(
+    pixels: &[u16],
+    width: u32,
+    height: u32,
+    bits: u16,
+    w: &mut dyn Write,
+) -> Result<(), CodecError> {
+    if !matches!(bits, 1 | 8 | 16) || (bits < 16 && pixels.iter().any(|&p| p >= (1 << bits))) {
+        return Err(CodecError::InvalidData(
+            "invalid grayscale sample precision".into(),
+        ));
+    }
+    encode_planes(
+        pixels,
+        width,
+        height,
+        1,
+        bits.div_ceil(8),
+        |&v, _| u32::from(v),
+        w,
+    )
+}
+
+/// Four byte planes for 32-bit monochrome data.
+pub fn encode_gray32(
+    pixels: &[u32],
+    width: u32,
+    height: u32,
+    w: &mut dyn Write,
+) -> Result<(), CodecError> {
+    encode_planes(pixels, width, height, 1, 4, |&v, _| v, w)
+}
+
+/// Encode row-major RGB triplets as three or six DICOM RLE segments.
+pub fn encode_rgb(
+    pixels: &[[u16; 3]],
+    width: u32,
+    height: u32,
+    bits: u16,
+    w: &mut dyn Write,
+) -> Result<(), CodecError> {
+    if !matches!(bits, 8 | 16) || (bits == 8 && pixels.iter().flatten().any(|&v| v > 255)) {
+        return Err(CodecError::InvalidData(
+            "invalid RGB sample precision".into(),
+        ));
+    }
+    encode_planes(
+        pixels,
+        width,
+        height,
+        3,
+        bits / 8,
+        |p, c| u32::from(p[c]),
+        w,
+    )
+}
+
+/// Encode twelve byte planes, four per RGB component.
+pub fn encode_rgb32(
+    pixels: &[[u32; 3]],
+    width: u32,
+    height: u32,
+    w: &mut dyn Write,
+) -> Result<(), CodecError> {
+    encode_planes(pixels, width, height, 3, 4, |p, c| p[c], w)
+}
+
+/// Encode 1–15 raw byte planes in DICOM RLE segment order (PS3.5 G.2).
+///
+/// Each plane contains one byte per pixel in row-major order. Supply the
+/// most significant byte of the first component first, then its remaining
+/// bytes, then the next component. The caller owns the sample interpretation.
+pub fn encode_byte_planes(
+    planes: &[impl AsRef<[u8]>],
+    width: u32,
+    height: u32,
+    w: &mut dyn Write,
+) -> Result<(), CodecError> {
+    if !(1..=15).contains(&planes.len()) {
+        return Err(CodecError::InvalidData(
+            "expected 1–15 RLE byte planes".into(),
+        ));
+    }
+    let expected = pixel_count(width, height)?;
+    let mut segments = Vec::with_capacity(planes.len());
+    for plane in planes {
+        let plane = plane.as_ref();
+        if plane.len() != expected {
+            return Err(CodecError::DimensionMismatch {
+                expected,
+                actual: plane.len(),
+            });
+        }
+        let mut segment = Vec::new();
+        for row in plane.chunks_exact(width.max(1) as usize) {
+            encode_row(row, &mut segment);
+        }
+        segments.push(segment);
+    }
+    write_segments(segments, w)
+}
+
+fn pixel_count(width: u32, height: u32) -> Result<usize, CodecError> {
+    (width as usize)
+        .checked_mul(height as usize)
+        .ok_or_else(|| CodecError::InvalidData("RLE dimensions overflow".into()))
+}
+
+fn encode_planes<T>(
+    pixels: &[T],
+    width: u32,
+    height: u32,
+    channels: usize,
+    bytes: u16,
+    sample: impl Fn(&T, usize) -> u32,
+    w: &mut dyn Write,
+) -> Result<(), CodecError> {
+    let expected = pixel_count(width, height)?;
+    if expected != pixels.len() || (expected == 0 && channels != 1) {
         return Err(CodecError::DimensionMismatch {
             expected,
             actual: pixels.len(),
         });
     }
-
-    let num_pixels = pixels.len();
-
-    // Split 16-bit pixels into high-byte and low-byte planes
-    let mut high_bytes = Vec::with_capacity(num_pixels);
-    let mut low_bytes = Vec::with_capacity(num_pixels);
-
-    for &pixel in pixels {
-        high_bytes.push((pixel >> 8) as u8);
-        low_bytes.push((pixel & 0xFF) as u8);
+    let mut segments = Vec::with_capacity(channels * usize::from(bytes));
+    let mut row_bytes = Vec::new();
+    for c in 0..channels {
+        for byte in (0..bytes).rev() {
+            let mut segment = Vec::new();
+            // Each row is an independent PackBits stream. Pad only the segment.
+            for row in pixels.chunks_exact(width.max(1) as usize) {
+                row_bytes.clear();
+                row_bytes.extend(row.iter().map(|p| (sample(p, c) >> (byte * 8)) as u8));
+                encode_row(&row_bytes, &mut segment);
+            }
+            segments.push(segment);
+        }
     }
+    write_segments(segments, w)
+}
 
-    // PackBits-compress each byte plane
-    let mut segments = vec![encode_packbits(&high_bytes), encode_packbits(&low_bytes)];
-
+fn write_segments(mut segments: Vec<Vec<u8>>, w: &mut dyn Write) -> Result<(), CodecError> {
     // Pad each segment to even length (DICOM RLE requirement)
     for seg in &mut segments {
         if seg.len() % 2 != 0 {
@@ -59,7 +184,10 @@ pub fn encode(
     let mut current_offset = HEADER_SIZE;
     for (i, seg) in segments.iter().enumerate() {
         offsets[i] = current_offset;
-        current_offset += seg.len() as u32;
+        current_offset = u32::try_from(seg.len())
+            .ok()
+            .and_then(|n| current_offset.checked_add(n))
+            .ok_or_else(|| CodecError::InvalidData("RLE offset overflow".into()))?;
     }
 
     // Write header: segment count
@@ -104,8 +232,8 @@ mod tests {
         let pixels = vec![0x1234u16; 100 * 100];
         let mut buf = Vec::new();
         encode(&pixels, 100, 100, &mut buf).unwrap();
-        // 64-byte header + 2 compressed segments (each ~80 bytes for 10k identical bytes)
-        // plus even-padding. Should be well under 1000 bytes for 20000 raw bytes.
+        // Two bytes per row for each plane, plus the 64-byte header.
+        assert_eq!(buf.len(), 464);
         assert!(
             buf.len() < 1000,
             "uniform image should compress well, got {} bytes",
@@ -136,5 +264,26 @@ mod tests {
         let mut buf = Vec::new();
         let result = encode(&pixels, 2, 2, &mut buf);
         assert!(result.is_err());
+    }
+}
+
+#[cfg(test)]
+mod precision_tests {
+    use super::*;
+    #[test]
+    fn row_boundaries_and_precision() {
+        let mut data = Vec::new();
+        encode_gray(&[1; 6], 3, 2, 1, &mut data).unwrap();
+        assert_eq!(&data[64..], &[254, 1, 254, 1]);
+        assert_eq!(crate::decode(&data, 3, 2).unwrap().0, [1; 6]);
+        data.clear();
+        assert!(encode_gray(&[2], 1, 1, 1, &mut data).is_err());
+        encode_gray(&[1, 245, 255], 3, 1, 8, &mut data).unwrap();
+        assert_eq!(crate::decode(&data, 3, 1).unwrap().0, [1, 245, 255]);
+        data.clear();
+        let values = [0, 0x01020304, 0x80000001, u32::MAX];
+        encode_gray32(&values, 2, 2, &mut data).unwrap();
+        assert_eq!(crate::decode_gray32(&data, 2, 2).unwrap(), values);
+        assert!(crate::decode(&data, 2, 2).is_err());
     }
 }

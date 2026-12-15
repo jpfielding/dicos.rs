@@ -8,11 +8,10 @@ use std::io::{BufWriter, Write};
 use std::path::PathBuf;
 
 use dicos::tag;
-use dicos::transfer::EXPLICIT_VR_LITTLE_ENDIAN;
 use dicos::types::{Dataset, Element, Value};
-use dicos::uid::DICOS_CT_IMAGE_STORAGE;
 use dicos::vr::Vr;
 use dicos::writer;
+use dicos::DicosStorage;
 
 /// This generator's own implementation-class UID (example-local, not a
 /// registered standard identifier).
@@ -351,24 +350,10 @@ fn build_dataset(
 
     let mut ds = Dataset::new();
 
-    // File Meta Information.
-    ds.put_string(
-        tag::MEDIA_STORAGE_SOP_CLASS_UID,
-        Vr::UI,
-        DICOS_CT_IMAGE_STORAGE,
-    );
-    ds.put_string(
-        tag::MEDIA_STORAGE_SOP_INSTANCE_UID,
-        Vr::UI,
-        sop_instance_uid,
-    );
-    ds.put_string(tag::TRANSFER_SYNTAX_UID, Vr::UI, EXPLICIT_VR_LITTLE_ENDIAN);
-    ds.put_string(tag::IMPLEMENTATION_CLASS_UID, Vr::UI, IMPL_CLASS_UID);
+    ds.set_dicos_identity(DicosStorage::Ct, sop_instance_uid, IMPL_CLASS_UID)
+        .expect("valid synthetic identifiers");
     ds.put_string(tag::IMPLEMENTATION_VERSION_NAME, Vr::SH, "DICOSRS_2026A");
 
-    // SOP + study + series.
-    ds.put_string(tag::SOP_CLASS_UID, Vr::UI, DICOS_CT_IMAGE_STORAGE);
-    ds.put_string(tag::SOP_INSTANCE_UID, Vr::UI, sop_instance_uid);
     ds.put_string(tag::MODALITY, Vr::CS, "CT");
     ds.insert(Element::new(
         tag::IMAGE_TYPE,
@@ -436,7 +421,7 @@ fn build_dataset(
     if include_threat_tags {
         let mut roi = Dataset::new();
         roi.put_string(
-            tag::BOUNDING_BOX_TOP_LEFT,
+            tag::legacy::BOUNDING_BOX_TOP_LEFT,
             Vr::DS,
             format!(
                 "{}\\{}\\{}",
@@ -444,25 +429,25 @@ fn build_dataset(
             ),
         );
         roi.put_string(
-            tag::BOUNDING_BOX_BOTTOM_RIGHT,
+            tag::legacy::BOUNDING_BOX_BOTTOM_RIGHT,
             Vr::DS,
             format!(
                 "{}\\{}\\{}",
                 fish_tank.max[0], fish_tank.max[1], fish_tank.max[2]
             ),
         );
-        roi.put_string(tag::POTENTIAL_THREAT_OBJECT_ID, Vr::LO, "OOI-1");
-        roi.put_string(tag::THREAT_CATEGORY_DESCRIPTION, Vr::LO, "Aquarium");
-        roi.put_string(tag::THREAT_CONFIDENCE_SCORE, Vr::DS, "0.97");
-        roi.put_string(tag::OOI_LABEL, Vr::LO, "FISH_TANK");
-        roi.put_string(tag::ALARM_DECISION, Vr::CS, "ALARM");
+        roi.put_string(tag::legacy::POTENTIAL_THREAT_OBJECT_ID, Vr::LO, "OOI-1");
+        roi.put_string(tag::legacy::THREAT_CATEGORY_DESCRIPTION, Vr::LO, "Aquarium");
+        roi.put_string(tag::legacy::THREAT_CONFIDENCE_SCORE, Vr::DS, "0.97");
+        roi.put_string(tag::legacy::OOI_LABEL, Vr::LO, "FISH_TANK");
+        roi.put_string(tag::legacy::ALARM_DECISION, Vr::CS, "ALARM");
 
         ds.insert(Element::new(
-            tag::THREAT_ROI_SEQUENCE,
+            tag::legacy::THREAT_ROI_SEQUENCE,
             Vr::SQ,
             Value::Sequence(vec![roi]),
         ));
-        ds.put_u16(tag::NUMBER_OF_ALARM_OBJECTS, Vr::US, 1);
+        ds.put_u16(tag::legacy::NUMBER_OF_ALARM_OBJECTS, Vr::US, 1);
     }
 
     // Native uncompressed pixel data.

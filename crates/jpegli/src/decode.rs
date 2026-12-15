@@ -9,7 +9,7 @@ use std::io::{self, Cursor, Read};
 use crate::error::CodecError;
 
 use crate::huffman::HuffmanTable;
-use crate::scan;
+use crate::{scan, Component, ScanSpec};
 
 // ---------------------------------------------------------------------------
 // JPEG markers
@@ -20,6 +20,7 @@ const MARKER_EOI: u16 = 0xFFD9;
 const MARKER_SOF3: u16 = 0xFFC3;
 const MARKER_DHT: u16 = 0xFFC4;
 const MARKER_SOS: u16 = 0xFFDA;
+const MARKER_DNL: u16 = 0xFFDC;
 const MARKER_DRI: u16 = 0xFFDD;
 
 /// Hard cap on the number of pixels a single decode will allocate for.
@@ -37,22 +38,13 @@ struct Decoder {
     precision: u8,
     height: u16,
     width: u16,
-    components: u8,
-    comp_info: Vec<ComponentInfo>,
+    ids: Vec<u8>,
+    sampling: Vec<(u8, u8)>,
+    scan: Vec<(usize, usize)>,
     dc_tables: [Option<HuffmanTable>; 4],
     predictor: u8,
     point_transform: u8,
     restart_interval: u16,
-}
-
-#[derive(Clone)]
-struct ComponentInfo {
-    id: u8,
-    #[allow(dead_code)]
-    h_sampling: u8,
-    #[allow(dead_code)]
-    v_sampling: u8,
-    table_index: u8,
 }
 
 impl Decoder {
@@ -61,8 +53,9 @@ impl Decoder {
             precision: 0,
             height: 0,
             width: 0,
-            components: 0,
-            comp_info: Vec::new(),
+            ids: Vec::new(),
+            sampling: Vec::new(),
+            scan: Vec::new(),
             dc_tables: [None, None, None, None],
             predictor: 1,
             point_transform: 0,
@@ -78,13 +71,153 @@ impl Decoder {
 /// Decode a JPEG Lossless compressed bitstream into a 16-bit grayscale pixel buffer.
 ///
 /// The `width` and `height` parameters are used for validation against the
-/// dimensions encoded in the SOF3 frame header. The actual dimensions come
+/// dimensions encoded in SOF3 or DNL. The actual dimensions come
 /// from the JPEG data itself.
 ///
 /// Returns `(pixels, width, height)` where pixels is a row-major `Vec<u16>`.
 pub fn decode(data: &[u8], width: u32, height: u32) -> Result<(Vec<u16>, u32, u32), CodecError> {
+    let mut planes = decode_components(data, width, height, Some(1), false)?.planes;
+    Ok((planes.remove(0).samples, width, height))
+}
+
+/// Like [`decode`], requiring first-order prediction (DICOM Process 14 SV1).
+pub fn decode_sv1(
+    data: &[u8],
+    width: u32,
+    height: u32,
+) -> Result<(Vec<u16>, u32, u32), CodecError> {
+    let mut planes = decode_components(data, width, height, Some(1), true)?.planes;
+    Ok((planes.remove(0).samples, width, height))
+}
+
+/// Decode three components in frame order. Lower-resolution components use
+/// nearest sample replication. Color space conversion is up to the caller.
+pub fn decode_rgb(data: &[u8], width: u32, height: u32) -> Result<Vec<[u16; 3]>, CodecError> {
+    decode_color(data, width, height, false)
+}
+
+/// Like [`decode_rgb`], requiring predictor 1 in every scan (DICOM Process 14 SV1).
+pub fn decode_rgb_sv1(data: &[u8], width: u32, height: u32) -> Result<Vec<[u16; 3]>, CodecError> {
+    decode_color(data, width, height, true)
+}
+
+fn decode_color(
+    data: &[u8],
+    width: u32,
+    height: u32,
+    sv1: bool,
+) -> Result<Vec<[u16; 3]>, CodecError> {
+    let planes = decode_components(data, width, height, Some(3), sv1)?.planes;
+    let (w, h) = (width as usize, height as usize);
+    let mut pixels = vec![[0; 3]; w * h];
+    let max_h = planes.iter().map(|p| p.sampling.0 as usize).max().unwrap();
+    let max_v = planes.iter().map(|p| p.sampling.1 as usize).max().unwrap();
+    for (c, plane) in planes.into_iter().enumerate() {
+        let (sx, sy) = (plane.sampling.0 as usize, plane.sampling.1 as usize);
+        if (sx, sy) == (max_h, max_v) {
+            for (pixel, value) in pixels.iter_mut().zip(plane.samples) {
+                pixel[c] = value;
+            }
+        } else {
+            let stride = (w * sx).div_ceil(max_h);
+            for (y, row) in pixels.chunks_exact_mut(w).enumerate() {
+                let start = ((2 * y + 1) * sy / (2 * max_v)) * stride;
+                for (x, pixel) in row.iter_mut().enumerate() {
+                    pixel[c] = plane.samples[start + (2 * x + 1) * sx / (2 * max_h)];
+                }
+            }
+        }
+    }
+    Ok(pixels)
+}
+
+/// Decode native component planes in SOF3 order, without upsampling.
+pub fn decode_planes(data: &[u8], width: u32, height: u32) -> Result<Vec<Component>, CodecError> {
+    Ok(decode_image(data, width, height)?.planes)
+}
+
+/// Native planes in frame order and their coding settings in scan order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedImage {
+    pub planes: Vec<Component>,
+    pub precision: u8,
+    pub scans: Vec<ScanSpec>,
+}
+
+/// Decode native planes and report the settings used for each scan.
+/// Point transforms are reversed by restoring discarded bits as zeros.
+pub fn decode_image(data: &[u8], width: u32, height: u32) -> Result<DecodedImage, CodecError> {
+    decode_components(data, width, height, None, false)
+}
+
+/// JPEG Lossless DC tables retained across abbreviated streams (T.81 B.4–B.5).
+///
+/// Create one table set per independent sequence. A successful installation
+/// or image decode replaces only the destinations it defines. Failed operations
+/// leave the previous tables intact.
+#[derive(Clone, Debug, Default)]
+pub struct HuffmanTables {
+    pub(crate) dc: [Option<HuffmanTable>; 4],
+}
+
+impl HuffmanTables {
+    /// Install a standalone SOI ... EOI table-specification stream.
+    /// Quantization, AC, comment and application segments are skipped.
+    pub fn install(&mut self, data: &[u8]) -> Result<(), CodecError> {
+        let mut input = data;
+        if read_marker(&mut input)? != MARKER_SOI {
+            return Err(CodecError::InvalidData("missing table stream SOI".into()));
+        }
+        let mut dec = Decoder::new();
+        dec.dc_tables.clone_from(&self.dc);
+        loop {
+            match read_marker(&mut input)? {
+                MARKER_DHT => parse_dht(&mut input, &mut dec)?,
+                0xffdb | 0xffe0..=0xffef | 0xfffe => skip_marker_data(&mut input)?,
+                MARKER_EOI if input.is_empty() => {
+                    self.dc = dec.dc_tables;
+                    return Ok(());
+                }
+                _ => return Err(CodecError::InvalidData("invalid JPEG table stream".into())),
+            }
+        }
+    }
+
+    /// Decode complete or abbreviated image data using the installed tables.
+    /// In-stream DHT definitions apply to this image and subsequent calls.
+    pub fn decode_image(
+        &mut self,
+        data: &[u8],
+        width: u32,
+        height: u32,
+    ) -> Result<DecodedImage, CodecError> {
+        let mut dec = Decoder::new();
+        dec.dc_tables.clone_from(&self.dc);
+        let image = decode_stream(data, width, height, None, false, &mut dec)?;
+        self.dc = dec.dc_tables;
+        Ok(image)
+    }
+}
+
+fn decode_components(
+    data: &[u8],
+    width: u32,
+    height: u32,
+    expected: Option<usize>,
+    sv1: bool,
+) -> Result<DecodedImage, CodecError> {
+    decode_stream(data, width, height, expected, sv1, &mut Decoder::new())
+}
+
+fn decode_stream(
+    data: &[u8],
+    width: u32,
+    height: u32,
+    expected: Option<usize>,
+    sv1: bool,
+    dec: &mut Decoder,
+) -> Result<DecodedImage, CodecError> {
     let mut cursor = Cursor::new(data);
-    let mut dec = Decoder::new();
 
     // Read SOI
     let marker = read_marker(&mut cursor)?;
@@ -94,124 +227,221 @@ pub fn decode(data: &[u8], width: u32, height: u32) -> Result<(Vec<u16>, u32, u3
         )));
     }
 
-    // Parse markers until SOS
+    let mut planes = Vec::new();
+    let mut scans = Vec::new();
+    let mut seen = [false; 256];
+    let mut grids = Vec::new();
     loop {
-        let marker = read_marker(&mut cursor)?;
-        match marker {
-            MARKER_SOF3 => parse_sof3(&mut cursor, &mut dec)?,
-            MARKER_DHT => parse_dht(&mut cursor, &mut dec)?,
-            MARKER_SOS => {
-                parse_sos(&mut cursor, &mut dec)?;
-                break;
-            }
-            MARKER_DRI => parse_dri(&mut cursor, &mut dec)?,
-            MARKER_EOI => {
-                return Err(CodecError::InvalidData(
-                    "unexpected EOI before scan data".into(),
-                ));
-            }
-            m if (0xFFE0..=0xFFEF).contains(&m) => {
-                // APP markers: skip
-                skip_marker_data(&mut cursor)?;
-            }
-            m if (0xFFC0..=0xFFCF).contains(&m) => {
-                return Err(CodecError::Unsupported(format!(
-                    "unsupported SOF marker: 0x{m:04X}"
-                )));
-            }
-            0xFFFE => {
-                // COM marker: skip
-                skip_marker_data(&mut cursor)?;
-            }
-            _ => {
-                // Unknown marker: skip its data
-                skip_marker_data(&mut cursor)?;
+        // Parse markers until SOS
+        loop {
+            let marker = read_marker(&mut cursor)?;
+            match marker {
+                MARKER_SOF3 if dec.precision != 0 => {
+                    return Err(CodecError::InvalidData("duplicate SOF3 marker".into()));
+                }
+                MARKER_SOF3 => parse_sof3(&mut cursor, dec, expected)?,
+                MARKER_DHT => parse_dht(&mut cursor, dec)?,
+                MARKER_SOS => {
+                    dec.scan.clear();
+                    parse_sos(&mut cursor, dec)?;
+                    if sv1 && dec.predictor != 1 {
+                        return Err(CodecError::InvalidData(format!(
+                            "SV1 requires predictor 1, found {} in scan {}",
+                            dec.predictor,
+                            scans.len() + 1
+                        )));
+                    }
+                    for &(channel, _) in &dec.scan {
+                        if std::mem::replace(&mut seen[channel], true) {
+                            return Err(CodecError::InvalidData(
+                                "component repeated across scans".into(),
+                            ));
+                        }
+                    }
+                    break;
+                }
+                MARKER_DNL => return Err(CodecError::InvalidData("misplaced DNL".into())),
+                MARKER_DRI => parse_dri(&mut cursor, dec)?,
+                MARKER_EOI => {
+                    return Err(CodecError::InvalidData(
+                        "unexpected EOI before scan data".into(),
+                    ));
+                }
+                m if (0xFFE0..=0xFFEF).contains(&m) => {
+                    // APP markers: skip
+                    skip_marker_data(&mut cursor)?;
+                }
+                m if (0xFFC0..=0xFFCF).contains(&m) => {
+                    return Err(CodecError::Unsupported(format!(
+                        "unsupported SOF marker: 0x{m:04X}"
+                    )));
+                }
+                0xFFFE => {
+                    // COM marker: skip
+                    skip_marker_data(&mut cursor)?;
+                }
+                _ => {
+                    // Unknown marker: skip its data
+                    skip_marker_data(&mut cursor)?;
+                }
             }
         }
-    }
 
-    // Validate dimensions
-    let jpeg_w = dec.width as u32;
-    let jpeg_h = dec.height as u32;
-    if jpeg_w != width || jpeg_h != height {
-        return Err(CodecError::DimensionMismatch {
-            expected: (width as usize) * (height as usize),
-            actual: (jpeg_w as usize) * (jpeg_h as usize),
+        // T.81 B.2.5 allows DNL to redefine even a nonzero SOF3 height.
+        // Only search the entropy stream if SOF3 cannot validate the caller's
+        // height. Confirm the segment at the decoded scan boundary below.
+        let first_scan = planes.is_empty();
+        let needs_dnl = first_scan && (dec.height == 0 || u32::from(dec.height) != height);
+        if needs_dnl {
+            let entropy = &data[cursor.position() as usize..];
+            if let Some(offset) = entropy
+                .windows(2)
+                .position(|b| b[0] == 0xff && !matches!(b[1], 0x00 | 0xff | 0xd0..=0xd7))
+            {
+                if let Some((lines, _)) = dnl_height(&entropy[offset..])? {
+                    dec.height = lines;
+                }
+            }
+            if dec.height == 0 {
+                return Err(CodecError::InvalidData("missing DNL".into()));
+            }
+        }
+
+        // Validate dimensions
+        let jpeg_w = dec.width as u32;
+        let jpeg_h = dec.height as u32;
+        if jpeg_w != width || jpeg_h != height {
+            return Err(CodecError::DimensionMismatch {
+                expected: (width as usize).saturating_mul(height as usize),
+                actual: (jpeg_w as usize) * (jpeg_h as usize),
+            });
+        }
+
+        if first_scan {
+            grids = scan::grids(width as usize, height as usize, &dec.sampling)?;
+            // Bound native storage and the expanded RGB output separately.
+            let native: u64 = grids.iter().map(|g| g.width as u64 * g.height as u64).sum();
+            let samples = if expected == Some(3) {
+                u64::from(width) * u64::from(height) * 3
+            } else {
+                native
+            };
+            if samples > MAX_PIXELS as u64 {
+                return Err(CodecError::InvalidParameter {
+                    name: "width*height",
+                    value: samples as i64,
+                    allowed: "at most 268435456 decoded samples",
+                });
+            }
+        }
+        let layout = scan::Layout::new(&grids, dec.scan.iter().map(|&(c, _)| c))?;
+        let tables = dec
+            .scan
+            .iter()
+            .map(|&(_, t)| {
+                let ht = dec.dc_tables[t]
+                    .as_ref()
+                    .ok_or_else(|| CodecError::InvalidData("missing Huffman table".into()))?;
+                Ok(ht)
+            })
+            .collect::<Result<Vec<_>, CodecError>>()?;
+
+        let restart_interval = dec.restart_interval as usize;
+        if restart_interval % layout.columns != 0 {
+            return Err(CodecError::InvalidData(format!(
+                "restart interval {restart_interval} is not a multiple of MCU row width {} (H.1.1)",
+                layout.columns
+            )));
+        }
+        scans.push(ScanSpec {
+            components: dec.scan.iter().map(|&(c, _)| c).collect(),
+            predictor: dec.predictor,
+            point_transform: dec.point_transform,
+            restart_interval_rows: (restart_interval / layout.columns) as u16,
         });
-    }
-
-    // Guard against dimensions that would force an unbounded allocation in
-    // `scan::decode_scan` (`vec![0u16; width*height]`), before any such
-    // allocation happens.
-    let num_pixels = (jpeg_w as usize)
-        .checked_mul(jpeg_h as usize)
-        .filter(|&n| n <= MAX_PIXELS)
-        .ok_or(CodecError::InvalidParameter {
-            name: "width*height",
-            value: (jpeg_w as i64).saturating_mul(jpeg_h as i64),
-            allowed: "product <= 268435456 pixels (1<<28)",
+        if first_scan {
+            planes = grids
+                .iter()
+                .enumerate()
+                .map(|(i, g)| Component {
+                    id: dec.ids[i],
+                    sampling: dec.sampling[i],
+                    samples: vec![0; g.width * g.height],
+                })
+                .collect();
+        }
+        let scan_start = cursor.position() as usize;
+        let pending = scan::decode_components(
+            &mut cursor,
+            &mut planes,
+            &tables,
+            &layout,
+            dec.precision,
+            dec.predictor,
+            dec.point_transform,
+            restart_interval,
+        )
+        .map_err(|e| {
+            // A prematurely exhausted entropy stream surfaces as UnexpectedEof; map
+            // it to the dedicated Truncated variant so callers can distinguish
+            // truncation from other malformed-scan errors.
+            if e.kind() == io::ErrorKind::UnexpectedEof {
+                CodecError::Truncated {
+                    offset: scan_start,
+                    context: "entropy scan",
+                }
+            } else {
+                CodecError::InvalidData(format!("scan decode error: {e}"))
+            }
         })?;
 
-    // Get Huffman table
-    let table_idx = if !dec.comp_info.is_empty() {
-        dec.comp_info[0].table_index as usize
-    } else {
-        0
-    };
-    // `.get` (not direct indexing) keeps an out-of-range `table_idx` -- e.g. a
-    // SOF3 component whose Tq nibble is >= 4 -- from panicking.
-    let ht = dec
-        .dc_tables
-        .get(table_idx)
-        .and_then(|t| t.as_ref())
-        .ok_or_else(|| CodecError::InvalidData("missing Huffman table".into()))?;
-
-    // Restart interval (DRI) validation.  T.81 H.1.1: for a non-interleaved
-    // single-component lossless scan 1 MCU = 1 sample, and Ri must be an
-    // integer multiple of the samples-per-row (== width), so restarts fall on
-    // row boundaries only.
-    let restart_interval = dec.restart_interval as usize;
-    if restart_interval != 0 && restart_interval % (jpeg_w as usize) != 0 {
-        return Err(CodecError::InvalidData(format!(
-            "restart interval {restart_interval} is not a multiple of width {jpeg_w} (H.1.1)"
-        )));
-    }
-
-    // Decode the scan data (remaining bytes after SOS header)
-    let remaining = &data[cursor.position() as usize..];
-    let pixels = scan::decode_scan(
-        remaining,
-        ht,
-        jpeg_w as usize,
-        jpeg_h as usize,
-        dec.precision,
-        dec.predictor,
-        dec.point_transform,
-        restart_interval,
-    )
-    .map_err(|e| {
-        // A prematurely exhausted entropy stream surfaces as UnexpectedEof; map
-        // it to the dedicated Truncated variant so callers can distinguish
-        // truncation from other malformed-scan errors.
-        if e.kind() == io::ErrorKind::UnexpectedEof {
-            CodecError::Truncated {
-                offset: cursor.position() as usize,
-                context: "entropy scan",
-            }
-        } else {
-            CodecError::InvalidData(format!("scan decode error: {e}"))
+        // The Huffman reader can consume the next marker while filling its
+        // bit buffer. Give the marker parser the prefix and code together.
+        if pending.is_some() {
+            cursor.set_position(cursor.position() - 2);
         }
-    })?;
-
-    let pixel_count = pixels.len();
-    let expected = num_pixels;
-    if pixel_count != expected {
-        return Err(CodecError::DimensionMismatch {
-            expected,
-            actual: pixel_count,
-        });
+        let tail = &data[cursor.position() as usize..];
+        if let Some((lines, length)) = dnl_height(tail)? {
+            if !first_scan || lines != dec.height {
+                return Err(CodecError::InvalidData(
+                    "inconsistent or misplaced DNL".into(),
+                ));
+            }
+            read_marker(&mut cursor)?;
+            cursor.set_position(cursor.position() + u64::from(length));
+            if dnl_height(&data[cursor.position() as usize..])?.is_some() {
+                return Err(CodecError::InvalidData("duplicate DNL".into()));
+            }
+        } else if needs_dnl {
+            return Err(CodecError::InvalidData(
+                "DNL must end the first scan".into(),
+            ));
+        }
+        if seen[..dec.ids.len()].iter().all(|&v| v) {
+            return Ok(DecodedImage {
+                planes,
+                precision: dec.precision,
+                scans,
+            });
+        }
     }
-    Ok((pixels, jpeg_w, jpeg_h))
+}
+
+fn dnl_height(mut tail: &[u8]) -> Result<Option<(u16, u16)>, CodecError> {
+    if !tail.starts_with(&[0xff]) || read_marker(&mut tail).ok() != Some(MARKER_DNL) {
+        return Ok(None);
+    }
+    // T.81 Table B.10 permits additional bytes after the line count.
+    if let [a, b, hi, lo, ..] = tail {
+        let length = u16::from_be_bytes([*a, *b]);
+        let lines = u16::from_be_bytes([*hi, *lo]);
+        if length >= 4 && lines != 0 && tail.get(usize::from(length)) == Some(&0xff) {
+            return Ok(Some((lines, length)));
+        }
+    }
+    Err(CodecError::InvalidData(
+        "invalid DNL length or height".into(),
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -241,15 +471,21 @@ fn skip_marker_data<R: Read>(r: &mut R) -> Result<(), CodecError> {
     r.read_exact(&mut len_buf)?;
     let length = u16::from_be_bytes(len_buf) as usize;
     if length < 2 {
-        return Ok(());
+        return Err(CodecError::InvalidData("invalid marker length".into()));
     }
-    let skip = length - 2;
-    io::copy(&mut r.take(skip as u64), &mut io::sink())?;
+    let skip = (length - 2) as u64;
+    if io::copy(&mut r.take(skip), &mut io::sink())? != skip {
+        return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
+    }
     Ok(())
 }
 
 /// Parse SOF3 (Start of Frame - Lossless Huffman).
-fn parse_sof3<R: Read>(r: &mut R, dec: &mut Decoder) -> Result<(), CodecError> {
+fn parse_sof3<R: Read>(
+    r: &mut R,
+    dec: &mut Decoder,
+    expected: Option<usize>,
+) -> Result<(), CodecError> {
     let mut len_buf = [0u8; 2];
     r.read_exact(&mut len_buf)?;
     let length = u16::from_be_bytes(len_buf) as usize;
@@ -269,16 +505,14 @@ fn parse_sof3<R: Read>(r: &mut R, dec: &mut Decoder) -> Result<(), CodecError> {
     dec.precision = data[0];
     dec.height = u16::from_be_bytes([data[1], data[2]]);
     dec.width = u16::from_be_bytes([data[3], data[4]]);
-    dec.components = data[5];
+    let components = usize::from(data[5]);
 
-    // T.81 B.2.2: Y (lines) and X (samples/line) must be > 0. A zero dimension
-    // yields an empty image and, with a DRI present, a division by zero in the
-    // restart-interval validation (`restart_interval % width`).
-    if dec.width == 0 || dec.height == 0 {
+    // Only Y may be deferred until the end of the first scan.
+    if dec.width == 0 {
         return Err(CodecError::InvalidParameter {
             name: "dimensions",
             value: 0,
-            allowed: "width > 0 && height > 0",
+            allowed: "width > 0",
         });
     }
 
@@ -293,28 +527,30 @@ fn parse_sof3<R: Read>(r: &mut R, dec: &mut Decoder) -> Result<(), CodecError> {
         });
     }
 
-    // This codec supports single-component (grayscale) frames only.
-    if dec.components != 1 {
+    if let Some(expected) = expected.filter(|&n| n != components) {
         return Err(CodecError::Unsupported(format!(
-            "SOF3 with {} components; only single-component frames are supported",
-            dec.components
+            "expected {expected} SOF3 components, found {}",
+            components
         )));
     }
-
-    dec.comp_info.clear();
-    for i in 0..dec.components as usize {
-        let offset = 6 + i * 3;
-        if offset + 2 >= data.len() {
+    if components == 0 || !dec.ids.is_empty() || data.len() != 6 + 3 * components {
+        return Err(CodecError::InvalidData(
+            "invalid SOF3 component list".into(),
+        ));
+    }
+    for spec in data[6..].chunks_exact(3) {
+        if spec[2] != 0 {
             return Err(CodecError::InvalidData(
-                "SOF3 payload too short for components".into(),
+                "nonzero lossless quantizer selector".into(),
             ));
         }
-        dec.comp_info.push(ComponentInfo {
-            id: data[offset],
-            h_sampling: data[offset + 1] >> 4,
-            v_sampling: data[offset + 1] & 0x0F,
-            table_index: data[offset + 2],
-        });
+        dec.sampling.push((spec[1] >> 4, spec[1] & 15));
+        if dec.ids.contains(&spec[0]) {
+            return Err(CodecError::InvalidData(
+                "duplicate SOF3 component ID".into(),
+            ));
+        }
+        dec.ids.push(spec[0]);
     }
 
     Ok(())
@@ -334,31 +570,14 @@ fn parse_dht<R: Read>(r: &mut R, dec: &mut Decoder) -> Result<(), CodecError> {
 
     let mut offset = 0;
     while offset < data.len() {
-        if offset >= data.len() {
-            break;
-        }
         let table_info = data[offset];
-        let table_class = table_info >> 4; // 0 = DC
+        let table_class = table_info >> 4;
         let table_id = (table_info & 0x0F) as usize;
         offset += 1;
-
-        if table_class != 0 {
-            // Lossless only uses DC tables; skip AC table definition
-            let mut count = 0usize;
-            for i in 0..16 {
-                if offset + i >= data.len() {
-                    break;
-                }
-                count += data[offset + i] as usize;
-            }
-            offset += 16 + count;
-            continue;
-        }
-
-        if table_id >= 4 {
-            return Err(CodecError::InvalidData(format!(
-                "invalid Huffman table ID: {table_id}"
-            )));
+        if table_class > 1 || table_id >= 4 {
+            return Err(CodecError::InvalidData(
+                "invalid Huffman table selector".into(),
+            ));
         }
 
         // Read BITS[1..=16]
@@ -374,11 +593,15 @@ fn parse_dht<R: Read>(r: &mut R, dec: &mut Decoder) -> Result<(), CodecError> {
         offset += 16;
 
         // Read HUFFVAL
-        if offset + total_codes > data.len() {
+        if total_codes > 256 || offset + total_codes > data.len() {
             return Err(CodecError::InvalidData("DHT values truncated".into()));
         }
-        let values = data[offset..offset + total_codes].to_vec();
+        let values = &data[offset..offset + total_codes];
         offset += total_codes;
+        if table_class == 1 {
+            // An AC table can share a DHT segment with a DC table.
+            continue;
+        }
 
         // Reject an oversubscribed (invalid) code assignment before building the
         // table: canonical code generation on such counts overflows the 8-bit
@@ -389,7 +612,7 @@ fn parse_dht<R: Read>(r: &mut R, dec: &mut Decoder) -> Result<(), CodecError> {
             ));
         }
 
-        dec.dc_tables[table_id] = Some(HuffmanTable::from_bits_values(bits, values));
+        dec.dc_tables[table_id] = Some(HuffmanTable::from_bits_values(bits, values.to_vec()));
     }
 
     Ok(())
@@ -412,6 +635,12 @@ fn parse_sos<R: Read>(r: &mut R, dec: &mut Decoder) -> Result<(), CodecError> {
     }
 
     let num_components = data[0] as usize;
+    if num_components == 0 || num_components > dec.ids.len() || data.len() != 4 + 2 * num_components
+    {
+        return Err(CodecError::InvalidData(
+            "invalid JPEG Lossless scan component list".into(),
+        ));
+    }
     let mut offset = 1;
 
     for _ in 0..num_components {
@@ -427,6 +656,11 @@ fn parse_sos<R: Read>(r: &mut R, dec: &mut Decoder) -> Result<(), CodecError> {
         // Td (high nibble) selects the DC Huffman table; it indexes the 4-entry
         // `dc_tables` array, so a value >= 4 is out of range and would panic on
         // lookup (T.81 B.2.3: Td in 0..=3).
+        if table_mapping & 15 != 0 {
+            return Err(CodecError::InvalidData(
+                "nonzero lossless AC selector".into(),
+            ));
+        }
         let dc_selector = (table_mapping >> 4) as usize;
         if dc_selector >= dec.dc_tables.len() {
             return Err(CodecError::InvalidParameter {
@@ -436,13 +670,15 @@ fn parse_sos<R: Read>(r: &mut R, dec: &mut Decoder) -> Result<(), CodecError> {
             });
         }
 
-        // Update table index for the matching component
-        for ci in &mut dec.comp_info {
-            if ci.id == selector {
-                ci.table_index = table_mapping >> 4;
-                break;
-            }
+        let c = dec
+            .ids
+            .iter()
+            .position(|&id| id == selector)
+            .ok_or_else(|| CodecError::InvalidData("unknown scan component".into()))?;
+        if dec.scan.iter().any(|&(id, _)| id == c) {
+            return Err(CodecError::InvalidData("duplicate scan component".into()));
         }
+        dec.scan.push((c, dc_selector));
     }
 
     // Need three more bytes: Ss, Se, Ah|Al (T.81 B.2.3).
@@ -576,6 +812,15 @@ mod tests {
         v.extend_from_slice(&len.to_be_bytes());
         v.extend_from_slice(&payload);
         v
+    }
+
+    #[test]
+    fn duplicate_frame_headers_are_ambiguous() {
+        let mut stream = sof3_stream(12, 1);
+        stream.extend_from_slice(&sof3_stream(8, 1)[2..]);
+        assert!(
+            matches!(decode(&stream, 1, 1), Err(CodecError::InvalidData(msg)) if msg.contains("duplicate SOF3"))
+        );
     }
 
     /// Build a SOI + valid-SOF3 (P=8, 1 comp) + SOS stream with the given
@@ -756,10 +1001,8 @@ mod tests {
         ));
     }
 
-    /// Zero width or height in SOF3 must be rejected (T.81 B.2.2). A DRI in the
-    /// same stream must not trigger a division by zero in restart validation.
     #[test]
-    fn reject_zero_dimensions() {
+    fn reject_zero_width_or_missing_dnl() {
         // Build SOI + SOF3 with explicit width/height.
         let sof3 = |w: u16, h: u16| {
             let mut v = vec![0xFF, 0xD8];
@@ -774,18 +1017,8 @@ mod tests {
             v
         };
 
-        for (w, h) in [(0u16, 4u16), (4, 0)] {
-            assert!(
-                matches!(
-                    decode(&sof3(w, h), w as u32, h as u32),
-                    Err(CodecError::InvalidParameter {
-                        name: "dimensions",
-                        ..
-                    })
-                ),
-                "expected zero-dimension rejection for {w}x{h}"
-            );
-        }
+        assert!(decode(&sof3(0, 4), 0, 4).is_err());
+        assert!(decode(&sof3(4, 0), 4, 0).is_err());
 
         // DRI + zero-width SOF3: must error (no div-by-zero), not panic.
         let mut with_dri = vec![0xFF, 0xD8];
@@ -818,6 +1051,10 @@ mod tests {
                         point_transform: pt,
                         restart_interval_rows: 0,
                         precision,
+                        separate_scans: false,
+                        scans: Vec::new(),
+                        optimize_huffman: false,
+                        defer_height: false,
                     };
 
                     let mut buf = Vec::new();
@@ -935,6 +1172,10 @@ mod tests {
             point_transform: pt,
             restart_interval_rows: rows,
             precision,
+            separate_scans: false,
+            scans: Vec::new(),
+            optimize_huffman: false,
+            defer_height: false,
         }
     }
 

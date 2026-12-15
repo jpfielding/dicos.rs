@@ -19,5 +19,12 @@ fuzz_target!(|data: &[u8]| {
     }
     let width = clamp_dim([data[0], data[1]]);
     let height = clamp_dim([data[2], data[3]]);
-    let _ = jpegrle::decode(&data[4..], width, height);
+    let frame = &data[4..];
+    let _ = jpegrle::decode_byte_planes(frame, width, height);
+    let _ = jpegrle::decode(frame, width, height);
+    let _ = jpegrle::decode_gray(frame, width, height, 1);
+    let _ = jpegrle::decode_gray32(frame, width, height);
+    let _ = jpegrle::decode_rgb(frame, width, height, 8);
+    let _ = jpegrle::decode_rgb(frame, width, height, 16);
+    let _ = jpegrle::decode_rgb32(frame, width, height);
 });

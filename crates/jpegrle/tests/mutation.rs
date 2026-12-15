@@ -67,3 +67,31 @@ fn bit_flips_never_panic() {
         }
     }
 }
+
+#[test]
+fn invalid_header_runs_and_padding() {
+    let mut data = Vec::new();
+    jpegrle::encode_gray(&[1, 0, 1, 0], 2, 2, 1, &mut data).unwrap();
+    assert_eq!(jpegrle::decode_gray(&data, 2, 2, 1).unwrap(), [1, 0, 1, 0]);
+    assert!(jpegrle::decode_gray(&data, 2, 2, 16).is_err());
+    for i in [4, 8, 63] {
+        let mut bad = data.clone();
+        bad[i] ^= 1;
+        assert!(decode(&bad, 2, 2).is_err());
+    }
+    data.truncate(64);
+    for body in [
+        &[0xfd, 1][..],
+        &[3, 1, 0, 1, 0, 0],
+        &[0xff, 1, 0xff, 1, 0, 0],
+        &[0xff, 1, 0xff, 1, 0],
+    ] {
+        data.truncate(64);
+        data.extend_from_slice(body);
+        assert!(decode(&data, 2, 2).is_err());
+    }
+    data.truncate(64);
+    data.extend_from_slice(&[0xff, 2, 0xff, 0]);
+    assert!(jpegrle::decode_gray(&data, 2, 2, 1).is_err());
+    assert_eq!(jpegrle::decode_gray(&data, 2, 2, 8).unwrap(), [2, 2, 0, 0]);
+}

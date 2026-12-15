@@ -1,24 +1,8 @@
 //! Resolution / band / precinct / code-block geometry (ITU-T T.800 B.5–B.7).
 //!
-//! Everything here is expressed in *tile-component* space. This crate pins all
-//! grid origins at zero (the codestream layer rejects non-zero
-//! `XOsiz`/`YOsiz`/`XTOsiz`/`YTOsiz` with `Unsupported`), so the tile-component
-//! coordinates equal the image coordinates and every rectangle used below is
-//! anchored at `(0, 0)`. The math is nonetheless written in the general,
-//! spec-shaped ceil-division form so it reads against T.800 directly.
-//!
-//! Layout note (verified against `dwt.rs`): the conformant multi-level DWT
-//! (`forward_multi_level_conformant`) transforms, at each level, the LL region
-//! left by the previous level, in place, at the full tile stride. A single 2-D
-//! transform of a `W×H` region deinterleaves into
-//!   * LL at `(0, 0)`             size `⌈W/2⌉ × ⌈H/2⌉`
-//!   * HL at `(⌈W/2⌉, 0)`         (horizontal detail)
-//!   * LH at `(0, ⌈H/2⌉)`         (vertical detail)
-//!   * HH at `(⌈W/2⌉, ⌈H/2⌉)`     (diagonal detail)
-//!
-//! So at decomposition level `n` the region size is `⌈w/2ⁿ⁻¹⌉ × ⌈h/2ⁿ⁻¹⌉` and
-//! `LLₙ` (size `⌈w/2ⁿ⌉ × ⌈h/2ⁿ⌉`) sits at its top-left. [`MallatPlacement`]
-//! records where each band lands in that packed tile buffer.
+//! Resolution and subband bounds are absolute. Code-block rectangles and
+//! Mallat placements are relative to their band and tile respectively.
+//! Rounding both ends independently preserves the wavelet phase of each tile.
 
 // BandKind is exactly the four DWT sub-bands already modelled by
 // `markers::Subband` (LL/HL/LH/HH), so we reuse that type rather than defining a
@@ -26,7 +10,7 @@
 pub use crate::markers::Subband as BandKind;
 
 // PPx = PPy default precinct exponent (T.800 A.6.1 default: 2^15 precincts).
-const PP_DEFAULT: u32 = 15;
+const PP_DEFAULT: u8 = 0xff;
 
 // ---------------------------------------------------------------------------
 // Rect
@@ -42,6 +26,42 @@ pub struct Rect {
 }
 
 impl Rect {
+    pub fn origin(w: u32, h: u32) -> Self {
+        Self {
+            x0: 0,
+            y0: 0,
+            x1: w,
+            y1: h,
+        }
+    }
+    /// T.800 B.2 and B.3: round each absolute endpoint independently.
+    pub fn sampled(self, step: (u8, u8)) -> Self {
+        let (dx, dy) = (u32::from(step.0), u32::from(step.1));
+        Self {
+            x0: self.x0.div_ceil(dx),
+            x1: self.x1.div_ceil(dx),
+            y0: self.y0.div_ceil(dy),
+            y1: self.y1.div_ceil(dy),
+        }
+    }
+
+    pub fn reduced(self, shift: u32) -> Self {
+        Self {
+            x0: ceil_shift(self.x0, shift),
+            y0: ceil_shift(self.y0, shift),
+            x1: ceil_shift(self.x1, shift),
+            y1: ceil_shift(self.y1, shift),
+        }
+    }
+    pub fn intersect(self, other: Self) -> Self {
+        Self {
+            x0: self.x0.max(other.x0),
+            y0: self.y0.max(other.y0),
+            x1: self.x1.min(other.x1),
+            y1: self.y1.min(other.y1),
+        }
+    }
+
     /// Width `x1 - x0` (saturating; an inverted rect reads as empty).
     pub fn width(&self) -> u32 {
         self.x1.saturating_sub(self.x0)
@@ -85,15 +105,13 @@ pub struct MallatPlacement {
 pub struct CodeBlockGeom {
     /// Clipped code-block rectangle in band-native space.
     pub rect: Rect,
-    /// Index of the owning precinct (0 for the single-precinct default).
-    pub precinct_idx: usize,
 }
 
 /// One DWT sub-band of a resolution level.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Band {
     pub kind: BandKind,
-    /// Band-native rectangle, anchored at `(0, 0)`.
+    /// Absolute subband rectangle.
     pub rect: Rect,
     /// Log2 nominal gain: 0 (LL), 1 (HL), 1 (LH), 2 (HH). (T.800 E.1 / Table F.3)
     pub gain_log2: u8,
@@ -107,28 +125,17 @@ pub struct Band {
     pub cb_grid_h: u32,
 }
 
-/// A resolution level `r` (`0..=NL`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Resolution {
-    /// Resolution index (`0` = coarsest LL, `NL` = full tile).
+/// A resolution's precinct grid. Materialize blocks only for active packets.
+pub struct PrecinctGrid {
     pub r: u8,
-    /// Resolution rectangle, anchored at `(0, 0)`.
-    pub rect: Rect,
-    /// Sub-bands: `[LL_NL]` at `r == 0`, else `[HL, LH, HH]`.
-    pub bands: Vec<Band>,
-    pub num_precincts_w: u32,
-    pub num_precincts_h: u32,
+    rect: Rect,
+    columns: u32,
+    pub count: u32,
+    px: u32,
+    py: u32,
+    xcb: u32,
+    ycb: u32,
 }
-
-/// Full geometry of one tile-component: one entry per resolution `0..=NL`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TileGeometry {
-    pub resolutions: Vec<Resolution>,
-}
-
-// ---------------------------------------------------------------------------
-// ceil-division helpers
-// ---------------------------------------------------------------------------
 
 /// `⌈v / 2^k⌉` for unsigned `v` (widening to avoid `1 << 32` overflow).
 fn ceil_shift(v: u32, k: u32) -> u32 {
@@ -139,52 +146,6 @@ fn ceil_shift(v: u32, k: u32) -> u32 {
     (((v as u64) + d - 1) >> k) as u32
 }
 
-/// `⌈a / b⌉` for `b > 0`, valid for negative `a` (T.800 uses `⌈·⌉` throughout,
-/// and the HL/HH band offsets make the numerator go negative for tiny tiles).
-fn ceil_div_i64(a: i64, b: i64) -> i64 {
-    debug_assert!(b > 0);
-    let q = a / b;
-    let r = a % b;
-    if r > 0 {
-        q + 1
-    } else {
-        q
-    }
-}
-
-/// Sub-band rectangle per T.800 Eq. B-15, in tile-component coordinates.
-///
-/// `nb` is the sub-band decomposition level; `xob`/`yob` are the sub-band
-/// partition offsets (0 or 1): LL=(0,0), HL=(1,0), LH=(0,1), HH=(1,1).
-fn subband_rect_b15(
-    tcx0: i64,
-    tcy0: i64,
-    tcx1: i64,
-    tcy1: i64,
-    nb: u32,
-    xob: i64,
-    yob: i64,
-) -> Rect {
-    let d = 1i64 << nb;
-    // 2^(nb-1) is only referenced when the offset is 1, and HL/HH (offset 1)
-    // always have nb >= 1, so the shift never underflows.
-    let half = if nb > 0 { 1i64 << (nb - 1) } else { 0 };
-    let off_x = xob * half;
-    let off_y = yob * half;
-
-    let bx0 = ceil_div_i64(tcx0 - off_x, d);
-    let bx1 = ceil_div_i64(tcx1 - off_x, d);
-    let by0 = ceil_div_i64(tcy0 - off_y, d);
-    let by1 = ceil_div_i64(tcy1 - off_y, d);
-
-    Rect {
-        x0: bx0.max(0) as u32,
-        y0: by0.max(0) as u32,
-        x1: bx1.max(0) as u32,
-        y1: by1.max(0) as u32,
-    }
-}
-
 fn gain_log2(kind: BandKind) -> u8 {
     match kind {
         BandKind::LL => 0,
@@ -193,29 +154,9 @@ fn gain_log2(kind: BandKind) -> u8 {
     }
 }
 
-fn xob_yob(kind: BandKind) -> (i64, i64) {
-    match kind {
-        BandKind::LL => (0, 0),
-        BandKind::HL => (1, 0),
-        BandKind::LH => (0, 1),
-        BandKind::HH => (1, 1),
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Code-block partition (T.800 B.7)
-// ---------------------------------------------------------------------------
-
 /// Partition a band into code-blocks on the `2^xcb_eff × 2^ycb_eff` grid
-/// anchored at the band origin. Returns `(blocks, grid_w, grid_h)`.
-fn build_code_blocks(
-    band: &Rect,
-    xcb_eff: u32,
-    ycb_eff: u32,
-    ppx_band: u32,
-    ppy_band: u32,
-    num_precincts_w: u32,
-) -> (Vec<CodeBlockGeom>, u32, u32) {
+/// anchored at the global subband origin. Returns `(blocks, grid_w, grid_h)`.
+fn build_code_blocks(band: &Rect, xcb_eff: u32, ycb_eff: u32) -> (Vec<CodeBlockGeom>, u32, u32) {
     let w = band.width();
     let h = band.height();
     if w == 0 || h == 0 {
@@ -224,19 +165,19 @@ fn build_code_blocks(
 
     let cbw = 1u32 << xcb_eff;
     let cbh = 1u32 << ycb_eff;
-    let grid_w = ceil_shift(w, xcb_eff);
-    let grid_h = ceil_shift(h, ycb_eff);
+    let dx = band.x0 % cbw;
+    let dy = band.y0 % cbh;
+    let grid_w = ceil_shift(w + dx, xcb_eff);
+    let grid_h = ceil_shift(h + dy, ycb_eff);
 
     let mut cbs = Vec::with_capacity((grid_w as usize) * (grid_h as usize));
     for row in 0..grid_h {
-        let by0 = row * cbh;
-        let by1 = ((row + 1) * cbh).min(h);
-        let prow = by0 >> ppy_band;
+        let by0 = (row * cbh).saturating_sub(dy);
+        let by1 = ((row + 1) * cbh - dy).min(h);
+
         for col in 0..grid_w {
-            let bx0 = col * cbw;
-            let bx1 = ((col + 1) * cbw).min(w);
-            let pcol = bx0 >> ppx_band;
-            let precinct_idx = (prow * num_precincts_w + pcol) as usize;
+            let bx0 = (col * cbw).saturating_sub(dx);
+            let bx1 = ((col + 1) * cbw - dx).min(w);
             cbs.push(CodeBlockGeom {
                 rect: Rect {
                     x0: bx0,
@@ -244,168 +185,166 @@ fn build_code_blocks(
                     x1: bx1,
                     y1: by1,
                 },
-                precinct_idx,
             });
         }
     }
     (cbs, grid_w, grid_h)
 }
 
-/// Assemble one band: B-15 rect, gain, Mallat placement, code-blocks.
-#[allow(clippy::too_many_arguments)]
-fn build_band(
-    kind: BandKind,
-    tile_w: u32,
-    tile_h: u32,
-    nb: u32,
-    placement: MallatPlacement,
-    xcb_eff: u32,
-    ycb_eff: u32,
-    ppx_band: u32,
-    ppy_band: u32,
-    num_precincts_w: u32,
-) -> Band {
-    let (xob, yob) = xob_yob(kind);
-    let rect = subband_rect_b15(0, 0, tile_w as i64, tile_h as i64, nb, xob, yob);
-    let (cbs, cb_grid_w, cb_grid_h) =
-        build_code_blocks(&rect, xcb_eff, ycb_eff, ppx_band, ppy_band, num_precincts_w);
-    Band {
-        kind,
-        rect,
-        gain_log2: gain_log2(kind),
-        placement,
-        cbs,
-        cb_grid_w,
-        cb_grid_h,
+pub fn tile_geometry(tile: Rect, cod: &crate::markers::CodMarker) -> Vec<PrecinctGrid> {
+    (0..=cod.decomp_levels)
+        .map(|r| {
+            let rect = tile.reduced(u32::from(cod.decomp_levels - r));
+            let packed = cod
+                .precinct_sizes
+                .get(r as usize)
+                .copied()
+                .unwrap_or(PP_DEFAULT);
+            let px = u32::from(packed & 15);
+            let py = u32::from(packed >> 4);
+            let columns = ceil_shift(rect.x1, px) - (rect.x0 >> px);
+            let rows = ceil_shift(rect.y1, py) - (rect.y0 >> py);
+            // Each nonempty precinct covers at least one sample of this resolution.
+            let count = if rect.is_empty() { 0 } else { columns * rows };
+            let detail = u32::from(r != 0);
+            PrecinctGrid {
+                r,
+                rect,
+                columns,
+                count,
+                px,
+                py,
+                xcb: u32::from(cod.cb_width_exp + 2).min(px - detail),
+                ycb: u32::from(cod.cb_height_exp + 2).min(py - detail),
+            }
+        })
+        .collect()
+}
+
+impl PrecinctGrid {
+    /// A partially clipped precinct starts at the tile origin. A first
+    /// precinct aligned after subsampling starts at its own grid position.
+    pub fn position(&self, index: u32, levels: u8, tile: Rect, step: (u8, u8)) -> (u64, u64) {
+        let scale = levels - self.r;
+        let axis = |i: u32, base: u32, exp: u32, start: u32, spacing: u8| {
+            if i == 0 && base % (1 << exp) != 0 {
+                u64::from(start)
+            } else {
+                (u64::from(((base >> exp) + i) << exp) << scale) * u64::from(spacing)
+            }
+        };
+        (
+            axis(index / self.columns, self.rect.y0, self.py, tile.y0, step.1),
+            axis(index % self.columns, self.rect.x0, self.px, tile.x0, step.0),
+        )
+    }
+
+    /// Clip in resolution coordinates before splitting into low and high bands.
+    /// Low samples have even coordinates, high samples have odd coordinates.
+    fn placements(
+        &self,
+        index: u32,
+    ) -> impl Iterator<Item = (BandKind, Rect, MallatPlacement)> + '_ {
+        let left = ((self.rect.x0 >> self.px) + index % self.columns) << self.px;
+        let top = ((self.rect.y0 >> self.py) + index / self.columns) << self.py;
+        let region = Rect {
+            x0: left.max(self.rect.x0),
+            y0: top.max(self.rect.y0),
+            x1: left.saturating_add(1 << self.px).min(self.rect.x1),
+            y1: top.saturating_add(1 << self.py).min(self.rect.y1),
+        };
+        let kinds: &[_] = if self.r == 0 {
+            &[BandKind::LL]
+        } else {
+            &[BandKind::HL, BandKind::LH, BandKind::HH]
+        };
+        kinds.iter().map(move |&kind| {
+            let axis = |start: u32, end: u32, a: u32, b: u32, high: bool| {
+                if self.r == 0 {
+                    return (a, b, a - start);
+                }
+                let split = |v: u32| if high { v / 2 } else { v.div_ceil(2) };
+                let low = if high {
+                    end.div_ceil(2) - start.div_ceil(2)
+                } else {
+                    0
+                };
+                (split(a), split(b), low + (split(a) - split(start)))
+            };
+            let (x0, x1, x_off) = axis(
+                self.rect.x0,
+                self.rect.x1,
+                region.x0,
+                region.x1,
+                matches!(kind, BandKind::HL | BandKind::HH),
+            );
+            let (y0, y1, y_off) = axis(
+                self.rect.y0,
+                self.rect.y1,
+                region.y0,
+                region.y1,
+                matches!(kind, BandKind::LH | BandKind::HH),
+            );
+            let rect = Rect { x0, x1, y0, y1 };
+            (kind, rect, MallatPlacement { x_off, y_off })
+        })
+    }
+
+    /// Test the synthesis mask without constructing code-block grids.
+    pub fn contributes(&self, index: u32, mask: &[bool], stride: usize) -> bool {
+        self.placements(index).any(|(_, rect, pos)| {
+            (0..rect.height() as usize).any(|y| {
+                let start = (y + pos.y_off as usize) * stride + pos.x_off as usize;
+                mask[start..start + rect.width() as usize].contains(&true)
+            })
+        })
+    }
+
+    pub fn bands(&self, index: u32) -> Vec<Band> {
+        self.placements(index)
+            .map(|(kind, rect, placement)| {
+                let (cbs, cb_grid_w, cb_grid_h) = build_code_blocks(&rect, self.xcb, self.ycb);
+                Band {
+                    kind,
+                    rect,
+                    gain_log2: gain_log2(kind),
+                    placement,
+                    cbs,
+                    cb_grid_w,
+                    cb_grid_h,
+                }
+            })
+            .collect()
     }
 }
 
-// ---------------------------------------------------------------------------
-// Public entry point
-// ---------------------------------------------------------------------------
-
-/// Build the full resolution / band / precinct / code-block geometry for one
-/// tile-component of size `tile_w × tile_h` decomposed `num_levels` times.
-///
-/// `xcb`/`ycb` are the code-block width/height exponents (block size
-/// `2^xcb × 2^ycb`). Grid origins are pinned at zero.
-pub fn build_geometry(tile_w: u32, tile_h: u32, num_levels: u8, xcb: u8, ycb: u8) -> TileGeometry {
-    let nl = num_levels as u32;
-    let mut resolutions = Vec::with_capacity(num_levels as usize + 1);
-
-    for r in 0..=num_levels {
-        let ru = r as u32;
-        // Resolution rect = ⌈tile / 2^(NL-r)⌉ (T.800 B.5 with zero origin).
-        let shift = nl - ru;
-        let res_w = ceil_shift(tile_w, shift);
-        let res_h = ceil_shift(tile_h, shift);
-        let rect = Rect {
-            x0: 0,
-            y0: 0,
-            x1: res_w,
-            y1: res_h,
-        };
-
-        // Precincts over the resolution rect (B.6). Empty resolution → 0.
-        let (num_precincts_w, num_precincts_h) = if res_w == 0 || res_h == 0 {
-            (0, 0)
-        } else {
-            (ceil_shift(res_w, PP_DEFAULT), ceil_shift(res_h, PP_DEFAULT))
-        };
-
-        // Effective code-block / precinct exponents (B.7): capped by the
-        // precinct exponent, which is reduced by one at resolutions r >= 1.
-        let (ppx_band, ppy_band) = if r == 0 {
-            (PP_DEFAULT, PP_DEFAULT)
-        } else {
-            (PP_DEFAULT - 1, PP_DEFAULT - 1)
-        };
-        let xcb_eff = (xcb as u32).min(ppx_band);
-        let ycb_eff = (ycb as u32).min(ppy_band);
-
-        let bands = if r == 0 {
-            // Resolution 0 carries the single LL_NL sub-band.
-            vec![build_band(
-                BandKind::LL,
-                tile_w,
-                tile_h,
-                nl, // LL at the coarsest decomposition level
-                MallatPlacement { x_off: 0, y_off: 0 },
-                xcb_eff,
-                ycb_eff,
-                ppx_band,
-                ppy_band,
-                num_precincts_w,
-            )]
-        } else {
-            // Detail bands from decomposition level n = NL - r + 1.
-            let n = nl - ru + 1;
-            // LLₙ size = previous resolution rect = ⌈tile / 2^n⌉; the packed
-            // region containing these three bands is ⌈tile / 2^(n-1)⌉.
-            let ll_w = ceil_shift(tile_w, n);
-            let ll_h = ceil_shift(tile_h, n);
-            vec![
-                build_band(
-                    BandKind::HL,
-                    tile_w,
-                    tile_h,
-                    n,
-                    MallatPlacement {
-                        x_off: ll_w,
-                        y_off: 0,
-                    },
-                    xcb_eff,
-                    ycb_eff,
-                    ppx_band,
-                    ppy_band,
-                    num_precincts_w,
-                ),
-                build_band(
-                    BandKind::LH,
-                    tile_w,
-                    tile_h,
-                    n,
-                    MallatPlacement {
-                        x_off: 0,
-                        y_off: ll_h,
-                    },
-                    xcb_eff,
-                    ycb_eff,
-                    ppx_band,
-                    ppy_band,
-                    num_precincts_w,
-                ),
-                build_band(
-                    BandKind::HH,
-                    tile_w,
-                    tile_h,
-                    n,
-                    MallatPlacement {
-                        x_off: ll_w,
-                        y_off: ll_h,
-                    },
-                    xcb_eff,
-                    ycb_eff,
-                    ppx_band,
-                    ppy_band,
-                    num_precincts_w,
-                ),
-            ]
-        };
-
-        resolutions.push(Resolution {
-            r,
-            rect,
-            bands,
-            num_precincts_w,
-            num_precincts_h,
-        });
-    }
-
+#[cfg(test)]
+pub struct Resolution {
+    pub r: u8,
+    pub rect: Rect,
+    pub bands: Vec<Band>,
+}
+#[cfg(test)]
+pub struct TileGeometry {
+    pub resolutions: Vec<Resolution>,
+}
+#[cfg(test)]
+pub fn build_geometry(w: u32, h: u32, levels: u8, xcb: u8, ycb: u8) -> TileGeometry {
+    let cod = crate::markers::build_cod(levels, xcb, ycb);
+    let resolutions = tile_geometry(Rect::origin(w, h), &cod)
+        .into_iter()
+        .map(|grid| {
+            assert_eq!(grid.count, 1);
+            Resolution {
+                r: grid.r,
+                rect: grid.rect,
+                bands: grid.bands(0),
+            }
+        })
+        .collect();
     TileGeometry { resolutions }
 }
 
-// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
@@ -445,8 +384,8 @@ mod tests {
 
         // For each r>=1 the three detail bands. With square power-of-two-ish
         // dims, HL/LH/HH all equal the previous resolution rect dims.
-        for r in 1..=5usize {
-            let res = &g.resolutions[r];
+        assert_eq!(g.resolutions.len(), 6);
+        for (r, res) in g.resolutions.iter().enumerate().skip(1) {
             let prev = ceil_shift(64, (5 - r) as u32 + 1); // = ⌈64/2^(NL-r+1)⌉
             let region = ceil_shift(64, (5 - r) as u32); // = res dim
             let detail = region - prev;
@@ -673,15 +612,31 @@ mod tests {
     }
 
     #[test]
-    fn precincts_single_for_realistic_tiles() {
-        let g = build_geometry(200, 200, 4, 6, 6);
-        for res in &g.resolutions {
-            assert_eq!((res.num_precincts_w, res.num_precincts_h), (1, 1));
-            for b in &res.bands {
-                for cb in &b.cbs {
-                    assert_eq!(cb.precinct_idx, 0);
+    fn precincts_cover_clipped_odd_tile_once() {
+        let mut cod = crate::markers::build_cod(3, 4, 4);
+        cod.precinct_sizes = vec![0x11, 0x32, 0x23, 0x44];
+        let tile = Rect {
+            x0: 13,
+            y0: 7,
+            x1: 84,
+            y1: 60,
+        };
+        let mut hits = vec![0; tile.area() as usize];
+        for grid in tile_geometry(tile, &cod) {
+            for p in 0..grid.count {
+                for b in grid.bands(p) {
+                    for cb in b.cbs {
+                        for y in cb.rect.y0..cb.rect.y1 {
+                            for x in cb.rect.x0..cb.rect.x1 {
+                                let i =
+                                    (y + b.placement.y_off) * tile.width() + x + b.placement.x_off;
+                                hits[i as usize] += 1;
+                            }
+                        }
+                    }
                 }
             }
         }
+        assert!(hits.iter().all(|&n| n == 1));
     }
 }

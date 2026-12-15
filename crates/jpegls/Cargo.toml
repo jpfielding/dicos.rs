@@ -1,6 +1,6 @@
 [package]
 name = "pure_jpegls"
-description = "Pure-Rust JPEG-LS lossless codec (ISO/IEC 14495-1 / ITU-T T.87)"
+description = "Pure Rust JPEG-LS lossless and near-lossless codec (ITU-T T.87 and T.870)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

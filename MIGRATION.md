@@ -1,4 +1,17 @@
-# Migration Guide: dicos.rs 1.x → 2.0
+# Migration guide
+
+## Upgrading from 2.x to 3.0
+
+Update all five workspace dependencies together if you depend on the codecs
+directly. The base library requires Rust 1.85. Use Rust 1.88 for `jpeg-xl`,
+`all-codecs` or `cli`, and Rust 1.94 for `jpeg-xl-encode`. Check any code
+that matches public enums exhaustively or initializes options by field.
+Review [group 4010 corrections](#group-4010-dictionary-corrections) before
+reading historical archives. See [codec limits](CODECS.md) for the
+difference between standalone codecs, dataset APIs and the viewer.
+
+## Upgrading from 1.x to 2.0
+
 
 This document tracks the breaking API changes across the 2.0 release. All five
 workspace crates move to **2.0.0** together (single coordinated publish).
@@ -7,6 +20,68 @@ The headline of 2.0 is **honest standards conformance**: the 1.0.0 codecs
 overstated what they emitted. 2.0 makes the codec output conformant within an
 explicit, documented scope and rejects everything legal-but-unsupported loudly.
 Files written by 1.0.0 remain decodable (see the jpeg2k / jpegls rows below).
+
+## Group 4010 dictionary corrections
+
+The public constants below now use the
+[PS3.6 data dictionary](https://dicom.nema.org/medical/dicom/current/output/chtml/part06/chapter_6.html).
+For archives written with the old layout, qualify the old constant with
+`dicos::tag::legacy`. Some historical addresses coincide with other registered
+fields. Determine the layout from the producer before converting an archive.
+The reader and writer preserve the numeric tags in existing files.
+
+Use `Dataset::validate_dicos_attributes()` to find incompatible value
+representations and counts, including inside sequence items. For example,
+the historical `ALARM_DECISION` string at `(4010,100A)` conflicts with the
+registered `ROUTE_SEGMENT_SEQUENCE`. The check cannot distinguish two meanings
+that share the same address, representation and multiplicity. It never rewrites
+a dataset.
+
+| Constant | Historical address | Registered address | VR |
+|---|---|---|---|
+| `OOI_TYPE` | (4010,1012) | (4010,1042) | CS |
+| `OOI_SIZE` | (4010,1024) | (4010,1043) | FL |
+| `PTO_REPRESENTATION_SEQUENCE` | (4010,1011) | (4010,1037) | SQ |
+| `POTENTIAL_THREAT_OBJECT_ID` | (4010,1006) | (4010,1010) | US |
+| `THREAT_CATEGORY_DESCRIPTION` | (4010,1028) | (4010,1013) | LT |
+| `ATD_ASSESSMENT_PROBABILITY` | (4010,1017) | (4010,1016) | FL |
+| `ATD_ASSESSMENT_SEQUENCE` | (4010,1015) | (4010,1038) | SQ |
+| `ALARM_DECISION` | (4010,100A) | (4010,1031) | CS |
+| `NUMBER_OF_ALARM_OBJECTS` | (4010,1014) | (4010,1034) | US |
+| `OOI_OWNER_TYPE` | (4010,1018) | (4010,1009) | CS |
+| `ROUTE_SEGMENT_SEQUENCE` | (4010,1007) | (4010,100A) | SQ |
+
+## X-ray measurement units
+
+Two deprecated aliases retain their historical numeric addresses. Replace
+them according to the units and representation actually stored in the file.
+The [PS3.6 dictionary](https://dicom.nema.org/medical/dicom/current/output/chtml/part06/chapter_6.html)
+assigns distinct addresses to the classic and enhanced measurements.
+
+| Deprecated alias | Same address | Classic milli-units (IS) | Enhanced milli-units (FD) |
+|---|---|---|---|
+| `XRAY_TUBE_CURRENT_IN_MA` | `XRAY_TUBE_CURRENT_IN_UA` (0018,8151) | `XRAY_TUBE_CURRENT` (0018,1151) | `CT_XRAY_TUBE_CURRENT_IN_MA` (0018,9330) |
+| `EXPOSURE_IN_MAS` | `EXPOSURE_IN_UAS` (0018,1153) | `EXPOSURE` (0018,1152) | `CT_EXPOSURE_IN_MAS` (0018,9332) |
+
+Changing a tag alone does not convert a stored value. The reader and writer
+preserve existing addresses.
+
+## Floating-point pixel values
+
+The reader represents Float Pixel Data (7FE0,0008) and Double Float Pixel
+Data (7FE0,0009) as `Value::F32s` and `Value::F64s`. Code that matched
+`Value::Bytes` for those tags can borrow a frame with `ds.float_frame(i)?`
+or `ds.double_float_frame(i)?`. Both return a slice in host byte order.
+Other OF and OD elements retain their byte representation. The reader and
+writer reject conflicting pixel sources and inconsistent float layouts.
+
+## Multi-frame metadata values
+
+The reader now returns `Value::Tags` for nonempty AT values and
+`Value::U32s` for multi-valued UL attributes previously returned as raw
+bytes. Use `Dataset::get_tag` for a single attribute pointer,
+`Value::as_tags` for a list and `Dataset::get_u32s` for both single and
+multiple UL values. Empty and incomplete values retain their raw bytes.
 
 ## `dicos` core (Workstream 3)
 

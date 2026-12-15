@@ -37,6 +37,11 @@ pub(crate) fn study_section(ui: &mut egui::Ui, state: &mut UiState) {
     study_card(ui, state);
     open_buttons(ui, state, false);
     load_status(ui, state);
+    #[cfg(target_arch = "wasm32")]
+    ui.hyperlink_to(
+        concat!("Codec support · v", env!("CARGO_PKG_VERSION")),
+        "https://github.com/jpfielding/dicos.rs/blob/main/CODECS.md",
+    );
 }
 
 /// The open study, styled as the selected item of the library and showing its

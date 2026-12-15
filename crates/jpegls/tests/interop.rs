@@ -109,3 +109,69 @@ fn decode_charls_fixtures() {
         }
     }
 }
+
+/// ITU-T T.87 Table E.2. Use the original source samples for the encoder
+/// comparison, including the six near-lossless streams.
+#[test]
+#[ignore = "requires the T.87 Annex E jlsimgV100.zip files"]
+fn annex_e() {
+    use jpegls::{
+        decode_sampled_image, encode_sampled_image, EncodeOptions, InterleaveMode, PresetParameters,
+    };
+    let dir = PathBuf::from(std::env::var_os("T87_FIXTURES").expect("see README"));
+    let pgm = |name: &str| read_pgm(&dir.join(format!("TEST{name}.PGM"))).2;
+    let rgb = [pgm("8R"), pgm("8G"), pgm("8B")].concat();
+    let sampled = [pgm("8R"), pgm("8GR4"), pgm("8BS2")].concat();
+    let blue = pgm("8BS2");
+    let wide = pgm("16");
+    use InterleaveMode::{Line, Planar, Sample};
+    for (stem, mode, source) in [
+        ("T8C0", Planar, &rgb),
+        ("T8C1", Line, &rgb),
+        ("T8C2", Sample, &rgb),
+        ("T8SS", Line, &sampled),
+        ("T8ND", Planar, &blue),
+        ("T16", Planar, &wide),
+    ] {
+        let factors: &[(u8, u8)] = match stem {
+            "T8SS" => &[(2, 4), (2, 1), (1, 2)],
+            "T8ND" | "T16" => &[(1, 1)],
+            _ => &[(1, 1); 3],
+        };
+        let side = if stem == "T8ND" { 128 } else { 256 };
+        for near in [0, 3] {
+            let name = format!("{stem}E{near}.JLS");
+            let reference = std::fs::read(dir.join(&name)).unwrap();
+            let image = decode_sampled_image(&reference).unwrap();
+            assert_eq!(image.near, near);
+            assert_eq!(image.samples.len(), source.len());
+            assert!(
+                image
+                    .samples
+                    .iter()
+                    .zip(source)
+                    .all(|(x, y)| x.abs_diff(*y) <= u16::from(near)),
+                "{name}"
+            );
+            let mut opts = EncodeOptions::default();
+            opts.near = near;
+            opts.interleave_mode = mode;
+            if stem == "T8ND" {
+                opts.presets = Some(PresetParameters {
+                    max_value: 255,
+                    thresholds: [9; 3],
+                    reset: 31,
+                });
+            }
+            let mut encoded = Vec::new();
+            encode_sampled_image(source, side, side, factors, &opts, &mut encoded).unwrap();
+            let diff = encoded.iter().zip(&reference).position(|(a, b)| a != b);
+            assert!(
+                encoded == reference,
+                "{name} first mismatch {diff:?}, lengths {} vs {}",
+                encoded.len(),
+                reference.len()
+            );
+        }
+    }
+}

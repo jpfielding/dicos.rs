@@ -35,6 +35,7 @@ pub(crate) struct BitReader<'a> {
     /// Whether the most recently consumed byte was `0xFF` (so the next byte is
     /// a stuffed 7-bit byte or a marker).
     last_ff: bool,
+    pub extended_golomb: bool,
     /// Set when a marker (0xFFxx, xx >= 0x80) was encountered mid-scan.
     pending_marker: Option<u16>,
 }
@@ -48,6 +49,7 @@ impl<'a> BitReader<'a> {
             bits: 0,
             n_bits: 0,
             last_ff: false,
+            extended_golomb: false,
             pending_marker: None,
         }
     }
@@ -80,6 +82,119 @@ impl<'a> BitReader<'a> {
         } else {
             self.pos
         }
+    }
+
+    /// Discard the previous interval's pad bits, then consume RST0 through RST7 in order.
+    pub fn restart(&mut self, expected: u16) -> Result<(), CodecError> {
+        let mut pos = self.marker_pos();
+        if self.data.get(pos) != Some(&0xff) {
+            return Err(CodecError::InvalidData(
+                "missing JPEG-LS restart marker".into(),
+            ));
+        }
+        while self.data.get(pos) == Some(&0xff) {
+            pos += 1;
+        }
+        if self.data.get(pos) != Some(&(expected as u8)) {
+            return Err(CodecError::InvalidData(
+                "unexpected JPEG-LS restart index".into(),
+            ));
+        }
+        self.pos = pos + 1;
+        self.bits = 0;
+        self.n_bits = 0;
+        self.last_ff = false;
+        self.pending_marker = None;
+        Ok(())
+    }
+
+    // Floating LSE markers are byte-aligned at an MCU boundary. Several
+    // short rows can fit in the last data byte, so check NMCU before
+    // discarding its remaining bits. The count is always the last field.
+    fn floating_marker(
+        &mut self,
+        rows: usize,
+        ids: &[u8],
+        length: u8,
+    ) -> Result<Option<&'a [u8]>, CodecError> {
+        let mut pos = self.marker_pos();
+        if self.data.get(pos) != Some(&0xff) {
+            return Ok(None);
+        }
+        while self.data.get(pos) == Some(&0xff) {
+            pos += 1;
+        }
+        let Some([0xf8, 0, size, kind, ..]) = self.data.get(pos..) else {
+            return Ok(None);
+        };
+        if *size != length || !ids.contains(kind) {
+            return Ok(None);
+        }
+        let end = pos + 1 + usize::from(length);
+        let count = self
+            .data
+            .get(end - 4..end)
+            .ok_or_else(|| CodecError::InvalidData("short floating JPEG-LS marker".into()))?;
+        let count = u32::from_be_bytes(count.try_into().unwrap()) as usize;
+        if self.n_bits > 0 && rows < count {
+            return Ok(None);
+        }
+        if count != rows || self.bits & ((1u64 << self.n_bits) - 1) != 0 {
+            return Err(CodecError::InvalidData(
+                "invalid JPEG-LS MCU boundary".into(),
+            ));
+        }
+        self.pos = end;
+        self.bits = 0;
+        self.n_bits = 0;
+        self.last_ff = false;
+        Ok(Some(&self.data[pos + 3..end - 4]))
+    }
+
+    pub fn near_marker(&mut self, rows: usize) -> Result<Option<(u8, u8)>, CodecError> {
+        // ID + NEAR + NEARRUN + NMCU, plus two length bytes (T8IRS.JLS).
+        Ok(self
+            .floating_marker(rows, &[6], 9)?
+            .map(|data| (data[1], data[2])))
+    }
+
+    /// T.870 G.1.2.2 permits one preset segment immediately after LSE 6.
+    pub fn near_presets(&mut self) -> Result<Option<(crate::PresetParameters, u16)>, CodecError> {
+        let mut pos = self.pos;
+        while self.data.get(pos) == Some(&0xff) {
+            pos += 1;
+        }
+        if pos == self.pos {
+            return Ok(None);
+        }
+        let Some(&[0xf8, 0, length, id @ (1 | 12), ..]) = self.data.get(pos..) else {
+            return Ok(None);
+        };
+        let size = if id == 1 { 13 } else { 15 };
+        if length != size {
+            return Err(CodecError::InvalidData(
+                "invalid JPEG-LS preset length".into(),
+            ));
+        }
+        let end = pos + 1 + usize::from(length);
+        let bytes = self
+            .data
+            .get(pos + 4..end)
+            .ok_or_else(|| CodecError::InvalidData("truncated JPEG-LS preset".into()))?;
+        let word = |i| u16::from_be_bytes([bytes[i], bytes[i + 1]]);
+        let presets = crate::PresetParameters {
+            max_value: word(0),
+            thresholds: [word(2), word(4), word(6)],
+            reset: word(bytes.len() - 2),
+        };
+        self.pos = end;
+        Ok(Some((presets, if id == 12 { word(8) } else { 0 })))
+    }
+
+    pub fn fixed_marker(&mut self, rows: usize) -> Result<Option<bool>, CodecError> {
+        Ok(self
+            .floating_marker(rows, &[9, 10], 7)?
+            .map(|data| data[0] == 9))
     }
 
     /// Fill the accumulator so it contains at least `n` bits.
@@ -204,7 +319,16 @@ impl<'a> BitReader<'a> {
         qbpp: i32,
     ) -> Result<u32, CodecError> {
         let escape = glimit - qbpp - 1;
-        let count = self.read_unary_capped(escape)?;
+        // T.870 D.3.1.1: the last unary code has no terminating one.
+        let count = if self.extended_golomb && k <= qbpp && (1 << (qbpp - k)) - 1 <= escape {
+            let mut n = 0;
+            while n < (1 << (qbpp - k)) - 1 && self.read_bit()? == 0 {
+                n += 1;
+            }
+            n
+        } else {
+            self.read_unary_capped(escape)?
+        };
         if count < escape {
             let r = if k > 0 { self.read_bits(k)? } else { 0 };
             Ok(((count as u32) << k) | r)
@@ -230,6 +354,7 @@ pub(crate) struct BitWriter<W: Write> {
     /// Whether the most recently emitted byte was `0xFF` (so the next byte
     /// must carry only 7 data bits with its MSB forced to 0).
     last_ff: bool,
+    pub extended_golomb: bool,
 }
 
 impl<W: Write> BitWriter<W> {
@@ -240,6 +365,7 @@ impl<W: Write> BitWriter<W> {
             bits: 0,
             n_bits: 0,
             last_ff: false,
+            extended_golomb: false,
         }
     }
 
@@ -292,19 +418,18 @@ impl<W: Write> BitWriter<W> {
         let q = (val >> k) as i32;
         let escape = glimit - qbpp - 1;
 
-        if q < escape {
-            for _ in 0..q {
-                self.write_bit(0)?;
-            }
+        let zeros = q.min(escape);
+        for _ in 0..zeros {
+            self.write_bit(0)?;
+        }
+        if !self.extended_golomb || k > qbpp || zeros != (1 << (qbpp - k)) - 1 {
             self.write_bit(1)?;
+        }
+        if q < escape {
             if k > 0 {
                 self.write_bits(val & ((1u32 << k) - 1), k)?;
             }
         } else {
-            for _ in 0..escape {
-                self.write_bit(0)?;
-            }
-            self.write_bit(1)?;
             self.write_bits(val.wrapping_sub(1), qbpp)?;
         }
         Ok(())

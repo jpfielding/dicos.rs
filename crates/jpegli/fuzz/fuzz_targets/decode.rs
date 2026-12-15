@@ -20,4 +20,6 @@ fuzz_target!(|data: &[u8]| {
     let width = clamp_dim([data[0], data[1]]);
     let height = clamp_dim([data[2], data[3]]);
     let _ = jpegli::decode(&data[4..], width, height);
+    let _ = jpegli::decode_rgb(&data[4..], width, height);
+    let _ = jpegli::decode_planes(&data[4..], width, height);
 });

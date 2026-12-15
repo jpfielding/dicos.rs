@@ -1,114 +1,87 @@
-//! 5/3 reversible discrete wavelet transform (lifting scheme).
-//!
-//! Implements the forward and inverse DWT as specified in ITU-T T.800
-//! Annex F, using the lifting-based factorisation of the Le Gall 5/3 filter.
+//! Forward and inverse 5/3 and 9/7 wavelet transforms (ITU-T T.800 Annex F).
 
 // ---------------------------------------------------------------------------
 // 1-D transforms
 // ---------------------------------------------------------------------------
 
-/// Forward 1-D 5/3 wavelet transform (in-place, lifting scheme).
-///
-/// After the transform the first `(n+1)/2` samples contain the low-pass
-/// coefficients and the remaining `n/2` samples contain the high-pass
-/// coefficients.
+use crate::geometry::Rect;
+
+// Keep the common 16-bit sample pipeline at four bytes per coefficient.
+// Wide samples need headroom for both the color transform and lifting.
+pub(crate) trait Coefficient: Copy + Default + Into<i64> {
+    const MAGNITUDE_BITS: u32;
+    fn from_i64(v: i64) -> Self;
+}
+
+impl Coefficient for i32 {
+    const MAGNITUDE_BITS: u32 = 31;
+    fn from_i64(v: i64) -> Self {
+        v.clamp(i32::MIN as i64, i32::MAX as i64) as i32
+    }
+}
+
+impl Coefficient for i64 {
+    const MAGNITUDE_BITS: u32 = 37;
+    fn from_i64(v: i64) -> Self {
+        v
+    }
+}
+
 pub fn forward_1d(signal: &mut [i32]) {
-    let n = signal.len();
-    if n < 2 {
-        return;
-    }
-
-    let half = n.div_ceil(2);
-    let num_high = n - half;
-
-    // Split into even (low) and odd (high) samples.
-    let mut low = vec![0i32; half];
-    let mut high = vec![0i32; num_high];
-
-    for i in 0..half {
-        low[i] = signal[2 * i];
-    }
-    for i in 0..num_high {
-        high[i] = signal[2 * i + 1];
-    }
-
-    // Predict step  (high-pass):
-    //   d[i] = x[2i+1] - floor((x[2i] + x[2i+2]) / 2)
-    // Arithmetic right shift gives floor for negative operands (T.800 F.4.8.2).
-    for i in 0..num_high {
-        let left = low[i];
-        let right = if i + 1 < half { low[i + 1] } else { left }; // symmetric extension
-        high[i] -= (left + right) >> 1;
-    }
-
-    // Update step  (low-pass):
-    //   s[i] = x[2i] + floor((d[i-1] + d[i] + 2) / 4)
-    for i in 0..half {
-        let left = if i > 0 {
-            high[i - 1]
-        } else if !high.is_empty() {
-            high[0] // symmetric extension
-        } else {
-            0
-        };
-        let right = if i < num_high { high[i] } else { left };
-        low[i] += (left + right + 2) >> 2;
-    }
-
-    // Pack: low first, then high.
-    signal[..half].copy_from_slice(&low);
-    signal[half..].copy_from_slice(&high);
+    transform_53_line(signal, 1, &mut vec![0; signal.len()], 0, false);
 }
-
-/// Inverse 1-D 5/3 wavelet transform (in-place, lifting scheme).
-///
-/// Expects low-pass coefficients in `signal[..half]` and high-pass in
-/// `signal[half..]` where `half = (n+1)/2`.
 pub fn inverse_1d(signal: &mut [i32]) {
-    let n = signal.len();
+    transform_53_line(signal, 1, &mut vec![0; signal.len()], 0, true);
+}
+
+// Phase is the parity of the absolute coordinate at this resolution.
+// Odd origins start on a high-pass sample. Extend boundaries symmetrically.
+pub(crate) fn transform_53_line<T: Coefficient>(
+    data: &mut [T],
+    stride: usize,
+    line: &mut [T],
+    phase: usize,
+    inverse: bool,
+) {
+    let n = line.len();
     if n < 2 {
+        if n == 1 && phase == 1 {
+            data[0] = if inverse {
+                T::from_i64(data[0].into() / 2)
+            } else {
+                T::from_i64(data[0].into().saturating_mul(2))
+            };
+        }
         return;
     }
-
-    let half = n.div_ceil(2);
-    let num_high = n - half;
-
-    let mut low = vec![0i32; half];
-    let mut high = vec![0i32; num_high];
-
-    low.copy_from_slice(&signal[..half]);
-    high.copy_from_slice(&signal[half..]);
-
-    // Inverse update step.
-    for i in 0..half {
-        let left = if i > 0 {
-            high[i - 1]
-        } else if !high.is_empty() {
-            high[0]
-        } else {
-            0
-        };
-        let right = if i < num_high { high[i] } else { left };
-        low[i] -= (left + right + 2) >> 2;
+    let low = (n + 1 - phase) / 2;
+    let packed = |i: usize| if i % 2 == phase { i / 2 } else { low + i / 2 };
+    for (i, v) in line.iter_mut().enumerate() {
+        *v = data[if inverse { packed(i) } else { i } * stride];
     }
-
-    // Inverse predict step.
-    for i in 0..num_high {
-        let left = low[i];
-        let right = if i + 1 < half { low[i + 1] } else { left };
-        high[i] += (left + right) >> 1;
+    for high in [!inverse, inverse] {
+        for i in (phase ^ usize::from(high)..n).step_by(2) {
+            let left = if i == 0 { 1 } else { i - 1 };
+            let right = if i + 1 == n { n - 2 } else { i + 1 };
+            let sum = line[left].into().saturating_add(line[right].into());
+            let delta = if high {
+                -(sum >> 1)
+            } else {
+                sum.saturating_add(2) >> 2
+            };
+            line[i] =
+                T::from_i64(
+                    line[i]
+                        .into()
+                        .saturating_add(if inverse { -delta } else { delta }),
+                );
+        }
     }
-
-    // Interleave.
-    for i in 0..half {
-        signal[2 * i] = low[i];
-    }
-    for i in 0..num_high {
-        signal[2 * i + 1] = high[i];
+    for (i, &v) in line.iter().enumerate() {
+        data[if inverse { i } else { packed(i) } * stride] = v;
     }
 }
 
-// ---------------------------------------------------------------------------
 // Legacy 1-D transforms (truncating division)
 // ---------------------------------------------------------------------------
 //
@@ -387,130 +360,205 @@ fn inverse_ll_region(data: &mut [i32], stride: usize, width: usize, height: usiz
 // Conformant multi-level transforms (T.800 F.4.8 -- floor lifting)
 // ---------------------------------------------------------------------------
 //
-// These are the spec-conformant entry points the future tier-1/tier-2 pipeline
-// will use. They differ from the legacy path in three ways:
-//   * they call the floor-lifting `forward_1d`/`inverse_1d`;
-//   * they transform degenerate 1xN / Nx1 sub-regions along the dimension of
-//     length >= 2 (a 1x1 level is a no-op) rather than stopping early;
-//   * they always perform exactly `levels` levels;
-//   * they hoist one row-sized and one column-sized scratch buffer per call,
-//     reused across every row, column, and level (no per-row allocation).
-
-/// Forward multi-level 2-D 5/3 DWT (conformant, floor lifting).
-///
-/// Returns the `(width, height)` of the final LL sub-band.
-// TODO(t800): unwire when tier-1 lands
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn forward_multi_level_conformant(
     data: &mut [i32],
     width: usize,
     height: usize,
     levels: usize,
 ) -> (usize, usize) {
-    let mut row_scratch = vec![0i32; width];
-    let mut col_scratch = vec![0i32; height];
-
-    let mut ll_w = width;
-    let mut ll_h = height;
-    for _ in 0..levels {
-        forward_ll_region_conformant(data, width, ll_w, ll_h, &mut row_scratch, &mut col_scratch);
-        ll_w = ll_w.div_ceil(2);
-        ll_h = ll_h.div_ceil(2);
-    }
-    (ll_w, ll_h)
+    let tile = Rect::origin(width as u32, height as u32);
+    transform_53(data, tile, levels as u8, false);
+    let ll = tile.reduced(levels as u32);
+    (ll.width() as usize, ll.height() as usize)
 }
 
-/// Inverse multi-level 2-D 5/3 DWT (conformant, floor lifting).
-// TODO(t800): unwire when tier-1 lands
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn inverse_multi_level_conformant(
     data: &mut [i32],
     width: usize,
     height: usize,
     levels: usize,
 ) {
-    // LL dimensions at each level.
-    let mut dims = vec![(0usize, 0usize); levels + 1];
-    dims[0] = (width, height);
-    for i in 1..=levels {
-        dims[i] = (dims[i - 1].0.div_ceil(2), dims[i - 1].1.div_ceil(2));
+    transform_53(
+        data,
+        Rect::origin(width as u32, height as u32),
+        levels as u8,
+        true,
+    );
+}
+
+pub fn transform_53<T: Coefficient>(data: &mut [T], tile: Rect, levels: u8, inverse: bool) {
+    transform_lines(data, tile, levels, inverse, |d, stride, scratch, phase| {
+        transform_53_line(d, stride, scratch, phase, inverse)
+    });
+}
+
+// Forward lifting processes columns then rows. Synthesis reverses both
+// the order of levels and the order of axes.
+pub(crate) fn transform_lines<T: Copy + Default>(
+    data: &mut [T],
+    tile: Rect,
+    levels: u8,
+    inverse: bool,
+    mut line: impl FnMut(&mut [T], usize, &mut [T], usize),
+) {
+    let Ok(()) = try_transform_lines(
+        data,
+        tile,
+        levels,
+        inverse,
+        |data, stride, scratch, phase| {
+            line(data, stride, scratch, phase);
+            Ok::<_, std::convert::Infallible>(())
+        },
+    );
+}
+
+pub(crate) fn try_transform_lines<T, U: Copy + Default, E>(
+    data: &mut [T],
+    tile: Rect,
+    levels: u8,
+    inverse: bool,
+    mut line: impl FnMut(&mut [T], usize, &mut [U], usize) -> Result<(), E>,
+) -> Result<(), E> {
+    let stride = tile.width() as usize;
+    let mut scratch = vec![U::default(); stride.max(tile.height() as usize)];
+    for i in 0..levels {
+        let region = tile.reduced(if inverse { levels - i - 1 } else { i }.into());
+        if region.is_empty() {
+            continue;
+        }
+        let (w, h) = (region.width() as usize, region.height() as usize);
+        for rows in [inverse, !inverse] {
+            if rows {
+                for y in 0..h {
+                    line(
+                        &mut data[y * stride..],
+                        1,
+                        &mut scratch[..w],
+                        region.x0 as usize % 2,
+                    )?;
+                }
+            } else {
+                for x in 0..w {
+                    line(
+                        &mut data[x..],
+                        stride,
+                        &mut scratch[..h],
+                        region.y0 as usize % 2,
+                    )?;
+                }
+            }
+        }
     }
+    Ok(())
+}
 
-    let mut row_scratch = vec![0i32; width];
-    let mut col_scratch = vec![0i32; height];
+// The same four lifting steps run in reverse order with negated weights
+// for analysis. Both directions use the normalized high-pass convention.
+const SYNTHESIS_97: [(usize, f32); 4] = [
+    (0, -0.443_506_87),
+    (1, -0.882_911_1),
+    (0, 0.052_980_117),
+    (1, 1.586_134_3),
+];
+const LOW_97: f32 = 1.230_174_1;
+const HIGH_97: f32 = 1.625_732_4;
 
-    for level in (0..levels).rev() {
-        let (ll_w, ll_h) = dims[level];
-        inverse_ll_region_conformant(data, width, ll_w, ll_h, &mut row_scratch, &mut col_scratch);
+fn lift_97(line: &mut [f32], parity: usize, weight: f32) {
+    let n = line.len();
+    for i in (parity..n).step_by(2) {
+        let left = if i == 0 { 1 } else { i - 1 };
+        let right = if i + 1 == n { n - 2 } else { i + 1 };
+        line[i] = (line[left] + line[right]).mul_add(weight, line[i]);
     }
 }
 
-/// Forward transform of one LL sub-region (conformant). Degenerate rows or
-/// columns (length < 2) are left unchanged by the 1-D transform.
-#[allow(dead_code)]
-fn forward_ll_region_conformant(
-    data: &mut [i32],
-    stride: usize,
-    width: usize,
-    height: usize,
-    row_scratch: &mut [i32],
-    col_scratch: &mut [i32],
-) {
-    // Columns first, then rows. The reversible 5/3 lifting uses floor rounding,
-    // so the 2-D pass order is observable in the integer coefficients; T.800 /
-    // OpenJPEG transform columns (vertical) before rows (horizontal) on the
-    // forward transform (the inverse undoes them in the opposite order). Coding
-    // rows first here produced off-by-one coefficients versus OpenJPEG.
-    let col = &mut col_scratch[..height];
-    for x in 0..width {
-        for (y, slot) in col.iter_mut().enumerate() {
-            *slot = data[y * stride + x];
+/// Back-propagate selected output samples through the inverse lifting
+/// steps. A selected update needs both its neighbours, including reflected
+/// edges. Pack the result just like the coefficient plane at each level.
+pub fn forward_mask(data: &mut [bool], tile: Rect, levels: u8, irreversible: bool) {
+    transform_lines(data, tile, levels, false, |data, stride, line, phase| {
+        let n = line.len();
+        if n < 2 {
+            return;
         }
-        forward_1d(col);
-        for (y, &v) in col.iter().enumerate() {
-            data[y * stride + x] = v;
+        for (i, flag) in line.iter_mut().enumerate() {
+            *flag = data[i * stride];
         }
-    }
+        for parity in [1, 0]
+            .into_iter()
+            .cycle()
+            .take(if irreversible { 4 } else { 2 })
+        {
+            for i in (parity ^ phase..n).step_by(2) {
+                if line[i] {
+                    if i > 0 {
+                        line[i - 1] = true;
+                    }
+                    if i + 1 < n {
+                        line[i + 1] = true;
+                    }
+                }
+            }
+        }
+        let low = (n + 1 - phase) / 2;
+        for (i, &selected) in line.iter().enumerate() {
+            let index = if i % 2 == phase { i / 2 } else { low + i / 2 };
+            data[index * stride] = selected;
+        }
+    });
+}
 
-    for y in 0..height {
-        let off = y * stride;
-        let row = &mut row_scratch[..width];
-        row.copy_from_slice(&data[off..off + width]);
-        forward_1d(row);
-        data[off..off + width].copy_from_slice(row);
+pub fn forward_97(data: &mut [f32], tile: Rect, levels: u8) {
+    transform_lines(data, tile, levels, false, forward_97_line);
+}
+
+pub(crate) fn forward_97_line(data: &mut [f32], stride: usize, line: &mut [f32], phase: usize) {
+    if line.len() < 2 {
+        return;
+    }
+    for (i, sample) in line.iter_mut().enumerate() {
+        *sample = data[i * stride];
+    }
+    for (parity, weight) in SYNTHESIS_97.into_iter().rev() {
+        lift_97(line, parity ^ phase, -weight);
+    }
+    let low = (line.len() + 1 - phase) / 2;
+    for (i, &sample) in line.iter().enumerate() {
+        if i % 2 == phase {
+            data[i / 2 * stride] = sample / LOW_97;
+        } else {
+            data[(low + i / 2) * stride] = sample / HIGH_97;
+        }
     }
 }
 
-/// Inverse transform of one LL sub-region (conformant).
-#[allow(dead_code)]
-fn inverse_ll_region_conformant(
-    data: &mut [i32],
-    stride: usize,
-    width: usize,
-    height: usize,
-    row_scratch: &mut [i32],
-    col_scratch: &mut [i32],
-) {
-    // Rows first, then columns -- the exact reverse of the forward pass order
-    // (columns-then-rows), so this is its true inverse and matches OpenJPEG's
-    // inverse transform.
-    for y in 0..height {
-        let off = y * stride;
-        let row = &mut row_scratch[..width];
-        row.copy_from_slice(&data[off..off + width]);
-        inverse_1d(row);
-        data[off..off + width].copy_from_slice(row);
-    }
+pub fn inverse_97(data: &mut [f32], tile: Rect, levels: u8) {
+    transform_lines(data, tile, levels, true, inverse_97_line);
+}
 
-    let col = &mut col_scratch[..height];
-    for x in 0..width {
-        for (y, slot) in col.iter_mut().enumerate() {
-            *slot = data[y * stride + x];
-        }
-        inverse_1d(col);
-        for (y, &v) in col.iter().enumerate() {
-            data[y * stride + x] = v;
-        }
+pub(crate) fn inverse_97_line(data: &mut [f32], stride: usize, line: &mut [f32], phase: usize) {
+    let n = line.len();
+    if n < 2 {
+        return;
+    }
+    // Match OpenJPEG's synthesis normalization: the high-pass gain of
+    // two is applied here, so the dequantizer uses component precision alone.
+    let low = (n + 1 - phase) / 2;
+    for (i, v) in line.iter_mut().enumerate() {
+        *v = if i % 2 == phase {
+            data[(i / 2) * stride] * LOW_97
+        } else {
+            data[(low + i / 2) * stride] * HIGH_97
+        };
+    }
+    for (parity, weight) in SYNTHESIS_97 {
+        lift_97(line, parity ^ phase, weight);
+    }
+    for (i, &sample) in line.iter().enumerate() {
+        data[i * stride] = sample;
     }
 }
 

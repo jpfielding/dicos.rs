@@ -4,15 +4,14 @@
 //! oracle.
 //!
 //! The round-trip targets only build valid requests. This one hands `encode`,
-//! `encode_with_options` and `encode_image` arbitrary parameters — zero, odd
-//! and oversized component counts, dimensions of 0 / 65535 / 65536 /
+//! `encode_with_options` and `encode_image` arbitrary parameters — zero and nonzero
+//! component counts, dimensions of 0 / 65535 / 65536 /
 //! `u32::MAX`, precisions outside `2..=16`, any NEAR, a sample buffer of the
 //! wrong length, samples above MAXVAL, the `LegacyGo` profile where it is not
 //! allowed — and checks the result against the rules the encoder documents:
 //!
 //! - the encoder accepts exactly the requests the oracle calls valid;
-//! - an accepted request decodes back (within ±NEAR) when the decoder supports
-//!   its component count, and is rejected as `Unsupported` when it does not;
+//! - an accepted request decodes back within ±NEAR;
 //! - a writer that fails after a fuzz-chosen fraction of the output turns into
 //!   `CodecError::Io` when the output does not fit, and changes nothing when
 //!   it does.
@@ -37,7 +36,7 @@ use libfuzzer_sys::fuzz_target;
 
 /// Cap on the sample buffer, so a huge requested image stays a cheap
 /// (mismatched) request rather than a huge allocation. Still above a full
-/// 65535-wide row pair, so the maximum width is exercised as a valid request.
+/// 65535-wide row pair, covering the 16-bit dimension boundary.
 const MAX_SAMPLES: usize = 1 << 17;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -151,10 +150,10 @@ fuzz_target!(|data: &[u8]| {
         Some(p) => (2..=16).contains(&p).then_some(p),
         None => Some((16 - max_pixel.leading_zeros()).clamp(8, 16) as u8),
     };
-    let valid = (entry != Entry::Image
-        || ((comps == 1 || comps == 3) && opts.profile == Profile::T87))
-        && (1..=65535).contains(&width)
-        && (1..=65535).contains(&height)
+    let valid = (entry != Entry::Image || (comps != 0 && opts.profile == Profile::T87))
+        && width != 0
+        && height != 0
+        && (opts.profile == Profile::T87 || (width <= 65535 && height <= 65535))
         && count as i128 == expected
         && effective.is_some_and(|p| {
             u32::from(max_pixel) <= max_val(p) && opts.near <= near_max(max_val(p))
@@ -185,7 +184,7 @@ fuzz_target!(|data: &[u8]| {
         let (decoded, _, _) = jpegls::decode_with_options(&stream, width, height, &dopts)
             .expect("LegacyGo decode rejected LegacyGo encode output");
         assert_eq!(decoded, pixels, "LegacyGo round-trip changed samples");
-    } else if comps == 1 || comps == 3 {
+    } else {
         let img = jpegls::decode_image(&stream).expect("decode_image rejected encoder output");
         assert_eq!(
             (img.width, img.height, img.components, img.near),
@@ -194,14 +193,6 @@ fuzz_target!(|data: &[u8]| {
         );
         assert_eq!(Some(img.bits_per_sample), effective);
         assert_within_near(&img.samples, &pixels, opts.near);
-    } else {
-        assert!(
-            matches!(
-                jpegls::decode_image(&stream),
-                Err(CodecError::Unsupported(_))
-            ),
-            "a {comps}-component stream should be Unsupported by the decoder"
-        );
     }
 
     // ---- a writer that fails part-way ----

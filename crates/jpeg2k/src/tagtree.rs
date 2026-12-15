@@ -115,7 +115,7 @@ impl TagTree {
 
     /// Clear coding state (`low` and the emitted-bit flags) while keeping the
     /// leaf/interior values. Lets one tree be re-coded from scratch.
-    #[allow(dead_code)] // exercised by tagtree tests; not needed by the single-layer pipeline
+    #[allow(dead_code)] // exercised by tagtree tests; packet coding retains state across layers
     pub fn reset(&mut self) {
         for level in &mut self.levels {
             for node in &mut level.nodes {

@@ -7,6 +7,100 @@
 //! References: T.87 A.2 (initialization), A.3 (context quantization), A.5
 //! (Golomb parameter / limited coding), A.6 (variable update), A.7 (run mode).
 
+use crate::error::CodecError;
+
+/// JPEG-LS preset coding parameters (LSE ID 1, T.87 C.2.4.1.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PresetParameters {
+    /// Maximum sample value. Zero selects the maximum for the frame precision.
+    pub max_value: u16,
+    /// Gradient thresholds T1, T2 and T3. Zero selects the corresponding default.
+    pub thresholds: [u16; 3],
+    /// Statistics reset count, from 3 through max(255, MAXVAL). Zero selects 64.
+    pub reset: u16,
+}
+
+impl Default for PresetParameters {
+    fn default() -> Self {
+        Self {
+            max_value: 0,
+            thresholds: [0; 3],
+            reset: 64,
+        }
+    }
+}
+
+impl PresetParameters {
+    // T.87 C.2.4.1.1 Table C.2 permits an explicit zero for every field.
+    pub(crate) fn reset_interval(self) -> i32 {
+        if self.reset == 0 {
+            64
+        } else {
+            i32::from(self.reset)
+        }
+    }
+
+    fn overrides(self) -> [Option<i32>; 3] {
+        self.thresholds.map(|v| (v != 0).then_some(i32::from(v)))
+    }
+
+    pub(crate) fn context(self, max_val: i32, near: i32) -> ContextModel {
+        let [t1, t2, t3] = self.overrides();
+        ContextModel::with_presets(max_val, near, self.reset_interval(), t1, t2, t3)
+    }
+
+    pub(crate) fn validate(self, precision: u32, near: i32) -> Result<i32, CodecError> {
+        let sof_max_val = (1i32 << precision) - 1;
+        let max_val = if self.max_value == 0 {
+            sof_max_val
+        } else {
+            i32::from(self.max_value)
+        };
+
+        // Effective MAXVAL must be positive and fit the SOF precision range; a
+        // preset MAXVAL above (1<<precision)-1 would desync context arithmetic.
+        if max_val <= 0 || max_val > sof_max_val {
+            return Err(CodecError::InvalidData(format!(
+                "LSE MAXVAL={max_val} outside 1..={sof_max_val} for precision {}",
+                precision
+            )));
+        }
+
+        // NEAR validity depends on the effective MAXVAL.
+        let near_max = (max_val / 2).min(255);
+        if near < 0 || near > near_max {
+            return Err(CodecError::InvalidParameter {
+                name: "near",
+                value: i64::from(near),
+                allowed: "0..=min(255, MAXVAL/2)",
+            });
+        }
+
+        // Thresholds must satisfy NEAR < T1 <= T2 <= T3 <= MAXVAL. Preset fields
+        // left at their default fall back to the spec defaults (already valid).
+        let (dt1, dt2, dt3) = ContextModel::default_thresholds(max_val, near);
+        let [t1, t2, t3] = self.overrides();
+        let t1 = t1.unwrap_or(dt1);
+        let t2 = t2.unwrap_or(dt2);
+        let t3 = t3.unwrap_or(dt3);
+        if !(near < t1 && t1 <= t2 && t2 <= t3 && t3 <= max_val) {
+            return Err(CodecError::InvalidData(format!(
+                "LSE thresholds violate NEAR<T1<=T2<=T3<=MAXVAL \
+             (NEAR={near}, T1={t1}, T2={t2}, T3={t3}, MAXVAL={max_val})"
+            )));
+        }
+
+        if !(3..=max_val.max(255)).contains(&self.reset_interval()) {
+            return Err(CodecError::InvalidData(format!(
+                "LSE RESET={} outside 0 or 3..={}",
+                self.reset,
+                max_val.max(255)
+            )));
+        }
+        Ok(max_val)
+    }
+}
+
 /// Number of regular contexts (indices `0..=364`).
 const NUM_REGULAR_CONTEXTS: usize = 365;
 /// Two additional contexts for run-interruption samples (indices `365`, `366`).
@@ -53,6 +147,21 @@ fn clamp_threshold(i: i32, lo: i32, hi: i32) -> i32 {
 
 /// The T.87 context model state used during encoding and decoding.
 pub(crate) struct ContextModel {
+    pub extended_prediction: bool,
+    pub packing: Option<crate::packing::Packing>,
+    pub visual_threshold: Option<u8>,
+    pub precision: u32,
+    pub t4: u16,
+    pub arithmetic: bool,
+    pub extended_golomb: bool,
+    pub extended: bool,
+    pub fixed_length_rows: Vec<std::ops::Range<u32>>,
+    pub fixed_start: bool,
+    pub near_changes: Vec<crate::NearChange>,
+    pub near_run: i32,
+    pub run_range: i32,
+    pub run_qbpp: i32,
+    pub require_lossless: bool,
     // --- Quantization thresholds (T.87 A.2.1 / A.3) ---
     pub t1: i32,
     pub t2: i32,
@@ -93,6 +202,7 @@ pub(crate) struct ContextModel {
 
 impl ContextModel {
     /// Create a new context model for the given `max_val`, `near`, and `reset`.
+    #[cfg(test)]
     pub fn new(max_val: i32, near: i32, reset: i32) -> Self {
         Self::with_presets(max_val, near, reset, None, None, None)
     }
@@ -132,6 +242,21 @@ impl ContextModel {
         // T.87 A.2.1 / A.8 initialization: A[Q] = a_init, N[Q] = 1,
         // B[Q] = C[Q] = 0, Nn = 0.
         Self {
+            extended_prediction: false,
+            packing: None,
+            visual_threshold: None,
+            precision: 16,
+            t4: 0,
+            arithmetic: false,
+            extended_golomb: false,
+            extended: false,
+            fixed_length_rows: Vec::new(),
+            fixed_start: false,
+            near_changes: Vec::new(),
+            near_run: near,
+            run_range: range,
+            run_qbpp: qbpp,
+            require_lossless: false,
             t1,
             t2,
             t3,
@@ -149,6 +274,79 @@ impl ContextModel {
             j: J_TABLE,
             run_index: 0,
         }
+    }
+
+    pub fn effective_near(&self) -> Result<u8, CodecError> {
+        let visual = i32::from(self.visual_threshold.is_some_and(|t| t <= 12));
+        let maximum = self.near_run.max(self.near + visual);
+        if (self.require_lossless && maximum != 0) || maximum > 255 {
+            return Err(CodecError::InvalidData(
+                "invalid JPEG-LS error bound".into(),
+            ));
+        }
+        Ok(maximum as u8)
+    }
+
+    pub fn start_scan(
+        &mut self,
+        initial_run: Option<u8>,
+        extended_prediction: bool,
+    ) -> Result<(), CodecError> {
+        if !self.arithmetic {
+            if let Some(run) = initial_run {
+                self.set_run_near(run.into())?;
+            }
+        }
+        // T.870 G.1.2.4. Arithmetic uses prediction correction alone.
+        self.extended_prediction = extended_prediction;
+        self.packing = (extended_prediction && !self.arithmetic)
+            .then(|| crate::packing::Packing::new(self.range.max(self.run_range)));
+        Ok(())
+    }
+
+    fn set_run_near(&mut self, run: i32) -> Result<(), CodecError> {
+        if run > self.max_val / 2 {
+            return Err(CodecError::InvalidData("invalid JPEG-LS NEARRUN".into()));
+        }
+        self.near_run = run;
+        self.run_range = (self.max_val + 2 * run) / (2 * run + 1) + 1;
+        self.run_qbpp = ceil_log2(self.run_range);
+        Ok(())
+    }
+
+    // A floating NEAR marker resets the statistics but keeps the previous rows.
+    pub fn reset_stats(&mut self, change: Option<(u8, u8)>) -> Result<(), CodecError> {
+        let (near, run, thresholds) = match change {
+            Some((near, run)) => {
+                if i32::from(near) > self.max_val / 2 {
+                    return Err(CodecError::InvalidData(
+                        "invalid JPEG-LS NEAR change".into(),
+                    ));
+                }
+                (i32::from(near), i32::from(run), [None; 3])
+            }
+            None => (
+                self.near,
+                self.near_run,
+                [Some(self.t1), Some(self.t2), Some(self.t3)],
+            ),
+        };
+        let [t1, t2, t3] = thresholds;
+        let mut next = Self::with_presets(self.max_val, near, self.reset, t1, t2, t3);
+        next.precision = self.precision;
+        next.arithmetic = self.arithmetic;
+        if change.is_none() {
+            next.t4 = self.t4;
+        }
+        next.extended = self.extended;
+        next.extended_golomb = self.extended_golomb;
+        next.visual_threshold = self.visual_threshold;
+        next.require_lossless = self.require_lossless;
+        next.start_scan(Some(run as u8), self.extended_prediction)?;
+        next.fixed_length_rows = std::mem::take(&mut self.fixed_length_rows);
+        next.near_changes = std::mem::take(&mut self.near_changes);
+        *self = next;
+        Ok(())
     }
 
     /// Compute the default T1/T2/T3 thresholds (T.87 A.2.1).
@@ -196,7 +394,7 @@ impl ContextModel {
     /// Compute the context index `Q` and the `sign` from the three gradients.
     ///
     /// Returns `(Q, sign)` where `sign` is `1` or `-1`.
-    pub fn get_context_index(&self, d1: i32, d2: i32, d3: i32) -> (usize, i32) {
+    pub fn get_context_index(&self, d1: i32, d2: i32, d3: i32) -> (usize, i32, i32) {
         let mut q1 = self.quantize_gradient(d1);
         let mut q2 = self.quantize_gradient(d2);
         let mut q3 = self.quantize_gradient(d3);
@@ -210,7 +408,12 @@ impl ContextModel {
         }
 
         let index = (q1 * 81 + q2 * 9 + q3) as usize;
-        (index, sign)
+        let near = self.near
+            + i32::from(
+                self.visual_threshold
+                    .is_some_and(|tq| q1.abs() + q2.abs() + q3.abs() >= i32::from(tq)),
+            );
+        (index, sign, near)
     }
 
     /// Compute the Golomb-Rice parameter `k` for a regular context `q`
@@ -222,7 +425,7 @@ impl ContextModel {
         }
         let a = self.a[q];
         let mut k = 0i32;
-        while k < 31 && (n << k) < a {
+        while k < 31 && (i64::from(n) << k) < i64::from(a) {
             k += 1;
         }
         k
@@ -230,10 +433,19 @@ impl ContextModel {
 
     /// Update A/B/N (T.87 A.6.1, code segment A.12) then the bias C (A.6.2,
     /// A.13) for regular context `q` after observing corrected error `err_val`.
+    #[cfg(test)]
     pub fn update_stats(&mut self, q: usize, err_val: i32) {
+        self.update_regular(q, err_val, 0, self.near);
+    }
+
+    pub fn update_regular(&mut self, q: usize, err_val: i32, packed: u32, near: i32) {
         // A.12
-        self.b[q] += err_val * (2 * self.near + 1);
-        self.a[q] += err_val.abs();
+        self.b[q] += err_val * (2 * near + 1);
+        self.a[q] += if self.packing.is_some() {
+            packed.div_ceil(2) as i32
+        } else {
+            err_val.abs()
+        };
         if self.n[q] == self.reset {
             self.a[q] >>= 1;
             self.b[q] = if self.b[q] >= 0 {
@@ -300,7 +512,7 @@ impl ContextModel {
         };
         let n = self.n[ctx];
         let mut k = 0i32;
-        while k < 31 && (n << k) < temp {
+        while k < 31 && (i64::from(n) << k) < i64::from(temp) {
             k += 1;
         }
         k
@@ -381,8 +593,8 @@ mod tests {
         // max(2, floor((65536+32)/64)) = max(2, 1024) = 1024, for ALL contexts
         // including the two run contexts.
         let m = model_16bit();
-        for i in 0..NUM_CONTEXTS {
-            assert_eq!(m.a[i], 1024, "ctx {i}");
+        for (i, &value) in m.a.iter().enumerate() {
+            assert_eq!(value, 1024, "ctx {i}");
         }
     }
 
@@ -453,16 +665,28 @@ mod tests {
     // -- Context index --
 
     #[test]
+    fn arithmetic_prediction_skips_golomb_tables_across_resets() {
+        let mut ctx = ContextModel::new(65535, 0, 64);
+        ctx.arithmetic = true;
+        ctx.start_scan(None, true).unwrap();
+        assert!(ctx.extended_prediction && ctx.packing.is_none());
+        for change in [None, Some((2, 2))] {
+            ctx.reset_stats(change).unwrap();
+            assert!(ctx.extended_prediction && ctx.packing.is_none());
+        }
+    }
+
+    #[test]
     fn context_index_all_zero() {
         let m = model_8bit();
-        assert_eq!(m.get_context_index(0, 0, 0), (0, 1));
+        assert_eq!(m.get_context_index(0, 0, 0), (0, 1, 0));
     }
 
     #[test]
     fn context_index_sign_flip() {
         let m = model_8bit();
-        let (idx1, sign1) = m.get_context_index(-1, 0, 0);
-        let (idx2, sign2) = m.get_context_index(1, 0, 0);
+        let (idx1, sign1, _) = m.get_context_index(-1, 0, 0);
+        let (idx2, sign2, _) = m.get_context_index(1, 0, 0);
         assert_eq!(idx1, idx2);
         assert_eq!(sign1, -1);
         assert_eq!(sign2, 1);

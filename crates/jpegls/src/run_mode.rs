@@ -3,7 +3,7 @@
 //! Run mode is entered from the regular scan loop whenever all three local
 //! gradients are within `NEAR` (T.87 A.7). This module holds:
 //! - the run-length coding (A.7.1) and run-interruption coding (A.7.2), wired
-//!   into both scan loops via [`encode_run`] / [`decode_run`];
+//!   into the shared scan loop;
 //! - the shared error mapping (A.5.2), near-lossless quantization/modulo
 //!   (A.4.4/A.4.5), and reconstruction (A.4.6) helpers used by regular mode
 //!   too, so the encoder and decoder cannot drift.
@@ -112,7 +112,7 @@ pub(crate) fn fix_reconstructed(value: i32, near: i32, range: i32, max_val: i32)
 // ---------------------------------------------------------------------------
 
 /// Emit the run-length code for a run of `run_length` samples (A.7.1.2).
-fn encode_run_pixels<W: Write>(
+pub(crate) fn encode_run_pixels<W: Write>(
     bw: &mut BitWriter<W>,
     ctx: &mut ContextModel,
     mut run_length: usize,
@@ -140,7 +140,7 @@ fn encode_run_pixels<W: Write>(
 }
 
 /// Decode a run-length code, returning the number of run samples (A.7.1.2).
-fn decode_run_pixels(
+pub(crate) fn decode_run_pixels(
     br: &mut BitReader<'_>,
     ctx: &mut ContextModel,
     pixel_count: usize,
@@ -175,11 +175,11 @@ fn decode_run_pixels(
 
 /// Select the run-interruption parameters (T.87 A.7.2): `(RItype, Px, sign)`.
 #[inline]
-fn interruption_params(ra: i32, rb: i32, near: i32) -> (usize, i32, i32) {
-    if (ra - rb).abs() <= near {
+fn interruption_params(ra: i32, rb: i32, near: i32, sample_interleaved: bool) -> (usize, i32, i32) {
+    if !sample_interleaved && (ra - rb).abs() <= near {
         (1, ra, 1)
     } else {
-        (0, rb, if rb > ra { 1 } else { -1 })
+        (0, rb, if rb >= ra { 1 } else { -1 })
     }
 }
 
@@ -190,145 +190,102 @@ fn run_map(err: i32, k: i32, nn: i32, n: i32) -> bool {
 }
 
 /// Encode one run-interruption sample (A.7.2); returns the reconstructed value.
-fn encode_run_interruption<W: Write>(
+pub(crate) fn encode_run_interruption<W: Write>(
     bw: &mut BitWriter<W>,
     ctx: &mut ContextModel,
     ix: i32,
     ra: i32,
     rb: i32,
+    sample_interleaved: bool,
 ) -> Result<i32, CodecError> {
-    let near = ctx.near;
-    let (ri_type, px, s) = interruption_params(ra, rb, near);
+    let near = ctx.near_run;
+    let (ri_type, px, s) = interruption_params(ra, rb, near, sample_interleaved);
     let ctx_idx = RUN_CTX_BASE + ri_type;
 
-    let err_q = modulo_range(quantize((ix - px) * s, near), ctx.range);
+    let err_q = modulo_range(quantize((ix - px) * s, near), ctx.run_range);
 
     let k = ctx.compute_k_run(ri_type);
-    let map = run_map(err_q, k, ctx.nn[ri_type], ctx.n[ctx_idx]);
-    let e_mapped = (2 * err_q.abs() - ri_type as i32 - i32::from(map)) as u32;
+    let map = run_map(err_q, k, ctx.nn[ri_type], ctx.n[ctx_idx])
+        || (ctx.extended_golomb && ri_type == 0 && 2 * err_q == -ctx.run_range);
+    let temp = (2 * err_q.abs() - i32::from(map)) as u32;
+    let e_mapped = ctx.packing.as_ref().map_or(temp, |p| {
+        p.pack(
+            temp,
+            crate::packing::max_symbol(ctx.run_range, ctx.extended_golomb && ri_type == 0),
+        )
+    }) - ri_type as u32;
 
     let glimit = ctx.limit - ctx.j[ctx.run_index] - 1;
-    bw.write_limited_golomb(k, e_mapped, glimit, ctx.qbpp)?;
+    bw.write_limited_golomb(k, e_mapped, glimit, ctx.run_qbpp)?;
     ctx.update_run_stats(ri_type, e_mapped, err_q < 0);
 
-    Ok(fix_reconstructed(
+    let rx = fix_reconstructed(
         px + s * err_q * (2 * near + 1),
         near,
-        ctx.range,
+        ctx.run_range,
         ctx.max_val,
-    ))
+    );
+    if let Some(p) = &mut ctx.packing {
+        p.record(rx, temp);
+    }
+    Ok(rx)
 }
 
 /// Decode one run-interruption sample (A.7.2); returns the reconstructed value.
-fn decode_run_interruption(
+pub(crate) fn decode_run_interruption(
     br: &mut BitReader<'_>,
     ctx: &mut ContextModel,
     ra: i32,
     rb: i32,
+    sample_interleaved: bool,
 ) -> Result<i32, CodecError> {
-    let near = ctx.near;
-    let (ri_type, px, s) = interruption_params(ra, rb, near);
+    let near = ctx.near_run;
+    let (ri_type, px, s) = interruption_params(ra, rb, near, sample_interleaved);
     let ctx_idx = RUN_CTX_BASE + ri_type;
 
     let k = ctx.compute_k_run(ri_type);
     let glimit = ctx.limit - ctx.j[ctx.run_index] - 1;
-    let e_mapped = br.read_limited_golomb(k, glimit, ctx.qbpp)?;
+    let e_mapped = br.read_limited_golomb(k, glimit, ctx.run_qbpp)?;
 
     // temp = e_mapped + RItype = 2*|err| - map, so its parity is `map` and
     // ceil(temp/2) is |err| (A.22). The sign is recovered from the same
     // predicate the encoder used: for +|err| the encoder's `map` is
     // `k==0 && 2*Nn < N`; the negative branch is its exact complement.
-    let temp = e_mapped as i32 + ri_type as i32;
+    let packed = e_mapped + ri_type as u32;
+    let temp = match &ctx.packing {
+        Some(p) => p.unpack(
+            packed,
+            crate::packing::max_symbol(ctx.run_range, ctx.extended_golomb && ri_type == 0),
+        )?,
+        None => packed,
+    } as i32;
     let abs_e = (temp + (temp & 1)) >> 1;
     let map_positive = k == 0 && 2 * ctx.nn[ri_type] < ctx.n[ctx_idx];
-    let err_q = if (temp & 1) == i32::from(map_positive) {
+    let err_q = if ctx.extended_golomb && ri_type == 0 && 2 * abs_e == ctx.run_range {
+        -abs_e
+    } else if (temp & 1) == i32::from(map_positive) {
         abs_e
     } else {
         -abs_e
     };
 
     // Also bounds e_mapped (<= 2*|err|) before it reaches the run-context A.
-    check_errval(err_q, ctx.range)?;
+    check_errval(err_q, ctx.run_range)?;
     ctx.update_run_stats(ri_type, e_mapped, err_q < 0);
 
-    Ok(fix_reconstructed(
+    let rx = fix_reconstructed(
         px + s * err_q * (2 * near + 1),
         near,
-        ctx.range,
+        ctx.run_range,
         ctx.max_val,
-    ))
+    );
+    if let Some(p) = &mut ctx.packing {
+        p.record(rx, temp as u32);
+    }
+    Ok(rx)
 }
 
 // ---------------------------------------------------------------------------
-// Run mode entry points (called from the scan loops)
-// ---------------------------------------------------------------------------
-
-/// Encode a run starting at logical sample `start`; returns the next sample.
-///
-/// `src` is the source row (length `width`); `cur`/`prev` are the offset-1
-/// reconstructed line buffers described in the module docs.
-pub(crate) fn encode_run<W: Write>(
-    bw: &mut BitWriter<W>,
-    ctx: &mut ContextModel,
-    src: &[i32],
-    cur: &mut [i32],
-    prev: &[i32],
-    start: usize,
-    width: usize,
-) -> Result<usize, CodecError> {
-    let near = ctx.near;
-    let ra = cur[start]; // logical sample start-1 (border at start==0)
-
-    let mut run_length = 0usize;
-    while start + run_length < width && (src[start + run_length] - ra).abs() <= near {
-        cur[start + run_length + 1] = ra;
-        run_length += 1;
-    }
-    let end = start + run_length;
-    let end_of_line = end == width;
-    encode_run_pixels(bw, ctx, run_length, end_of_line)?;
-    if end_of_line {
-        return Ok(end);
-    }
-
-    let rb = prev[end + 1];
-    let recon = encode_run_interruption(bw, ctx, src[end], ra, rb)?;
-    cur[end + 1] = recon;
-    ctx.decrement_run_index();
-    Ok(end + 1)
-}
-
-/// Decode a run starting at logical sample `start`; returns the next sample.
-pub(crate) fn decode_run(
-    br: &mut BitReader<'_>,
-    ctx: &mut ContextModel,
-    cur: &mut [i32],
-    prev: &[i32],
-    start: usize,
-    width: usize,
-) -> Result<usize, CodecError> {
-    let ra = cur[start];
-
-    let run_length = decode_run_pixels(br, ctx, width - start)?;
-    for i in 0..run_length {
-        cur[start + i + 1] = ra;
-    }
-    let end = start + run_length;
-    if end == width {
-        return Ok(end);
-    }
-
-    let rb = prev[end + 1];
-    let recon = decode_run_interruption(br, ctx, ra, rb)?;
-    cur[end + 1] = recon;
-    ctx.decrement_run_index();
-    Ok(end + 1)
-}
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
-
 #[cfg(test)]
 mod tests {
     use super::*;

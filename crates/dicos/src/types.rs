@@ -10,6 +10,18 @@ use crate::tag::{self, Tag};
 use crate::transfer::{self, TransferSyntax};
 use crate::vr::Vr;
 
+// Use the big-endian ICC size field to distinguish OB padding from a
+// final zero that belongs to the profile itself.
+pub(crate) fn unpadded_icc(data: &[u8]) -> &[u8] {
+    if let [a, b, c, d, .., 0] = *data {
+        let size = u32::from_be_bytes([a, b, c, d]) as usize;
+        if size % 2 == 1 && size == data.len() - 1 {
+            return &data[..size];
+        }
+    }
+    data
+}
+
 /// A typed value stored in a DICOM/DICOS data element.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
@@ -24,10 +36,26 @@ pub enum Value {
     U16s(Vec<u16>),
     /// Unsigned 32-bit integer.
     U32(u32),
+    /// Multiple UL values or an Other Long (OL) array.
+    U32s(Vec<u32>),
+    /// One or more attribute tag pointers (AT), in wire order.
+    Tags(Vec<Tag>),
+    /// Unsigned Very Long (UV).
+    U64(u64),
+    /// Signed Very Long (SV).
+    I64(i64),
+    /// Multiple UV values or an Other 64-bit Very Long (OV) array.
+    U64s(Vec<u64>),
+    /// Multiple SV values.
+    I64s(Vec<i64>),
     /// Signed 16-bit integer.
     I16(i16),
+    /// Multiple signed 16-bit integers (SS).
+    I16s(Vec<i16>),
     /// Signed 32-bit integer.
     I32(i32),
+    /// Multiple signed 32-bit integers (SL).
+    I32s(Vec<i32>),
     /// 32-bit floating point.
     F32(f32),
     /// 64-bit floating point.
@@ -62,10 +90,11 @@ impl Value {
         }
     }
 
-    /// Extracts the value as a `u16` from `U16` or numeric string.
+    /// Extract a single unsigned 16-bit value or parse a numeric string.
     pub fn as_u16(&self) -> Option<u16> {
         match self {
             Value::U16(v) => Some(*v),
+            Value::U16s(v) if v.len() == 1 => Some(v[0]),
             Value::Str(s) => s.trim().parse().ok(),
             _ => None,
         }
@@ -77,6 +106,57 @@ impl Value {
             Value::U32(v) => Some(*v),
             Value::U16(v) => Some(u32::from(*v)),
             Value::Str(s) => s.trim().parse().ok(),
+            _ => None,
+        }
+    }
+
+    /// Borrow UL or OL values, including a single value.
+    pub fn as_u32s(&self) -> Option<&[u32]> {
+        match self {
+            Value::U32(v) => Some(std::slice::from_ref(v)),
+            Value::U32s(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    /// Borrow UV or OV values, including a single value.
+    pub fn as_u64s(&self) -> Option<&[u64]> {
+        match self {
+            Value::U64(v) => Some(std::slice::from_ref(v)),
+            Value::U64s(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    /// Extract exactly one UV or OV value.
+    pub fn as_u64(&self) -> Option<u64> {
+        match self.as_u64s()? {
+            [v] => Some(*v),
+            _ => None,
+        }
+    }
+
+    /// Borrow SV values, including a single value.
+    pub fn as_i64s(&self) -> Option<&[i64]> {
+        match self {
+            Value::I64(v) => Some(std::slice::from_ref(v)),
+            Value::I64s(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    /// Extract exactly one SV value.
+    pub fn as_i64(&self) -> Option<i64> {
+        match self.as_i64s()? {
+            [v] => Some(*v),
+            _ => None,
+        }
+    }
+
+    /// Borrow all attribute tag pointers.
+    pub fn as_tags(&self) -> Option<&[Tag]> {
+        match self {
+            Value::Tags(tags) => Some(tags),
             _ => None,
         }
     }
@@ -93,13 +173,22 @@ impl Value {
         }
     }
 
+    /// Extract a single binary 32-bit float without narrowing or parsing text.
+    pub fn as_f32(&self) -> Option<f32> {
+        match self.as_f32s()? {
+            [value] => Some(*value),
+            _ => None,
+        }
+    }
+
     /// Extracts the value as an `f64`.
     pub fn as_f64(&self) -> Option<f64> {
         match self {
             Value::F64(v) => Some(*v),
-            Value::F32(v) => Some(f64::from(*v)),
+            Value::F64s(v) if v.len() == 1 => Some(v[0]),
             Value::Str(s) => s.trim().parse().ok(),
-            _ => None,
+            Value::Strings(v) if v.len() == 1 => v[0].trim().parse().ok(),
+            _ => self.as_f32().map(f64::from),
         }
     }
 
@@ -111,17 +200,19 @@ impl Value {
         }
     }
 
-    /// Returns the slice of f32 values if this is `F32s`.
+    /// Borrow all binary 32-bit floats, including a single value.
     pub fn as_f32s(&self) -> Option<&[f32]> {
         match self {
+            Value::F32(v) => Some(std::slice::from_ref(v)),
             Value::F32s(v) => Some(v),
             _ => None,
         }
     }
 
-    /// Returns the slice of f64 values if this is `F64s`.
+    /// Borrow binary 64-bit floats, including a single value.
     pub fn as_f64s(&self) -> Option<&[f64]> {
         match self {
+            Value::F64(v) => Some(std::slice::from_ref(v)),
             Value::F64s(v) => Some(v),
             _ => None,
         }
@@ -168,6 +259,9 @@ impl Element {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Dataset {
     elements: BTreeMap<Tag, Element>,
+    // Encapsulated sequence items use the enclosing file's codec. File
+    // metadata itself must never be serialized inside the item.
+    pub(crate) inherited_codec: Option<Box<str>>,
 }
 
 impl Dataset {
@@ -175,11 +269,15 @@ impl Dataset {
     pub fn new() -> Self {
         Self {
             elements: BTreeMap::new(),
+            inherited_codec: None,
         }
     }
 
     /// Inserts an element. Replaces any existing element with the same tag.
     pub fn insert(&mut self, element: Element) {
+        if matches!(element.tag, tag::PIXEL_DATA | tag::TRANSFER_SYNTAX_UID) {
+            self.inherited_codec = None;
+        }
         self.elements.insert(element.tag, element);
     }
 
@@ -195,6 +293,9 @@ impl Dataset {
 
     /// Removes and returns the element with the given tag.
     pub fn remove(&mut self, tag: Tag) -> Option<Element> {
+        if tag == tag::PIXEL_DATA {
+            self.inherited_codec = None;
+        }
         self.elements.remove(&tag)
     }
 
@@ -221,9 +322,32 @@ impl Dataset {
         self.elements.values()
     }
 
+    pub(crate) fn group_elements(&self, group: u16) -> impl Iterator<Item = &Element> {
+        self.elements
+            .range(Tag::new(group, 0)..=Tag::new(group, u16::MAX))
+            .map(|(_, e)| e)
+    }
+
+    pub(crate) fn iter_mut(&mut self) -> impl Iterator<Item = &mut Element> {
+        self.elements.values_mut()
+    }
+
     /// Returns an iterator over all tags in ascending order.
     pub fn tags(&self) -> impl Iterator<Item = Tag> + '_ {
         self.elements.keys().copied()
+    }
+
+    /// Borrow the items of a sequence without copying their datasets.
+    pub fn get_sequence(&self, tag: Tag) -> Option<&[Dataset]> {
+        match &self.get(tag)?.value {
+            Value::Sequence(items) => Some(items),
+            _ => None,
+        }
+    }
+
+    /// Insert or replace an SQ element.
+    pub fn put_sequence(&mut self, tag: Tag, items: Vec<Dataset>) {
+        self.insert(Element::new(tag, Vr::SQ, Value::Sequence(items)));
     }
 
     /// Returns a string value for the given tag, trimming trailing whitespace/nulls.
@@ -241,9 +365,83 @@ impl Dataset {
         self.get(tag).and_then(|e| e.value.as_u32())
     }
 
+    /// Borrow UL or OL values for the given tag.
+    pub fn get_u32s(&self, tag: Tag) -> Option<&[u32]> {
+        self.get(tag)?.value.as_u32s()
+    }
+
+    /// Borrow UV or OV values, including a single value.
+    pub fn get_u64s(&self, tag: Tag) -> Option<&[u64]> {
+        self.get(tag)?.value.as_u64s()
+    }
+
+    /// Read exactly one UV or OV value.
+    pub fn get_u64(&self, tag: Tag) -> Option<u64> {
+        self.get(tag)?.value.as_u64()
+    }
+
+    /// Borrow SV values, including a single value.
+    pub fn get_i64s(&self, tag: Tag) -> Option<&[i64]> {
+        self.get(tag)?.value.as_i64s()
+    }
+
+    /// Read exactly one SV value.
+    pub fn get_i64(&self, tag: Tag) -> Option<i64> {
+        self.get(tag)?.value.as_i64()
+    }
+
+    /// Read a single AT pointer. Multiple pointers are available via [`Value::as_tags`].
+    pub fn get_tag(&self, tag: Tag) -> Option<Tag> {
+        match self.get(tag)?.value.as_tags()? {
+            [pointer] => Some(*pointer),
+            _ => None,
+        }
+    }
+
+    /// Insert or replace a single AT pointer.
+    pub fn put_tag(&mut self, tag: Tag, pointer: Tag) {
+        self.insert(Element::new(tag, Vr::AT, Value::Tags(vec![pointer])));
+    }
+
     /// Returns an i32 value for the given tag.
     pub fn get_i32(&self, tag: Tag) -> Option<i32> {
         self.get(tag).and_then(|e| e.value.as_i32())
+    }
+
+    /// Read one binary 32-bit float. Multi-valued fields return `None`.
+    pub fn get_f32(&self, tag: Tag) -> Option<f32> {
+        self.get(tag)?.value.as_f32()
+    }
+
+    /// Borrow binary 32-bit floats, including a single value.
+    pub fn get_f32s(&self, tag: Tag) -> Option<&[f32]> {
+        self.get(tag)?.value.as_f32s()
+    }
+
+    /// Borrow binary 64-bit floats, including a single value.
+    pub fn get_f64s(&self, tag: Tag) -> Option<&[f64]> {
+        self.get(tag)?.value.as_f64s()
+    }
+
+    /// Borrow the top-level ICC profile as stored. Does not parse its transform.
+    pub fn icc_profile(&self) -> Result<Option<&[u8]>, crate::DicosError> {
+        match self.get(tag::ICC_PROFILE) {
+            None => Ok(None),
+            Some(Element {
+                vr: Vr::OB,
+                value: Value::Bytes(data),
+                ..
+            }) => Ok(Some(data)),
+            Some(_) => Err(crate::modality::invalid(
+                tag::ICC_PROFILE,
+                "expected OB profile bytes",
+            )),
+        }
+    }
+
+    /// Borrow raw bytes, including any value padding retained by the reader.
+    pub fn get_bytes(&self, tag: Tag) -> Option<&[u8]> {
+        self.get(tag)?.value.as_bytes()
     }
 
     /// Returns an f64 value for the given tag.
@@ -314,16 +512,28 @@ impl Dataset {
         self.get_string(tag::MODALITY).unwrap_or("")
     }
 
-    /// Returns the Transfer Syntax UID, defaulting to Explicit VR Little Endian.
+    /// Returns the transfer syntax, including the enclosing codec for
+    /// encapsulated sequence items. Defaults to Explicit VR Little Endian.
     pub fn transfer_syntax(&self) -> TransferSyntax {
         self.get_string(tag::TRANSFER_SYNTAX_UID)
-            .map(|s| TransferSyntax::new(s.trim()))
+            .or(self.inherited_codec.as_deref())
+            .map(|s| TransferSyntax::new(s.trim_matches(|c: char| c == '\0' || c.is_whitespace())))
             .unwrap_or_else(|| TransferSyntax::new(transfer::EXPLICIT_VR_LITTLE_ENDIAN))
     }
 
     /// Returns `true` if the dataset uses an encapsulated transfer syntax.
     pub fn is_encapsulated(&self) -> bool {
         self.transfer_syntax().is_encapsulated()
+    }
+
+    // A change of encoding invalidates fragment offsets and lengths.
+    #[cfg(any(feature = "jpeg-xl", feature = "rle"))]
+    pub(crate) fn replace_pixel_storage(&mut self, uid: &str, vr: Vr, pd: PixelData) {
+        self.remove(tag::EXTENDED_OFFSET_TABLE);
+        self.remove(tag::EXTENDED_OFFSET_TABLE_LENGTHS);
+        self.remove(tag::ENCAPSULATED_PIXEL_DATA_VALUE_TOTAL_LENGTH);
+        self.put_string(tag::TRANSFER_SYNTAX_UID, Vr::UI, uid);
+        self.insert(Element::new(tag::PIXEL_DATA, vr, Value::PixelData(pd)));
     }
 
     /// Returns the pixel data element if present.
@@ -376,7 +586,9 @@ impl fmt::Display for Dataset {
 pub enum PixelData {
     /// Native uncompressed pixel data.
     Native {
-        /// The image frames as decoded pixels.
+        /// Decoded samples occupy ceil(Bits Allocated / 16) words each,
+        /// least significant word first. For 24-, 40- and 56-bit cells
+        /// the upper byte of the last word is zero.
         frames: Vec<Vec<u16>>,
     },
     /// Encapsulated compressed pixel data.
@@ -389,6 +601,18 @@ pub enum PixelData {
 }
 
 impl PixelData {
+    /// Length for (7FE0,0003) when only the last fragment of each frame needs padding. Includes
+    /// intermediate padding, excludes item headers and the last fragment's pad.
+    pub fn encapsulated_value_length(&self) -> Option<u64> {
+        let (last, preceding) = self.encapsulated_frames()?.split_last()?;
+        preceding
+            .iter()
+            .try_fold(last.len() as u64, |length, frame| {
+                let n = frame.len() as u64;
+                length.checked_add(n)?.checked_add(n % 2)
+            })
+    }
+
     /// Creates new native (uncompressed) pixel data from a single frame.
     pub fn native_single(data: Vec<u16>) -> Self {
         Self::Native { frames: vec![data] }
@@ -469,7 +693,8 @@ impl PixelData {
             .flat_map(|frame| frame.iter().copied())
     }
 
-    /// Returns the number of frames.
+    /// Number of stored frames or compressed codestreams. For JPEG 2000
+    /// Part 2 collections, use [`Dataset::number_of_frames`] for logical frames.
     pub fn num_frames(&self) -> usize {
         match self {
             PixelData::Native { frames } => frames.len(),
@@ -477,7 +702,8 @@ impl PixelData {
         }
     }
 
-    /// Returns `true` if the pixel data is compressed.
+    /// Returns `true` for encapsulated pixel storage, including encapsulated
+    /// uncompressed data. Check the transfer syntax to identify compression.
     pub fn is_compressed(&self) -> bool {
         matches!(self, PixelData::Encapsulated { .. })
     }

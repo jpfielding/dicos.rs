@@ -7,6 +7,7 @@
 use std::io::{self, Read, Write};
 
 use crate::huffman::{categorize, extend, HuffmanTable};
+use crate::{error::CodecError, Component};
 
 // ---------------------------------------------------------------------------
 // Bit reader (decoding)
@@ -38,51 +39,32 @@ impl<R: Read> BitReader<R> {
 
     /// Fill the internal buffer up to at least 24 bits (or until EOF / marker).
     ///
-    /// On encountering ANY marker (`0xFF` followed by a non-`0x00`, non-fill
-    /// byte -- including the restart markers RST0..RST7) the fill stops, records
-    /// the marker byte in [`BitReader::pending_marker`], and sets `eof` so the
-    /// bit-consuming paths zero-pad the tail.  It never continues past a marker.
+    /// Stop at any marker and retain its code for restart or scan handling.
+    /// A stuffed FF is data. T.81 B.1.1.2 allows fill bytes before markers.
     fn fill(&mut self) -> io::Result<()> {
-        let mut byte_buf = [0u8; 1];
+        let mut byte = [0u8; 1];
         while self.bits < 24 && !self.eof {
-            match self.reader.read(&mut byte_buf) {
-                Ok(0) => {
-                    self.eof = true;
-                    return Ok(());
-                }
-                Ok(_) => {
-                    let c = byte_buf[0];
-                    if c == 0xFF {
-                        // Read the next byte to check for stuffing vs marker
-                        match self.reader.read(&mut byte_buf) {
-                            Ok(0) => {
-                                // 0xFF at end of data
-                                self.eof = true;
-                                return Ok(());
-                            }
-                            Ok(_) => {
-                                let next = byte_buf[0];
-                                if next == 0x00 {
-                                    // Stuffed byte: emit 0xFF
-                                    self.buf = (self.buf << 8) | 0xFF;
-                                    self.bits += 8;
-                                } else {
-                                    // Any marker (RSTn, EOI, ...): stop reading
-                                    // and record it for the restart machinery.
-                                    self.pending_marker = Some(next);
-                                    self.eof = true;
-                                    return Ok(());
-                                }
-                            }
-                            Err(e) => return Err(e),
-                        }
-                    } else {
-                        self.buf = (self.buf << 8) | (c as u32);
-                        self.bits += 8;
-                    }
-                }
-                Err(e) => return Err(e),
+            if self.reader.read(&mut byte)? == 0 {
+                self.eof = true;
+                break;
             }
+            let value = byte[0];
+            if value == 0xff {
+                if self.reader.read(&mut byte)? == 0 {
+                    self.eof = true;
+                    break;
+                }
+                if byte[0] != 0 {
+                    while byte[0] == 0xff {
+                        self.reader.read_exact(&mut byte)?;
+                    }
+                    self.pending_marker = Some(byte[0]);
+                    self.eof = true;
+                    break;
+                }
+            }
+            self.buf = (self.buf << 8) | u32::from(value);
+            self.bits += 8;
         }
         Ok(())
     }
@@ -394,128 +376,211 @@ pub(crate) fn predict(
         2 => rb,
         3 => rc,
         4 => ra + rb - rc,
-        5 => ra + (rb - rc) / 2,
-        6 => rb + (ra - rc) / 2,
+        5 => ra + ((rb - rc) >> 1),
+        6 => rb + ((ra - rc) >> 1),
         7 => (ra + rb) / 2,
         _ => ra,
     }
 }
 
-// ---------------------------------------------------------------------------
-// Scan decode
-// ---------------------------------------------------------------------------
+#[derive(Clone, Copy)]
+pub(crate) struct Grid {
+    pub width: usize,
+    pub height: usize,
+    h: usize,
+    v: usize,
+}
 
-/// Decode a full scan of JPEG Lossless data into a flat pixel buffer.
-///
-/// `restart_interval` is the DRI value in MCUs (== samples, non-interleaved
-/// single-component lossless); `0` disables restarts.  Per T.81 H.1.1 it must
-/// be an integer multiple of `width` (validated by the caller), so restarts
-/// always fall on row boundaries.
-///
-/// Returns a `Vec<u16>` of length `width * height`.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn decode_scan<R: Read>(
-    reader: R,
-    ht: &HuffmanTable,
+pub(crate) fn grids(
     width: usize,
     height: usize,
+    sampling: &[(u8, u8)],
+) -> Result<Vec<Grid>, CodecError> {
+    if sampling.is_empty()
+        || sampling
+            .iter()
+            .any(|&(h, v)| !(1..=4).contains(&h) || !(1..=4).contains(&v))
+    {
+        return Err(CodecError::InvalidData(
+            "invalid JPEG sampling factors".into(),
+        ));
+    }
+    let max_h = sampling.iter().map(|s| s.0 as usize).max().unwrap();
+    let max_v = sampling.iter().map(|s| s.1 as usize).max().unwrap();
+    Ok(sampling
+        .iter()
+        .map(|&(h, v)| {
+            let (h, v) = (h as usize, v as usize);
+            Grid {
+                width: (width * h).div_ceil(max_h),
+                height: (height * v).div_ceil(max_v),
+                h,
+                v,
+            }
+        })
+        .collect())
+}
+
+/// T.81 A.2. A single-component scan always codes one sample per MCU.
+/// A multi-component scan groups H x V samples per participating component.
+pub(crate) struct Layout {
+    pub columns: usize,
+    rows: usize,
+    blocks: Vec<(usize, Grid)>,
+}
+
+impl Layout {
+    pub fn new(grids: &[Grid], channels: impl Iterator<Item = usize>) -> Result<Self, CodecError> {
+        let mut blocks: Vec<_> = channels.map(|c| (c, grids[c])).collect();
+        if blocks.len() == 1 {
+            blocks[0].1.h = 1;
+            blocks[0].1.v = 1;
+        }
+        if !(1..=4).contains(&blocks.len())
+            || blocks.iter().map(|(_, g)| g.h * g.v).sum::<usize>() > 10
+        {
+            return Err(CodecError::InvalidData(
+                "invalid JPEG lossless MCU size".into(),
+            ));
+        }
+        let g = blocks[0].1;
+        Ok(Self {
+            columns: g.width.div_ceil(g.h),
+            rows: g.height.div_ceil(g.v),
+            blocks,
+        })
+    }
+
+    // Each component needs the preceding line plus the V lines being
+    // reconstructed across the current MCU row. A restart resets only the
+    // first of those lines, even when V is greater than one (H.1.2.1).
+    fn walk(
+        &self,
+        precision: u8,
+        predictor: u8,
+        restart_rows: usize,
+        mut sample: impl FnMut(usize, usize, usize, bool, i32, Option<u8>) -> io::Result<i32>,
+    ) -> io::Result<()> {
+        let mut lines: Vec<_> = self
+            .blocks
+            .iter()
+            .map(|(_, g)| vec![vec![0; self.columns * g.h]; g.v + 1])
+            .collect();
+        let mut rst = 0;
+        for row in 0..self.rows {
+            let first = row == 0 || (restart_rows != 0 && row % restart_rows == 0);
+            let mut marker = None;
+            if first && row != 0 {
+                marker = Some(rst);
+                rst = (rst + 1) % 8;
+            }
+            for col in 0..self.columns {
+                for (slot, &(channel, g)) in self.blocks.iter().enumerate() {
+                    let rows = &mut lines[slot];
+                    for dy in 0..g.v {
+                        let y = row * g.v + dy;
+                        for dx in 0..g.h {
+                            let x = col * g.h + dx;
+                            let pred = predict(
+                                &rows[dy + 1],
+                                &rows[dy],
+                                x,
+                                first && dy == 0,
+                                predictor,
+                                precision,
+                            );
+                            // Replicate the edge for encoding. Decoding consumes
+                            // every padded sample but stores only the real ones.
+                            let index = y.min(g.height - 1) * g.width + x.min(g.width - 1);
+                            rows[dy + 1][x] = sample(
+                                slot,
+                                channel,
+                                index,
+                                x < g.width && y < g.height,
+                                pred,
+                                marker.take(),
+                            )?;
+                        }
+                    }
+                }
+            }
+            for rows in &mut lines {
+                let last = rows.len() - 1;
+                rows.swap(0, last);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn read_difference<R: Read>(
+    br: &mut BitReader<R>,
+    ht: &HuffmanTable,
+    precision: u8,
+    predictor: u8,
+    restart_interval: usize,
+) -> io::Result<i32> {
+    let category = match decode_huffman(br, ht) {
+        Err(e)
+            if e.kind() == io::ErrorKind::UnexpectedEof
+                && restart_interval == 0
+                && matches!(br.pending_marker(), Some(0xd0..=0xd7)) =>
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unexpected restart marker without DRI (H.1.1)",
+            ));
+        }
+        result => result?,
+    };
+    match category {
+        0 => Ok(0),
+        1..=15 => Ok(extend(br.read_bits(category)?, category)),
+        // Category 16 has no appended bits. Predictors 4–6 may overshoot
+        // the sample range even at 15-bit precision (T.81 H.1.2.2).
+        16 if precision == 16 || (precision == 15 && matches!(predictor, 4..=6)) => Ok(32768),
+        16 => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("SSSS category 16 impossible for predictor {predictor} at P' = {precision}"),
+        )),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("SSSS category {category} out of range (T.81 allows 0..=16)"),
+        )),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn decode_components<R: Read>(
+    reader: R,
+    planes: &mut [Component],
+    tables: &[&HuffmanTable],
+    layout: &Layout,
     precision: u8,
     predictor: u8,
     point_transform: u8,
     restart_interval: usize,
-) -> io::Result<Vec<u16>> {
-    // The codec operates entirely in the reduced domain P' = P - Pt.  The DPCM
-    // loop reconstructs P'-bit samples; each is shifted left by Pt on store.
+) -> io::Result<Option<u8>> {
     let p_prime = precision - point_transform;
     let max_val: i32 = (1i32 << p_prime) - 1;
     let mut br = BitReader::new(reader);
-
-    let mut pixels = vec![0u16; width * height];
-    let mut prev_row = vec![0i32; width];
-    let mut curr_row = vec![0i32; width];
-    let mut restart_index: u8 = 0;
-
-    for y in 0..height {
-        // Row-aligned restart boundary (H.1.1): after every `restart_interval`
-        // samples.  With `restart_interval % width == 0` this is `y` a nonzero
-        // multiple of `restart_interval / width`.
-        let restart_boundary = restart_interval > 0 && (y * width) % restart_interval == 0;
-        if restart_boundary && y > 0 {
-            br.read_restart(restart_index)?;
-            restart_index = (restart_index + 1) % 8;
-        }
-        // H.1.2.1: prediction restarts as at scan start, so the boundary row is
-        // a "first line" (as is the true top row).
-        let first_line = y == 0 || restart_boundary;
-
-        for x in 0..width {
-            // Decode Huffman symbol (SSSS = number of additional bits)
-            let ssss = match decode_huffman(&mut br, ht) {
-                Ok(v) => v,
-                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
-                    // A reader that stopped at a restart marker while no DRI was
-                    // declared is an illegal restart (H.1.1), not truncation.
-                    if restart_interval == 0 {
-                        if let Some(m) = br.pending_marker() {
-                            if (0xD0..=0xD7).contains(&m) {
-                                return Err(io::Error::new(
-                                    io::ErrorKind::InvalidData,
-                                    "unexpected restart marker without DRI (H.1.1)",
-                                ));
-                            }
-                        }
-                    }
-                    return Err(e);
-                }
-                Err(e) => return Err(e),
-            };
-
-            // T.81 permits SSSS only in 0..=16; a corrupted DHT can map a
-            // valid code to a larger symbol, which must be rejected before
-            // read_bits (a count > 24 is unrepresentable in the bit buffer).
-            if ssss > 16 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("SSSS category {ssss} out of range (T.81 allows 0..=16)"),
-                ));
+    layout.walk(
+        p_prime,
+        predictor,
+        restart_interval / layout.columns,
+        |slot, channel, index, valid, pred, marker| {
+            if let Some(rst) = marker {
+                br.read_restart(rst)?;
             }
-
-            // Read additional bits and sign-extend.  SSSS==16 is the T.81
-            // H.1.2.2 / Table H.2 special case: the modular difference 32768
-            // carries NO appended bits (it can only occur at P'==16).
-            let diff = if ssss == 16 {
-                // T.81 H.1.2.2 / Table H.2: category 16 (the modular difference
-                // 32768, no appended bits) is only legal when P' == 16. At lower
-                // reduced precision it must be rejected, not masked into a wrong
-                // sample.
-                if p_prime < 16 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!(
-                            "SSSS category 16 is only valid at P' == 16, got P' = {p_prime} (H.1.2.2)"
-                        ),
-                    ));
-                }
-                32768
-            } else if ssss > 0 {
-                let bits = br.read_bits(ssss)?;
-                extend(bits, ssss)
-            } else {
-                0
-            };
-
-            // Predict and reconstruct in the reduced domain.
-            let pred = predict(&curr_row, &prev_row, x, first_line, predictor, p_prime);
+            let ht = tables[slot];
+            let diff = read_difference(&mut br, ht, p_prime, predictor, restart_interval)?;
             let val = (pred + diff) & max_val;
-
-            curr_row[x] = val;
-            // Store back at full precision by re-applying the point transform.
-            pixels[y * width + x] = (val << point_transform) as u16;
-        }
-        std::mem::swap(&mut prev_row, &mut curr_row);
-        curr_row.fill(0);
-    }
-
+            if valid {
+                planes[channel].samples[index] = (val << point_transform) as u16;
+            }
+            Ok(val)
+        },
+    )?;
     // Without a DRI a restart marker is illegal (H.1.1): if the entropy reader
     // stopped on an RSTn while none was expected, reject the stream.
     if restart_interval == 0 {
@@ -529,89 +594,167 @@ pub(crate) fn decode_scan<R: Read>(
         }
     }
 
-    Ok(pixels)
+    if br.bits >= 8 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unconsumed entropy bytes after scan",
+        ));
+    }
+    Ok(br.pending_marker())
 }
 
 // ---------------------------------------------------------------------------
 // Scan encode
 // ---------------------------------------------------------------------------
 
-/// Encode a full scan of pixel data into JPEG Lossless format.
-///
-/// Writes the entropy-coded segment (no markers) to `writer`.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn encode_scan<W: Write>(
-    writer: W,
-    ht: &HuffmanTable,
-    pixels: &[u16],
-    width: usize,
-    height: usize,
+/// Both passes must visit the same samples, including replicated edges,
+/// and reset prediction at the same restart boundaries.
+fn differences(
+    pixel: impl Fn(usize, usize) -> u16,
+    layout: &Layout,
     precision: u8,
-    predictor: u8,
-    point_transform: u8,
-    restart_interval_rows: usize,
+    opts: &crate::ScanSpec,
+    mut emit: impl FnMut(usize, Option<u8>, u8, i32) -> io::Result<()>,
 ) -> io::Result<()> {
-    // Operate entirely in the reduced domain P' = P - Pt: every input sample is
-    // shifted right by Pt before entering the DPCM loop.
-    let p_prime = precision - point_transform;
-    let max_val: i32 = (1i32 << p_prime) - 1;
-    let mut bw = BitWriter::new(writer);
+    layout.walk(
+        precision - opts.point_transform,
+        opts.predictor,
+        opts.restart_interval_rows as usize,
+        |slot, channel, index, _, pred, marker| {
+            let val = i32::from(pixel(channel, index) >> opts.point_transform);
+            // Annex H uses 16-bit modular differences even at lower precision.
+            let diff = i32::from((val - pred) as i16);
+            emit(slot, marker, categorize(diff), diff)?;
+            Ok(val)
+        },
+    )
+}
 
-    let mut prev_row = vec![0i32; width];
-    let mut curr_row = vec![0i32; width];
-    let mut restart_index: u8 = 0;
+pub(crate) fn histograms(
+    pixel: impl Fn(usize, usize) -> u16,
+    layout: &Layout,
+    precision: u8,
+    opts: &crate::ScanSpec,
+) -> io::Result<Vec<crate::huffman::Histogram>> {
+    let mut counts = vec![[0; 17]; layout.blocks.len()];
+    differences(pixel, layout, precision, opts, |slot, _, category, _| {
+        counts[slot][category as usize] += 1;
+        Ok(())
+    })?;
+    Ok(counts)
+}
 
-    for y in 0..height {
-        // Row-aligned restart boundary (H.1.1): emit RSTn before every
-        // `restart_interval_rows` rows, but never after the final row.
-        let restart_boundary = restart_interval_rows > 0 && y % restart_interval_rows == 0;
-        if restart_boundary && y > 0 {
-            bw.write_restart(restart_index)?;
-            restart_index = (restart_index + 1) % 8;
-        }
-        // H.1.2.1: the boundary row (and the true top row) restarts prediction.
-        let first_line = y == 0 || restart_boundary;
-
-        for x in 0..width {
-            let val = (pixels[y * width + x] >> point_transform) as i32;
-            curr_row[x] = val;
-
-            let pred = predict(&curr_row, &prev_row, x, first_line, predictor, p_prime);
-
-            // Compute modular difference
-            let mut diff = (val - pred) & max_val;
-            if diff > max_val / 2 {
-                diff -= max_val + 1;
-            }
-
-            let ssss = categorize(diff);
-
-            // Write Huffman code for SSSS
-            if let Some((code, size)) = ht.encode_symbol(ssss) {
-                bw.write_bits(code as u32, size)?;
-            }
-
-            // Write additional bits.  SSSS==16 is the T.81 H.1.2.2 / Table H.2
-            // special case for the modular difference 32768: NO appended bits.
-            if ssss > 0 && ssss < 16 {
-                let additional = if diff < 0 {
-                    (diff + (1 << ssss) - 1) as u32
-                } else {
-                    diff as u32
-                };
-                bw.write_bits(additional, ssss)?;
+pub(crate) fn encode_components<W: Write>(
+    writer: W,
+    tables: [Option<&HuffmanTable>; 4],
+    selectors: &[u8; 4],
+    pixel: impl Fn(usize, usize) -> u16,
+    layout: &Layout,
+    precision: u8,
+    opts: &crate::ScanSpec,
+) -> io::Result<()> {
+    // Direct category lookup avoids searching HUFFVAL for every sample.
+    let mut codes = [[(0u16, 0u8); 17]; 4];
+    for (dest, table) in codes.iter_mut().zip(tables) {
+        let Some(table) = table else { continue };
+        for (i, &category) in table.values.iter().enumerate() {
+            if let Some(entry) = dest.get_mut(category as usize) {
+                *entry = (table.codes[i], table.sizes[i]);
             }
         }
-        std::mem::swap(&mut prev_row, &mut curr_row);
-        curr_row.fill(0);
     }
-
-    bw.flush()?;
-    Ok(())
+    let mut bw = BitWriter::new(writer);
+    differences(
+        pixel,
+        layout,
+        precision,
+        opts,
+        |slot, marker, category, diff| {
+            if let Some(rst) = marker {
+                bw.write_restart(rst)?;
+            }
+            let id = usize::from(selectors[slot]);
+            let (code, size) = codes[id][category as usize];
+            debug_assert_ne!(size, 0);
+            bw.write_bits(u32::from(code), size)?;
+            // T.81 H.1.2.2: category 16 has no appended bits.
+            if (1..16).contains(&category) {
+                let additional = if diff < 0 {
+                    diff + (1 << category) - 1
+                } else {
+                    diff
+                };
+                bw.write_bits(additional as u32, category)?;
+            }
+            Ok(())
+        },
+    )?;
+    bw.flush().map(|_| ())
 }
 
 #[cfg(test)]
 mod tests {
+    #[allow(clippy::too_many_arguments)]
+    fn encode_scan<W: Write>(
+        w: W,
+        ht: &HuffmanTable,
+        pixels: &[u16],
+        width: usize,
+        height: usize,
+        precision: u8,
+        predictor: u8,
+        pt: u8,
+        rows: usize,
+    ) -> io::Result<()> {
+        let grid = grids(width, height, &[(1, 1)]).unwrap();
+        let layout = Layout::new(&grid, 0..1).unwrap();
+        let opts = crate::ScanSpec {
+            components: vec![0],
+            predictor,
+            point_transform: pt,
+            restart_interval_rows: rows as u16,
+        };
+        encode_components(
+            w,
+            [Some(ht), None, None, None],
+            &[0; 4],
+            |_, i| pixels[i],
+            &layout,
+            precision,
+            &opts,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn decode_scan<R: Read>(
+        r: R,
+        ht: &HuffmanTable,
+        width: usize,
+        height: usize,
+        precision: u8,
+        predictor: u8,
+        pt: u8,
+        interval: usize,
+    ) -> io::Result<Vec<u16>> {
+        let mut planes = [Component {
+            id: 1,
+            sampling: (1, 1),
+            samples: vec![0; width * height],
+        }];
+        let grid = grids(width, height, &[(1, 1)]).unwrap();
+        let layout = Layout::new(&grid, 0..1).unwrap();
+        decode_components(
+            r,
+            &mut planes,
+            &[ht],
+            &layout,
+            precision,
+            predictor,
+            pt,
+            interval,
+        )?;
+        Ok(std::mem::take(&mut planes[0].samples))
+    }
+
     use super::*;
 
     // -----------------------------------------------------------------------
@@ -850,7 +993,7 @@ mod tests {
         assert_eq!(decoded, pixels);
     }
 
-    /// SSSS=16 is only legal at P' == 16 (H.1.2.2). The same entropy carrying a
+    /// Predictor 1 requires 16-bit precision for SSSS=16. The same entropy carrying a
     /// category-16 code, decoded as a lower-precision (P' < 16) stream, must be
     /// rejected instead of masking the 32768 difference into a wrong sample.
     #[test]

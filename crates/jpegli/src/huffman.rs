@@ -139,6 +139,37 @@ impl HuffmanTable {
         None
     }
 
+    /// An installed decoder table may contain
+    /// symbols outside Annex H, duplicates or an all-ones padding code.
+    pub(crate) fn encoding_lengths(&self) -> Option<[u8; 17]> {
+        if self.values.is_empty() {
+            return None;
+        }
+        let mut lengths = [0; 17];
+        for (i, &symbol) in self.values.iter().enumerate() {
+            let entry = lengths.get_mut(symbol as usize)?;
+            let size = self.sizes[i];
+            if *entry != 0 || u32::from(self.codes[i]) + 1 == 1u32 << size {
+                return None;
+            }
+            *entry = size;
+        }
+        Some(lengths)
+    }
+
+    /// Count category bits only.
+    pub(crate) fn encoding_cost(&self, hist: &Histogram) -> Option<u64> {
+        let lengths = self.encoding_lengths()?;
+        let mut cost = 0;
+        for (&count, len) in hist.iter().zip(lengths) {
+            if count != 0 && len == 0 {
+                return None;
+            }
+            cost += count * u64::from(len);
+        }
+        Some(cost)
+    }
+
     /// Slow-path decode: given a sequence of bits accumulated so far and the
     /// current bit length, check if there is a matching code.
     ///
@@ -237,9 +268,150 @@ pub(crate) fn build_default_table() -> HuffmanTable {
     HuffmanTable::from_bits_values(bits, values)
 }
 
+/// Frequencies of the 17 possible modular difference categories.
+pub(crate) type Histogram = [u64; 17];
+
+/// T.81 K.2. Include a spare leaf so no category gets an all-ones code.
+/// Each heap node carries the bit mask of its leaves, with bit 0 reserved.
+fn optimized(hist: &Histogram) -> HuffmanTable {
+    use std::{cmp::Reverse, collections::BinaryHeap};
+    let mut heap = BinaryHeap::new();
+    heap.push(Reverse((1u64, 1u32)));
+    let mut values = Vec::new();
+    for (i, &count) in hist.iter().enumerate() {
+        if count != 0 {
+            heap.push(Reverse((count, 2u32 << i)));
+            values.push(i as u8);
+        }
+    }
+    debug_assert!(!values.is_empty());
+    let mut depths = [0usize; 18];
+    while heap.len() > 1 {
+        let Reverse((a, left)) = heap.pop().unwrap();
+        let Reverse((b, right)) = heap.pop().unwrap();
+        let mut mask = left | right;
+        heap.push(Reverse((a + b, mask)));
+        while mask != 0 {
+            depths[mask.trailing_zeros() as usize] += 1;
+            mask &= mask - 1;
+        }
+    }
+    let mut counts = [0u8; 18];
+    for depth in depths {
+        if depth != 0 {
+            counts[depth] += 1;
+        }
+    }
+    // Eighteen leaves can exceed the 16-bit limit by at most one level.
+    // K.3 replaces a deepest pair by its parent and splits a shorter leaf.
+    if counts[17] != 0 {
+        let short = (1..16).rev().find(|&i| counts[i] != 0).unwrap();
+        counts[short] -= 1;
+        counts[short + 1] += 2;
+        counts[16] += 1;
+    }
+    let mut bits = [0; 17];
+    bits.copy_from_slice(&counts[..17]);
+    let last = bits.iter().rposition(|&n| n > 0).unwrap();
+    bits[last] -= 1;
+    values.sort_unstable_by_key(|&s| (Reverse(hist[s as usize]), s));
+    HuffmanTable::from_bits_values(bits, values)
+}
+
+/// Compare all partitions of the scan components into shared DC tables.
+/// Additional magnitude bits are identical. Stuffing and final padding can vary.
+pub(crate) fn scan_tables(histograms: &[Histogram]) -> (Vec<HuffmanTable>, [u8; 4]) {
+    fn cost(table: &HuffmanTable, hist: &Histogram) -> u64 {
+        let definition = 8 * (17 + table.values.len() as u64);
+        definition
+            + table
+                .values
+                .iter()
+                .zip(&table.sizes)
+                .map(|(&symbol, &len)| hist[symbol as usize] * u64::from(len))
+                .sum::<u64>()
+    }
+    if let [only] = histograms {
+        return (vec![optimized(only)], [0; 4]);
+    }
+    // A scan has at most four slots. Compute one candidate per nonempty
+    // subset and the cheapest partition for each subset in increasing order.
+    let all = (1usize << histograms.len()) - 1;
+    let mut candidates = Vec::with_capacity(all);
+    let mut costs = [0; 16];
+    let mut best = [0; 16];
+    let mut first = [0; 16];
+    for mask in 1..=all {
+        let mut combined = [0; 17];
+        for (slot, hist) in histograms.iter().enumerate() {
+            if mask & (1 << slot) != 0 {
+                for (sum, n) in combined.iter_mut().zip(hist) {
+                    *sum += n;
+                }
+            }
+        }
+        let table = optimized(&combined);
+        costs[mask] = cost(&table, &combined);
+        candidates.push(Some(table));
+        best[mask] = costs[mask];
+        first[mask] = mask;
+        // Number tables in first-use order. The first group must include
+        // the lowest remaining slot. Prefer a shared table on a tie.
+        for group in 1..mask {
+            if group & mask != group || group.trailing_zeros() != mask.trailing_zeros() {
+                continue;
+            }
+            let total = costs[group] + best[mask ^ group];
+            if total < best[mask] {
+                best[mask] = total;
+                first[mask] = group;
+            }
+        }
+    }
+    let mut selectors = [0; 4];
+    let mut tables = Vec::new();
+    let mut remaining = all;
+    while remaining != 0 {
+        let group = first[remaining];
+        for (slot, selector) in selectors.iter_mut().enumerate() {
+            if group & (1 << slot) != 0 {
+                *selector = tables.len() as u8;
+            }
+        }
+        tables.push(candidates[group - 1].take().unwrap());
+        remaining ^= group;
+    }
+    (tables, selectors)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn optimized_codes_reserve_all_ones_and_limit_depth() {
+        let skew = std::array::from_fn(|i| 1 << i);
+        let mut single = [0; 17];
+        single[16] = 42;
+        for hist in [single, [1; 17], skew] {
+            let table = optimized(&hist);
+            assert!(bits_valid(&table.bits));
+            assert_eq!(table.values.len(), hist.iter().filter(|&&n| n > 0).count());
+            for (symbol, &n) in hist.iter().enumerate() {
+                let code = table.encode_symbol(symbol as u8);
+                if n == 0 {
+                    assert!(code.is_none());
+                    continue;
+                }
+                let (word, len) = code.unwrap();
+                assert!((1..=16).contains(&len));
+                assert!(u32::from(word) < (1 << len) - 1);
+                assert_eq!(table.decode_slow(word, len), Some(symbol as u8));
+            }
+        }
+        assert_eq!(optimized(&single).encode_symbol(16), Some((0, 1)));
+        assert_eq!(optimized(&skew).sizes.last(), Some(&16));
+    }
 
     #[test]
     fn categorize_zero() {

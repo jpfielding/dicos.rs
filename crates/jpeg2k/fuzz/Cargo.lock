@@ -105,7 +105,7 @@ dependencies = [
 
 [[package]]
 name = "pure_jpeg2k"
-version = "4.0.0"
+version = "4.0.1"
 dependencies = [
  "half",
  "thiserror",

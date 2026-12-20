@@ -322,17 +322,6 @@ jobs:
       - name: Verify JPEG XL metadata against Brotli
         run: cargo test --locked -p dicos --features jpeg-xl-compression --test jxl_brotli_interop -- --ignored
 
-      - name: JPEG-LS Part 1 conformance (ITU-T T.87 Annex E)
-        run: |
-          dir="$RUNNER_TEMP/t87"
-          mkdir -p "$dir"
-          curl -fsSL --retry 3 'https://www.itu.int/rec/dologin_pub.asp?lang=e&id=T-REC-T.87-199806-I!!ZPF-E&type=items' -o "$dir/t87.zip"
-          echo "c54f20d167485399d2094d3375151d2ec31535d4c32d92fb929b15fc364ea41a  $dir/t87.zip" | sha256sum -c -
-          unzip -p "$dir/t87.zip" software/T87/Software.zip > "$dir/soft.zip"
-          unzip -p "$dir/soft.zip" software/T87/jlsimgV100.zip > "$dir/images.zip"
-          unzip -q "$dir/images.zip" -d "$dir"
-          T87_FIXTURES="$dir" cargo test --locked --release -p pure_jpegls --test interop annex_e -- --ignored --exact
-
       - name: JPEG-LS Part 2 conformance (ITU-T T.870 Annex I)
         run: |
           archive="$RUNNER_TEMP/t870.zip"
@@ -358,6 +347,16 @@ jobs:
 
       - name: Install CharLS reference decoder
         run: sudo apt-get install -y libcharls-dev
+
+      - name: JPEG-LS Part 1 conformance (ITU-T T.87 Annex E)
+        run: |
+          # The verified CharLS archive contains the identical ITU vectors in lowercase.
+          dir="$RUNNER_TEMP/t87"
+          mkdir -p "$dir"
+          for file in "$RUNNER_TEMP"/charls3/test/data/conformance/*.{pgm,jls}; do
+            cp "$file" "$dir/$(basename "$file" | tr '[:lower:]' '[:upper:]')"
+          done
+          T87_FIXTURES="$dir" cargo test --locked --release -p pure_jpegls --test interop annex_e -- --ignored --exact
 
       - name: jpegls interop (RGB encode via CharLS and fixture decode)
         run: DICOS_CHARLS_INTEROP=1 cargo test -p pure_jpegls --test charls_encode_interop --test incremental_stride --test incremental_layout --test interop -- --nocapture

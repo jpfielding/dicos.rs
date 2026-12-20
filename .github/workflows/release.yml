@@ -36,7 +36,7 @@ jobs:
         run: |
           tag="${GITHUB_REF_NAME#v}"
           crate_version="$(cargo metadata --format-version 1 --no-deps \
-            | python3 -c "import sys,json; print(next(p['version'] for p in json.load(sys.stdin)['packages'] if p['name']=='dicos'))")"
+            | jq -er '.packages[] | select(.name == "dicos") | .version')"
           if [ "$tag" != "$crate_version" ]; then
             echo "::error::tag v$tag does not match Cargo version $crate_version"
             exit 1

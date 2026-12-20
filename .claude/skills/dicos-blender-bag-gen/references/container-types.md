@@ -109,11 +109,6 @@ Cross-body, flap closure, moderate size.
 
 When generating varied training data, pick container type randomly:
 
-```python
-import random
-containers = ['carry_on', 'backpack', 'purse', 'duffel', 'laptop_bag', 'messenger']
-weights    = [0.30,       0.25,       0.15,    0.10,     0.10,         0.10]
-choice = random.choices(containers, weights=weights, k=1)[0]
-```
+Use 30% carry-on, 25% backpack, 15% purse and 10% each for duffel, laptop bag and messenger bag.
 
 Carry-on rollers and backpacks are the most common checkpoint items.

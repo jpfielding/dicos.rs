@@ -16,30 +16,9 @@ binary.
 
 ## Source images
 
-Generated deterministically by this Python snippet (no external inputs):
+Deterministic fixture generation
 
-```python
-import struct
-def wpgm(path, w, h, px, mv=65535):
-    with open(path, 'wb') as f:
-        f.write(f"P5\n{w} {h}\n{mv}\n".encode())
-        fmt = '>H' if mv > 255 else 'B'
-        f.write(b''.join(struct.pack(fmt, s & (0xffff if mv > 255 else 0xff)) for s in px))
-
-# 16-bit gradient
-wpgm("g16.pgm", 16, 16, [(x*4096 + y*63) & 0xffff for y in range(16) for x in range(16)])
-
-# 16-bit pseudo-random (LCG) — exercises large modular differences incl. SSSS=16
-st = 0x1234567
-def rnd():
-    global st
-    st = (st*6364136223846793005 + 1442695040888963407) & 0xffffffffffffffff
-    return (st >> 33) & 0xffff
-wpgm("r16.pgm", 16, 16, [rnd() for _ in range(256)])
-
-# 8-bit gradient
-wpgm("g8.pgm", 16, 16, [(x*16 + y) & 0xff for y in range(16) for x in range(16)], mv=255)
-```
+Use 16 × 16 images. For `g16` take the low 16 bits of 4096x + 63y. For `g8` use 16x + y. Seed `r16` with 0x1234567. Write binary P5 in row order with big-endian 16-bit words or bytes for 8-bit samples. For random pixels multiply the state by 6364136223846793005 and add 1442695040888963407 modulo 2⁶⁴, then take bits 33 through 48 (zero-based).
 
 ## Stream generation
 

@@ -54,29 +54,26 @@ Grounded in real CT attenuation values at ~140kV. `stored = HU + 1024`.
 
 ## Material Name Map
 
-```python
-DENSITY_MAP = {
-    # Stored uint16 values (HU + 1024)
-    'CT_Underwear':      224,   # loose cotton, ~60% air, -800 HU
-    'CT_Fabric_Low':     424,   # folded t-shirts, chinos, -600 HU
-    'CT_Paper':          524,   # books, cardboard, -500 HU
-    'CT_Denim':          624,   # jeans, canvas, heavy fabric, -400 HU
-    'CT_Wood':           724,   # wooden handles, bats, -300 HU
-    'CT_Leather':        824,   # belts, purse body, shoe leather, -200 HU
-    'CT_Food':           1124,  # fruit, sandwich, organic food, +100 HU
-    'CT_Liquid_Medium':  1024,  # water, shampoo, drinks, 0 HU (water)
-    'CT_BagShell':       1074,  # nylon/polyester bag fabric, +50 HU
-    'CT_Tray':           1174,  # polypropylene tray, +150 HU
-    'CT_Glass':          2024,  # glass bottles, perfume, lenses, +1000 HU
-    'CT_Electronics':    2524,  # PCBs, screens, circuit boards, +1500 HU
-    'CT_Aluminum':       3024,  # aluminum frame, foil, cans, +2000 HU
-    'CT_Battery':        4024,  # lithium cells, power banks, +3000 HU
-    'CT_Metal_High':     7024,  # steel zippers, knife blades, screws, +6000 HU
-    'CT_Brass':          8024,  # keys, buckles, ammo casings, +7000 HU
-    'CT_Copper':         9024,  # wire cores, connectors, +8000 HU
-    'CT_Threat_Metal':   7024,  # same as steel — a knife IS steel, +6000 HU
-}
-```
+| Material | Stored value (HU + 1024) | Description |
+|---|---:|---|
+| CT_Underwear | 224 | loose cotton, ~60% air, -800 HU |
+| CT_Fabric_Low | 424 | folded t-shirts, chinos, -600 HU |
+| CT_Paper | 524 | books, cardboard, -500 HU |
+| CT_Denim | 624 | jeans, canvas, heavy fabric, -400 HU |
+| CT_Wood | 724 | wooden handles, bats, -300 HU |
+| CT_Leather | 824 | belts, purse body, shoe leather, -200 HU |
+| CT_Food | 1124 | fruit, sandwich, organic food, +100 HU |
+| CT_Liquid_Medium | 1024 | water, shampoo, drinks, 0 HU (water) |
+| CT_BagShell | 1074 | nylon/polyester bag fabric, +50 HU |
+| CT_Tray | 1174 | polypropylene tray, +150 HU |
+| CT_Glass | 2024 | glass bottles, perfume, lenses, +1000 HU |
+| CT_Electronics | 2524 | PCBs, screens, circuit boards, +1500 HU |
+| CT_Aluminum | 3024 | aluminum frame, foil, cans, +2000 HU |
+| CT_Battery | 4024 | lithium cells, power banks, +3000 HU |
+| CT_Metal_High | 7024 | steel zippers, knife blades, screws, +6000 HU |
+| CT_Brass | 8024 | keys, buckles, ammo casings, +7000 HU |
+| CT_Copper | 9024 | wire cores, connectors, +8000 HU |
+| CT_Threat_Metal | 7024 | same as steel — a knife IS steel, +6000 HU |
 
 **Notes:**
 - `CT_Threat_Metal` uses the same value as `CT_Metal_High` (steel) because a steel knife blade IS steel — it has no special magical density. The threat is identified by shape/context in the TDR, not by a different attenuation value.

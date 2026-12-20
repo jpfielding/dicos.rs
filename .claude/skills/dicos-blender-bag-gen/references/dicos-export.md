@@ -14,40 +14,7 @@ The export produces up to two DICOS files:
 The Blender voxelizer writes a raw binary file (see [voxelization.md](voxelization.md) for format). It also writes a JSON sidecar with threat metadata if threats are present.
 
 Save both to the project `tmp/` directory:
-```python
-# In Blender Python, at end of voxelization:
-import json
-
-# Save raw volume
-with open('tmp/voxels.raw', 'wb') as f:
-    f.write(struct.pack('<III', RES_X, RES_Y, RES_Z))
-    f.write(struct.pack('<ddd', spacing_x_mm, spacing_y_mm, spacing_z_mm))
-    f.write(struct.pack('<ddd', origin_x_mm, origin_y_mm, origin_z_mm))
-    volume.tofile(f)
-
-# Save threat metadata (if threats present)
-threats = []
-for name, info in threat_objects.items():
-    obj_parts = info['objects']
-    all_corners = []
-    for obj_name in obj_parts:
-        obj = bpy.data.objects[obj_name]
-        corners = [obj.matrix_world @ Vector(v) for v in obj.bound_box]
-        all_corners.extend(corners)
-    threats.append({
-        'label': info['label'],
-        'category': info['category'],       # DICOS Threat Category
-        'flag': info['flag'],               # Assessment Flag
-        'probability': info['probability'],
-        'bbox_mm': {
-            'min': [min(c[i] for c in all_corners) * 1000 for i in range(3)],
-            'max': [max(c[i] for c in all_corners) * 1000 for i in range(3)],
-        }
-    })
-
-with open('tmp/threats.json', 'w') as f:
-    json.dump({'threats': threats}, f, indent=2)
-```
+Write `voxels.raw` with little-endian XYZ dimensions (three unsigned 32-bit integers), spacing and origin in mm (two triples of 64-bit floats), then the voxel data. In `threats.json`, store a `threats` array with label, category, flag, probability and `bbox_mm` containing world-space `min` and `max` triples across all parts.
 
 ## Step 2: Build CT Image with Go
 

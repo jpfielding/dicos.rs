@@ -45,40 +45,13 @@ Map TSA prohibited item types to DICOS Threat Categories:
 
 When placing threat items in the Blender scene, record their world-space bounding boxes:
 
-```python
-threat_objects = []
-
-# After placing a knife, for example:
-knife_parts = ['CT_Knife_Blade', 'CT_Knife_Handle', 'CT_Knife_Tang']
-all_corners = []
-for name in knife_parts:
-    obj = bpy.data.objects[name]
-    corners = [obj.matrix_world @ Vector(v) for v in obj.bound_box]
-    all_corners.extend(corners)
-
-threat_objects.append({
-    'label': 'Kitchen knife',
-    'category': 'METAL',           # DICOS Threat Category
-    'flag': 'HIGH_THREAT',         # DICOS Assessment Flag
-    'probability': 0.95,
-    'bb_min': [min(c[i] for c in all_corners) for i in range(3)],
-    'bb_max': [max(c[i] for c in all_corners) for i in range(3)],
-})
-```
+Transform all eight bounding-box corners of each part into world coordinates. Collect the per-axis minima and maxima over the complete object and record its label, category, assessment flag and probability.
 
 ### Step 2: Convert Bounding Box to Volume Coordinates
 
 After voxelization, convert Blender world-space (meters) to DICOS volume coordinates (mm):
 
-```python
-# Blender meters → DICOS mm
-bb_min_mm = [b * 1000 for b in bb_min]  # x, y, z in mm
-bb_max_mm = [b * 1000 for b in bb_max]
-
-# Adjust relative to volume origin
-bb_min_vol = [bb_min_mm[i] - origin_mm[i] for i in range(3)]
-bb_max_vol = [bb_max_mm[i] - origin_mm[i] for i in range(3)]
-```
+Multiply both XYZ bounds by 1,000 to convert meters to millimeters.
 
 ### Step 3: Write TDR Using dicos.go Library
 

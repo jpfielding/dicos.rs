@@ -4488,3 +4488,20 @@ fn public_jpeg_icc_segments() {
     let duplicate = frame("icc-after-SOF.jpg", transfer::JPEG_BASELINE);
     assert!(duplicate.jpeg_icc_profile(0).is_err());
 }
+
+#[cfg(feature = "rle")]
+#[test]
+#[ignore = "requires pydicom test files"]
+fn public_rgb32_rle_frames() {
+    let wide = fixture("SC_rgb_rle_32bit_2frame.dcm");
+    let reference = fixture("SC_rgb_rle_2frame.dcm");
+    for i in 0..2 {
+        let rgb = wide.rgb32_frame(i).unwrap();
+        let expected = reference.rgb_frame(i).unwrap();
+        assert_eq!(rgb.data().len(), 10000);
+        assert_eq!(expected.data().len(), rgb.data().len());
+        for (pixel, original) in rgb.data().iter().zip(expected.data()) {
+            assert_eq!(*pixel, original.map(|v| u32::from(v) * 0x01010101));
+        }
+    }
+}

@@ -1,3 +1,4 @@
+#![cfg(feature = "encode")]
 //! Enable DICOS_INTEROP=1 with TurboJPEG 3 headers and library available.
 use jpegli::{encode_rgb, DecodeOptions, EncodeOptions};
 use std::{

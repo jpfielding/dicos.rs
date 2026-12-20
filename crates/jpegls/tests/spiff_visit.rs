@@ -1,3 +1,4 @@
+#![cfg(feature = "encode")]
 use jpegls::{encode, read_spiff, visit_spiff_entries, write_spiff, SpiffEntry, SpiffHeader};
 
 fn wrapped() -> Vec<u8> {

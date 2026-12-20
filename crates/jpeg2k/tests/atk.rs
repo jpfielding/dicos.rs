@@ -1,3 +1,4 @@
+#![cfg(feature = "encode")]
 use jpeg2k::{
     decode_planar, encode_planar, ComponentPlane, DecodeOptions, Jpeg2kOptions, PlanarImage,
 };

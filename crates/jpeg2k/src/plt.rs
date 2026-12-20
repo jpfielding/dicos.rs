@@ -1,13 +1,16 @@
 //! Packet lengths for JPEG 2000 tiles and tile-parts.
+#[cfg(any(feature = "encode", test))]
 use crate::{markers::MARKER_PLT, CodecError};
 
 #[derive(Default)]
+#[cfg(any(feature = "encode", test))]
 pub(crate) struct Writer {
     bytes: Vec<u8>,
     start: usize,
     next: u16,
 }
 
+#[cfg(any(feature = "encode", test))]
 impl Writer {
     /// Nplm counts only encoded lengths, excluding the five-byte PLT header.
     /// A second PLT segment implies the first already exceeded this limit.

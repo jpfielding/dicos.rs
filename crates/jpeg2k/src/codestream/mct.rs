@@ -708,6 +708,7 @@ impl Pipeline {
 
 // Apply the component wavelet after converting the tile to float so the
 // spatial transform sees the full fractional coefficients (T.801 J.3.2).
+#[cfg(any(feature = "encode", test))]
 fn forward_97<T>(planes: &mut [Plane<T>], channels: usize, levels: &[(usize, usize)]) {
     let mut samples: Vec<_> = planes
         .iter_mut()
@@ -743,6 +744,7 @@ fn forward_97<T>(planes: &mut [Plane<T>], channels: usize, levels: &[(usize, usi
 /// Planes are frame-major with `channels` adjacent planes per frame. Each
 /// channel is transformed independently. Pass actual signed or unsigned
 /// values, with the reconstructed precision and sign in `options`.
+#[cfg(any(feature = "encode", test))]
 pub fn encode_component_wavelet(
     planes: Vec<Vec<i64>>,
     width: u32,
@@ -759,6 +761,7 @@ pub fn encode_component_wavelet(
 
 // J-13 and J-15 with unit prediction from the previous frame. Traverse
 // backwards so the predictor always reads the original sample.
+#[cfg(any(feature = "encode", test))]
 fn differences(planes: &mut [Vec<i64>], channels: usize) {
     for i in (channels..planes.len()).rev() {
         let (before, after) = planes.split_at_mut(i);
@@ -1011,6 +1014,7 @@ impl Encoding {
     }
 }
 
+#[cfg(any(feature = "encode", test))]
 fn coded_frames(
     transform: &ComponentTransform,
     frames: usize,
@@ -1046,6 +1050,7 @@ fn kind(transform: &ComponentTransform) -> u8 {
     }
 }
 
+#[cfg(any(feature = "encode", test))]
 fn analyze(
     mut planes: Vec<Vec<i64>>,
     channels: usize,
@@ -1388,6 +1393,7 @@ impl Encoding {
 
 // Assemble the transformed tiles before writing SIZ. The largest coefficient
 // across all selected transforms determines the shared coded precision.
+#[cfg(any(feature = "encode", test))]
 fn place_tile<T: Copy>(output: &mut [T], input: &[T], bounds: Rect, tile: Rect) {
     let width = bounds.width() as usize;
     let x = (tile.x0 - bounds.x0) as usize;
@@ -1397,6 +1403,7 @@ fn place_tile<T: Copy>(output: &mut [T], input: &[T], bounds: Rect, tile: Rect) 
     }
 }
 
+#[cfg(any(feature = "encode", test))]
 fn adjust_wavelet_offsets(
     coded: &mut [Plane<i64>],
     transform: &ComponentTransform,
@@ -1452,6 +1459,7 @@ fn adjust_wavelet_offsets(
 /// values using the precision and signedness specified in `options`.
 /// Scalar quantization uses floating-point coefficients, including above 32 bits.
 /// At 38 bits the final reversible subband coefficients must fit 37 magnitude planes.
+#[cfg(any(feature = "encode", test))]
 pub fn encode_component_planes(
     planes: Vec<Vec<i64>>,
     width: u32,

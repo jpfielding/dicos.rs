@@ -1,3 +1,4 @@
+#![cfg(feature = "encode")]
 //! Independent single-coefficient reference streams for 31–38 bit samples.
 use jpeg2k::{decode_gray64, encode_gray64, error::CodecError, Jpeg2kOptions};
 

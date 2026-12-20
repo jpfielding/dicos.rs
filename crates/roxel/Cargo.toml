@@ -16,7 +16,7 @@ name = "roxel"
 path = "src/main.rs"
 
 [dependencies]
-dicos = { workspace = true, features = ["all-codecs"] }
+dicos = { workspace = true, features = ["all-decoders"] }
 thiserror.workspace = true
 log.workspace = true
 glam.workspace = true

@@ -1,3 +1,4 @@
+#![cfg(feature = "encode")]
 //! OpenJPEG must skip both XML and XMP UUID boxes without changing pixels.
 use jpeg2k::{
     encode_jp2_planar, visit_jp2_metadata, ComponentPlane, Jp2ColorSpace, Jp2Metadata,

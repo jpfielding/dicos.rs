@@ -1,3 +1,4 @@
+#![cfg(feature = "encode")]
 //! CIELab color enumeration 14 with and without explicit parameters.
 use jpeg2k::{
     decode_rgb, encode_jp2_planar, encode_jpx, ComponentPlane, Jp2ColorSpace, Jpeg2kOptions,

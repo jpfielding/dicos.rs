@@ -2,16 +2,20 @@
 //!
 //! Provides lookup functions that map codec names and transfer syntax UIDs
 //! to the appropriate [`Codec`] implementations. Codecs are registered at
-//! compile time via feature flags:
+//! compile time. Select `all-decoders` or individual reader features below.
+//! For encoding, use the corresponding feature without the `-decode` suffix.
 //!
-//! - `jpeg-xl` -- JPEG XL
-//! - `htj2k` -- High-Throughput JPEG 2000 (Part 15)
-//! - `jpeg-extended` -- JPEG Extended, progressive and arithmetic coding
-//! - `color-jpeg` -- JPEG Baseline (8-bit lossy)
-//! - `rle` -- RLE PackBits
-//! - `jpegls` -- JPEG-LS
-//! - `jpegli` -- JPEG Lossless (Process 14, SV1)
-//! - `jpeg2k` -- JPEG 2000
+//! - `jpeg-xl-decode` -- JPEG XL
+//! - `htj2k-decode` -- High-Throughput JPEG 2000 (Part 15)
+//! - `jpeg-extended-decode` -- Extended, progressive, arithmetic and hierarchical JPEG
+//! - `color-jpeg-decode` -- JPEG Baseline (8-bit lossy)
+//! - `rle-decode` -- RLE PackBits
+//! - `jpegls-decode` -- JPEG-LS
+//! - `jpegli-decode` -- JPEG Lossless (Process 14, SV1)
+//! - `jpeg2k-decode` -- JPEG 2000
+//!
+//! Decode-only adapters return `CodecError::Unsupported` from `encode`
+//! without writing to the supplied destination.
 //!
 //! # UID binding invariant
 //!
@@ -25,7 +29,11 @@ pub use typed::{decode_typed_frame, encode_typed_frames, Frame, FrameSample};
 
 use crate::codec::Codec;
 pub use crate::color::decode_rgb_frame;
-#[cfg(any(feature = "color-jpeg", feature = "jpeg-extended", feature = "jpegli"))]
+#[cfg(any(
+    feature = "color-jpeg-decode",
+    feature = "jpeg-extended-decode",
+    feature = "jpegli-decode"
+))]
 use crate::CodecError;
 
 use crate::transfer;
@@ -46,12 +54,22 @@ macro_rules! codec_adapter {
         struct $adapter:ident;
         display = $name:literal;
         transfer_syntax = $ts:expr;
+        $(requires = $gate:literal;)?
         encode = |$pixels:ident, $width:ident, $height:ident, $writer:ident| $encode:expr;
         decode = $decode:path;
     ) => {
         struct $adapter;
 
         impl crate::codec::Codec for $adapter {
+            $(#[cfg(not(feature = $gate))]
+            fn encode(
+                &self,
+                _img: &crate::GrayImage<u16>,
+                _out: &mut dyn std::io::Write,
+            ) -> Result<(), crate::CodecError> {
+                Err(crate::CodecError::Unsupported(concat!($name, " encoding requires the ", $gate, " feature").into()))
+            }
+            #[cfg(feature = $gate)])?
             fn encode(
                 &self,
                 img: &crate::img::GrayImage<u16>,
@@ -100,7 +118,7 @@ macro_rules! codec_adapter {
     };
 }
 
-#[cfg(any(feature = "color-jpeg", feature = "jpeg-extended"))]
+#[cfg(any(feature = "color-jpeg-decode", feature = "jpeg-extended-decode"))]
 pub(crate) fn jpeg_dimensions(width: u32, height: u32) -> Result<(u16, u16), CodecError> {
     if !(1..=65535).contains(&width)
         || !(1..=65535).contains(&height)
@@ -111,11 +129,12 @@ pub(crate) fn jpeg_dimensions(width: u32, height: u32) -> Result<(u16, u16), Cod
     Ok((width as u16, height as u16))
 }
 
-#[cfg(feature = "color-jpeg")]
+#[cfg(feature = "color-jpeg-decode")]
 codec_adapter! {
     struct BaselineAdapter;
     display = "JPEG Baseline";
     transfer_syntax = transfer::JPEG_BASELINE;
+    requires = "color-jpeg";
     encode = |pixels, width, height, writer| crate::baseline::encode_gray(pixels, width, height, writer);
     decode = crate::baseline::decode_gray;
 }
@@ -136,65 +155,79 @@ codec_adapter! {
     decode = crate::deflate::decode_gray;
 }
 
-#[cfg(feature = "rle")]
+#[cfg(feature = "rle-decode")]
 codec_adapter! {
     struct RleAdapter;
     display = "RLE";
     transfer_syntax = jpegrle::TRANSFER_SYNTAX_UID;
+    requires = "rle";
     encode = |pixels, width, height, writer| jpegrle::encode(pixels, width, height, writer);
     decode = jpegrle::decode;
 }
 
-#[cfg(feature = "jpegls")]
+#[cfg(feature = "jpegls-decode")]
 codec_adapter! {
     struct JpegLsAdapter;
     display = "JPEG-LS";
     transfer_syntax = jpegls::TRANSFER_SYNTAX_UID;
+    requires = "jpegls";
     encode = |pixels, width, height, writer| jpegls::encode(pixels, width, height, writer);
     decode = jpegls::decode_lossless;
 }
 
 // The near-lossless syntax also permits a zero error bound (PS3.5 A.4.3).
-#[cfg(feature = "jpegls")]
+#[cfg(feature = "jpegls-decode")]
 codec_adapter! {
     struct GeneralJpegLsAdapter;
     display = "JPEG-LS";
     transfer_syntax = transfer::JPEG_LS_NEAR_LOSSLESS;
+    requires = "jpegls";
     encode = |pixels, width, height, writer| jpegls::encode(pixels, width, height, writer);
     decode = jpegls::decode;
 }
 
-#[cfg(feature = "jpegls")]
+#[cfg(feature = "jpegls-decode")]
 codec_adapter! {
     struct SniffedJpegLsAdapter;
     display = "JPEG-LS";
     transfer_syntax = transfer::JPEG_LS_NEAR_LOSSLESS;
+    requires = "jpegls";
     encode = |pixels, width, height, writer| jpegls::encode(pixels, width, height, writer);
     decode = jpegls::decode_standalone;
 }
 
-#[cfg(feature = "jpegli")]
+#[cfg(feature = "jpegli-decode")]
 codec_adapter! {
     struct JpegLiAdapter;
     display = "JPEG Lossless";
     transfer_syntax = jpegli::TRANSFER_SYNTAX_UID;
+    requires = "jpegli";
     encode = |pixels, width, height, writer| jpegli::encode(pixels, width, height, writer);
     decode = jpegli::decode_sv1;
 }
 
-#[cfg(feature = "jpegli")]
+#[cfg(feature = "jpegli-decode")]
 codec_adapter! {
     struct GeneralJpegLosslessAdapter;
     display = "JPEG Lossless";
     transfer_syntax = transfer::JPEG_LOSSLESS;
+    requires = "jpegli";
     encode = |pixels, width, height, writer| jpegli::encode(pixels, width, height, writer);
     decode = jpegli::decode;
 }
 
-#[cfg(any(feature = "color-jpeg", feature = "jpeg-extended", feature = "jpegli"))]
+#[cfg(any(
+    feature = "color-jpeg-decode",
+    feature = "jpeg-extended-decode",
+    feature = "jpegli-decode"
+))]
 struct SniffedJpeg(&'static dyn Codec);
 
-#[cfg(any(feature = "color-jpeg", feature = "jpeg-extended", feature = "jpegli"))]
+#[cfg(any(
+    feature = "color-jpeg-decode",
+    feature = "jpeg-extended-decode",
+    feature = "jpegli-decode"
+))]
 impl Codec for SniffedJpeg {
     fn name(&self) -> &str {
         self.0.name()
@@ -245,14 +278,14 @@ impl Codec for SniffedJpeg {
     }
 }
 
-#[cfg(feature = "jpeg2k")]
+#[cfg(feature = "jpeg2k-decode")]
 struct Jpeg2kAdapter {
     sniffed: bool,
     uid: &'static str,
     signed: bool,
 }
 
-#[cfg(feature = "jpeg2k")]
+#[cfg(feature = "jpeg2k-decode")]
 impl Jpeg2kAdapter {
     fn part2(&self) -> bool {
         matches!(
@@ -273,8 +306,20 @@ impl Jpeg2kAdapter {
     }
 }
 
-#[cfg(feature = "jpeg2k")]
+#[cfg(feature = "jpeg2k-decode")]
 impl Codec for Jpeg2kAdapter {
+    #[cfg(not(feature = "jpeg2k"))]
+    fn encode(
+        &self,
+        _image: &crate::GrayImage<u16>,
+        _out: &mut dyn std::io::Write,
+    ) -> Result<(), crate::CodecError> {
+        Err(crate::CodecError::Unsupported(
+            "JPEG 2000 encoding requires the jpeg2k feature".into(),
+        ))
+    }
+
+    #[cfg(feature = "jpeg2k")]
     fn encode(
         &self,
         image: &crate::GrayImage<u16>,
@@ -347,7 +392,7 @@ impl Codec for Jpeg2kAdapter {
 
 const JP2: &[u8] = b"\0\0\0\x0cjP  \r\n\x87\n";
 
-#[cfg(any(feature = "jpeg2k", feature = "htj2k"))]
+#[cfg(any(feature = "jpeg2k-decode", feature = "htj2k-decode"))]
 pub(crate) fn jpeg2k_decodable(data: &[u8], uid: &str) -> bool {
     matches_jpeg2k_profile(data, uid)
         || (matches!(uid, transfer::JPEG_2000 | transfer::JPEG_2000_LOSSLESS)
@@ -396,13 +441,13 @@ pub(crate) fn jpeg2k_payload(data: &[u8]) -> &[u8] {
 // Static codec instances
 // ---------------------------------------------------------------------------
 
-#[cfg(feature = "rle")]
+#[cfg(feature = "rle-decode")]
 static RLE_CODEC: RleAdapter = RleAdapter;
 
-#[cfg(feature = "jpegls")]
+#[cfg(feature = "jpegls-decode")]
 static JPEGLS_CODEC: JpegLsAdapter = JpegLsAdapter;
 
-#[cfg(feature = "jpegli")]
+#[cfg(feature = "jpegli-decode")]
 static JPEGLI_CODEC: JpegLiAdapter = JpegLiAdapter;
 
 /// Returns a codec by human-readable name (case-insensitive).
@@ -428,57 +473,57 @@ static JPEGLI_CODEC: JpegLiAdapter = JpegLiAdapter;
 pub fn codec_by_name(name: &str) -> Option<&'static dyn Codec> {
     match name.to_ascii_lowercase().as_str() {
         "encapsulated-uncompressed" => Some(&UncompressedAdapter),
-        #[cfg(feature = "jpeg-xl")]
+        #[cfg(feature = "jpeg-xl-decode")]
         "jpeg-xl" | "jxl" => codec_for_transfer_syntax(transfer::JPEG_XL_LOSSLESS),
         "deflate" => Some(&DeflateAdapter),
-        #[cfg(feature = "htj2k")]
+        #[cfg(feature = "htj2k-decode")]
         "htj2k" => codec_for_transfer_syntax(transfer::HTJ2K_LOSSLESS),
-        #[cfg(feature = "htj2k")]
+        #[cfg(feature = "htj2k-decode")]
         "htj2k-signed" => Some(&crate::ht::Adapter::Frame(transfer::HTJ2K_LOSSLESS, true)),
-        #[cfg(feature = "htj2k")]
+        #[cfg(feature = "htj2k-decode")]
         "htj2k-rpcl" => codec_for_transfer_syntax(transfer::HTJ2K_LOSSLESS_RPCL),
-        #[cfg(feature = "htj2k")]
+        #[cfg(feature = "htj2k-decode")]
         "htj2k-rpcl-signed" => Some(&crate::ht::Adapter::Frame(
             transfer::HTJ2K_LOSSLESS_RPCL,
             true,
         )),
-        #[cfg(feature = "rle")]
+        #[cfg(feature = "rle-decode")]
         "rle" => Some(&RLE_CODEC),
-        #[cfg(feature = "color-jpeg")]
+        #[cfg(feature = "color-jpeg-decode")]
         "jpeg-baseline" => Some(&BaselineAdapter),
-        #[cfg(feature = "jpegls")]
+        #[cfg(feature = "jpegls-decode")]
         "jpeg-ls" | "jpegls" => Some(&JPEGLS_CODEC),
 
-        #[cfg(feature = "jpegli")]
+        #[cfg(feature = "jpegli-decode")]
         "jpeg-li" | "jpegli" | "jpeg-lossless" => Some(&JPEGLI_CODEC),
 
-        #[cfg(feature = "jpeg2k")]
+        #[cfg(feature = "jpeg2k-decode")]
         "jpeg-2000" | "jpeg2000" | "j2k" => codec_for_transfer_syntax(transfer::JPEG_2000_LOSSLESS),
 
-        #[cfg(feature = "jpeg2k")]
+        #[cfg(feature = "jpeg2k-decode")]
         "jpeg-2000-mc" | "jpeg2000-mc" | "j2k-mc" => {
             codec_for_transfer_syntax(transfer::JPEG_2000_MC_LOSSLESS)
         }
-        #[cfg(feature = "jpeg2k")]
+        #[cfg(feature = "jpeg2k-decode")]
         "jpeg-2000-mc-signed" | "jpeg2000-mc-signed" | "j2k-mc-signed" => Some(&Jpeg2kAdapter {
             sniffed: false,
             uid: transfer::JPEG_2000_MC_LOSSLESS,
             signed: true,
         }),
 
-        #[cfg(feature = "jpeg2k")]
+        #[cfg(feature = "jpeg2k-decode")]
         "jpeg-2000-signed" | "jpeg2000-signed" | "j2k-signed" => Some(&Jpeg2kAdapter {
             sniffed: false,
             uid: transfer::JPEG_2000_LOSSLESS,
             signed: true,
         }),
 
-        #[cfg(feature = "jpeg-extended")]
+        #[cfg(feature = "jpeg-extended-decode")]
         key => crate::jpeg_extended::PROCESSES
             .iter()
             .find(|p| p.key == key)
             .map(|p| p as &dyn Codec),
-        #[cfg(not(feature = "jpeg-extended"))]
+        #[cfg(not(feature = "jpeg-extended-decode"))]
         _ => None,
     }
 }
@@ -491,68 +536,68 @@ pub fn codec_for_transfer_syntax(ts_uid: &str) -> Option<&'static dyn Codec> {
     match ts_uid {
         transfer::ENCAPSULATED_UNCOMPRESSED => Some(&UncompressedAdapter),
         transfer::DEFLATED_IMAGE_FRAME => Some(&DeflateAdapter),
-        #[cfg(feature = "jpeg-xl")]
+        #[cfg(feature = "jpeg-xl-decode")]
         transfer::JPEG_XL_LOSSLESS => Some(&crate::jxl::Adapter::Frame(transfer::JPEG_XL_LOSSLESS)),
-        #[cfg(feature = "jpeg-xl")]
+        #[cfg(feature = "jpeg-xl-decode")]
         transfer::JPEG_XL_JPEG_RECOMPRESSION => Some(&crate::jxl::Adapter::Frame(
             transfer::JPEG_XL_JPEG_RECOMPRESSION,
         )),
-        #[cfg(feature = "jpeg-xl")]
+        #[cfg(feature = "jpeg-xl-decode")]
         transfer::JPEG_XL => Some(&crate::jxl::Adapter::Frame(transfer::JPEG_XL)),
-        #[cfg(feature = "htj2k")]
+        #[cfg(feature = "htj2k-decode")]
         transfer::HTJ2K_LOSSLESS => {
             Some(&crate::ht::Adapter::Frame(transfer::HTJ2K_LOSSLESS, false))
         }
-        #[cfg(feature = "htj2k")]
+        #[cfg(feature = "htj2k-decode")]
         transfer::HTJ2K_LOSSLESS_RPCL => Some(&crate::ht::Adapter::Frame(
             transfer::HTJ2K_LOSSLESS_RPCL,
             false,
         )),
-        #[cfg(feature = "htj2k")]
+        #[cfg(feature = "htj2k-decode")]
         transfer::HTJ2K => Some(&crate::ht::Adapter::Frame(transfer::HTJ2K, false)),
-        #[cfg(feature = "rle")]
+        #[cfg(feature = "rle-decode")]
         transfer::RLE_LOSSLESS => Some(&RLE_CODEC),
-        #[cfg(feature = "color-jpeg")]
+        #[cfg(feature = "color-jpeg-decode")]
         transfer::JPEG_BASELINE => Some(&BaselineAdapter),
 
-        #[cfg(feature = "jpegls")]
+        #[cfg(feature = "jpegls-decode")]
         transfer::JPEG_LS_LOSSLESS => Some(&JPEGLS_CODEC),
-        #[cfg(feature = "jpegls")]
+        #[cfg(feature = "jpegls-decode")]
         transfer::JPEG_LS_NEAR_LOSSLESS => Some(&GeneralJpegLsAdapter),
 
-        #[cfg(feature = "jpegli")]
+        #[cfg(feature = "jpegli-decode")]
         transfer::JPEG_LOSSLESS => Some(&GeneralJpegLosslessAdapter),
-        #[cfg(feature = "jpegli")]
+        #[cfg(feature = "jpegli-decode")]
         transfer::JPEG_LOSSLESS_FIRST_ORDER => Some(&JPEGLI_CODEC),
 
-        #[cfg(feature = "jpeg2k")]
+        #[cfg(feature = "jpeg2k-decode")]
         transfer::JPEG_2000_LOSSLESS => Some(&Jpeg2kAdapter {
             sniffed: false,
             uid: transfer::JPEG_2000_LOSSLESS,
             signed: false,
         }),
-        #[cfg(feature = "jpeg2k")]
+        #[cfg(feature = "jpeg2k-decode")]
         transfer::JPEG_2000 => Some(&Jpeg2kAdapter {
             sniffed: false,
             uid: transfer::JPEG_2000,
             signed: false,
         }),
-        #[cfg(feature = "jpeg2k")]
+        #[cfg(feature = "jpeg2k-decode")]
         transfer::JPEG_2000_MC_LOSSLESS => Some(&Jpeg2kAdapter {
             sniffed: false,
             uid: transfer::JPEG_2000_MC_LOSSLESS,
             signed: false,
         }),
-        #[cfg(feature = "jpeg2k")]
+        #[cfg(feature = "jpeg2k-decode")]
         transfer::JPEG_2000_MC => Some(&Jpeg2kAdapter {
             sniffed: false,
             uid: transfer::JPEG_2000_MC,
             signed: false,
         }),
 
-        #[cfg(feature = "jpeg-extended")]
+        #[cfg(feature = "jpeg-extended-decode")]
         uid => crate::jpeg_extended::process(uid).map(|p| p as &dyn Codec),
-        #[cfg(not(feature = "jpeg-extended"))]
+        #[cfg(not(feature = "jpeg-extended-decode"))]
         _ => None,
     }
 }
@@ -582,17 +627,17 @@ pub fn sniff_codec(data: &[u8]) -> Option<&'static dyn Codec> {
     }
 
     if data.starts_with(&[0xff, 0x0a]) || data.starts_with(b"\0\0\0\x0cJXL \r\n\x87\n") {
-        #[cfg(feature = "jpeg-xl")]
+        #[cfg(feature = "jpeg-xl-decode")]
         return Some(&crate::jxl::Adapter::Sniffed);
-        #[cfg(not(feature = "jpeg-xl"))]
+        #[cfg(not(feature = "jpeg-xl-decode"))]
         return None;
     }
 
     // Standalone HT streams may also set the Part 2 capability bit.
     if is_jph(data) || matches!(data, [0xff, 0x4f, 0xff, 0x51, _, _, hi, _, ..] if hi & 0x40 != 0) {
-        #[cfg(feature = "htj2k")]
+        #[cfg(feature = "htj2k-decode")]
         return Some(&crate::ht::Adapter::Sniffed);
-        #[cfg(not(feature = "htj2k"))]
+        #[cfg(not(feature = "htj2k-decode"))]
         return None;
     }
 
@@ -602,13 +647,13 @@ pub fn sniff_codec(data: &[u8]) -> Option<&'static dyn Codec> {
     // Standalone Part 2 streams can combine extensions outside the DICOM
     // profiles, including nonlinear point transforms.
     if let [0xff, 0x4f, 0xff, 0x51, _, _, 0x80..=0xbf, _, ..] = data {
-        #[cfg(feature = "jpeg2k")]
+        #[cfg(feature = "jpeg2k-decode")]
         return Some(&Jpeg2kAdapter {
             sniffed: true,
             uid: transfer::JPEG_2000_MC,
             signed: false,
         });
-        #[cfg(not(feature = "jpeg2k"))]
+        #[cfg(not(feature = "jpeg2k-decode"))]
         return None;
     }
     // JPEG 2000 codestream: SOC marker FF 4F.
@@ -618,16 +663,16 @@ pub fn sniff_codec(data: &[u8]) -> Option<&'static dyn Codec> {
 
     // JPEG family (SOI = FF D8): structured marker walk to the first SOF.
     #[cfg(any(
-        feature = "jpeg-extended",
-        feature = "color-jpeg",
-        feature = "jpegls",
-        feature = "jpegli"
+        feature = "jpeg-extended-decode",
+        feature = "color-jpeg-decode",
+        feature = "jpegls-decode",
+        feature = "jpegli-decode"
     ))]
     if data[0] == 0xFF {
         return match data[jpeg_sof_index(data)?] {
-            #[cfg(feature = "color-jpeg")]
+            #[cfg(feature = "color-jpeg-decode")]
             0xC0 => Some(&SniffedJpeg(&BaselineAdapter)),
-            #[cfg(feature = "jpeg-extended")]
+            #[cfg(feature = "jpeg-extended-decode")]
             sof @ (0xc1 | 0xc2 | 0xc9..=0xcb | 0xde) => {
                 use crate::jpeg_extended::{sniff, PROCESSES};
                 use std::sync::LazyLock;
@@ -639,11 +684,13 @@ pub fn sniff_codec(data: &[u8]) -> Option<&'static dyn Codec> {
                     .find(|a| a.transfer_syntax_uid() == codec.transfer_syntax_uid())
                     .map(|a| a as &dyn Codec)
             }
-            #[cfg(feature = "jpegli")]
+            #[cfg(feature = "jpegli-decode")]
             // SOF3 alone cannot establish predictor 1 in every scan.
             0xC3 => Some(&SniffedJpeg(&GeneralJpegLosslessAdapter)),
-            #[cfg(feature = "jpegls")]
-            0xF7 | 0xF9 => Some(&SniffedJpegLsAdapter),
+            #[cfg(feature = "jpegls-decode")]
+            0xF7 => Some(&SniffedJpegLsAdapter),
+            #[cfg(feature = "jpegls-part2")]
+            0xF9 => Some(&SniffedJpegLsAdapter),
             _ => None,
         };
     }
@@ -653,10 +700,10 @@ pub fn sniff_codec(data: &[u8]) -> Option<&'static dyn Codec> {
 
 /// Precision from the JPEG frame header. Skip length-delimited APP and COM payloads.
 #[cfg(any(
-    feature = "jpegli",
-    feature = "color-jpeg",
-    feature = "jpegls",
-    feature = "jpeg-extended"
+    feature = "jpegli-decode",
+    feature = "color-jpeg-decode",
+    feature = "jpegls-decode",
+    feature = "jpeg-extended-decode"
 ))]
 pub(crate) fn jpeg_precision(data: &[u8]) -> Result<u16, crate::DicosError> {
     jpeg_sof_index(data)
@@ -667,7 +714,7 @@ pub(crate) fn jpeg_precision(data: &[u8]) -> Result<u16, crate::DicosError> {
         .ok_or_else(|| crate::DicosError::Validation("invalid JPEG frame precision".into()))
 }
 
-#[cfg(feature = "color-jpeg")]
+#[cfg(feature = "color-jpeg-decode")]
 pub(crate) fn validate_baseline_marker(data: &[u8]) -> Result<(), CodecError> {
     if jpeg_sof_index(data).map(|i| data[i]) != Some(0xc0) {
         return Err(CodecError::InvalidData(
@@ -679,10 +726,10 @@ pub(crate) fn validate_baseline_marker(data: &[u8]) -> Result<(), CodecError> {
 
 /// Index of the DHP or standalone SOF marker code, skipping length-delimited metadata.
 #[cfg(any(
-    feature = "jpeg-extended",
-    feature = "color-jpeg",
-    feature = "jpegls",
-    feature = "jpegli",
+    feature = "jpeg-extended-decode",
+    feature = "color-jpeg-decode",
+    feature = "jpegls-decode",
+    feature = "jpegli-decode",
     feature = "jpeg-xl-encode"
 ))]
 pub(crate) fn jpeg_sof_index(data: &[u8]) -> Option<usize> {
@@ -808,7 +855,7 @@ mod tests {
     fn sniff_part2_point_transforms_without_relaxing_dicom_profiles() {
         let words = [0x8000, 0x8001, 0xffff, 0, 1, 0x7fff].repeat(128);
         for ht in [false, true] {
-            if ht && !cfg!(feature = "htj2k") {
+            if ht && !cfg!(feature = "htj2k-decode") {
                 assert!(sniff_codec(&[0xff, 0x4f, 0xff, 0x51, 0, 41, 0xc2, 0]).is_none());
                 continue;
             }
@@ -819,7 +866,7 @@ mod tests {
                 .insert(0, jpeg2k::PointTransform::SignMagnitude);
             let mut bytes = Vec::new();
             jpeg2k::encode(&words, 32, 24, &opts, &mut bytes).unwrap();
-            if !ht && !cfg!(feature = "jpeg2k") {
+            if !ht && !cfg!(feature = "jpeg2k-decode") {
                 assert!(sniff_codec(&bytes).is_none());
                 continue;
             }
@@ -831,7 +878,7 @@ mod tests {
         }
     }
 
-    #[cfg(not(feature = "htj2k"))]
+    #[cfg(not(feature = "htj2k-decode"))]
     #[test]
     fn jph_does_not_fall_back_to_jp2() {
         let signature = [JP2, b"\0\0\0\x14ftypjph \0\0\0\0jph "].concat();

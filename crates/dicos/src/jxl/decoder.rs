@@ -33,7 +33,7 @@ mod singleton;
 mod spline;
 mod spline_path;
 mod xyb;
-#[cfg(test)]
+#[cfg(all(test, feature = "jpeg-xl"))]
 use super::read_image;
 use super::{backend, gray_hlg, prepare_render, JxlImage, LIMIT};
 use crate::{img::Image, CodecError};
@@ -171,7 +171,7 @@ pub struct JpegXlDecoder {
     xyb_target: Option<jxl_color::EnumColourEncoding>,
     can_repair_singletons: bool,
     replay_canvas: bool,
-    #[cfg(feature = "jpeg-xl-reference")]
+    #[cfg(feature = "jpeg-xl-reference-decode")]
     reference_hdr: Option<Box<[u8]>>,
     frame_blends: Vec<Vec<BlendingInfo>>,
 }
@@ -180,7 +180,7 @@ pub(super) fn direct_transfer(target: &jxl_color::EnumColourEncoding) -> bool {
     gray_hlg(target) || matrix::supported(target)
 }
 
-#[cfg(feature = "jpeg-xl-reference")]
+#[cfg(feature = "jpeg-xl-reference-decode")]
 pub(super) struct Correction {
     pub raw: usize,
     pub visible: usize,
@@ -223,7 +223,7 @@ impl JpegXlDecoder {
         }
         let mut decoder = Self {
             replay_canvas: false,
-            #[cfg(feature = "jpeg-xl-reference")]
+            #[cfg(feature = "jpeg-xl-reference-decode")]
             reference_hdr: None,
             xyb_target,
             frame_blends,
@@ -243,7 +243,7 @@ impl JpegXlDecoder {
                         jxl_color::RenderingIntent::Perceptual,
                     ));
             } else {
-                #[cfg(feature = "jpeg-xl-reference")]
+                #[cfg(feature = "jpeg-xl-reference-decode")]
                 if let Some(data) = source.filter(|bytes| {
                     bytes.len() <= LIMIT
                         && decoder.image.original_icc().is_none()
@@ -257,13 +257,13 @@ impl JpegXlDecoder {
                     decoder.reference_hdr = Some(data.into());
                     return Ok(decoder);
                 }
-                #[cfg(not(feature = "jpeg-xl-reference"))]
+                #[cfg(not(feature = "jpeg-xl-reference-decode"))]
                 let _ = source;
                 // The native renderer supports PQ with gamut mapping, but its
                 // HLG operator requires three planes.
                 if decoder.xyb_target.as_ref().is_some_and(gray_hlg) {
                     return Err(CodecError::Unsupported(
-                        "JPEG XL grayscale HLG needs an independent still, Modular replay or an enumerated profile with jpeg-xl-reference".into(),
+                        "JPEG XL grayscale HLG needs an independent still, Modular replay or an enumerated profile with jpeg-xl-reference-decode".into(),
                     ));
                 }
             }
@@ -315,7 +315,7 @@ impl JpegXlDecoder {
     // jxl-rs 0.8 clamps the background instead of the foreground. Follow
     // affected planes through saved layers, including alpha read by Over.
     // Entry zero represents the shared color blend, followed by extras.
-    #[cfg(feature = "jpeg-xl-reference")]
+    #[cfg(feature = "jpeg-xl-reference-decode")]
     pub(super) fn corrections(&self, range: std::ops::RangeInclusive<usize>) -> Vec<Correction> {
         use jxl_oxide::frame::BlendMode::{Blend, Mul, Replace};
         let mut corrections = Vec::new();
@@ -542,7 +542,7 @@ impl JpegXlDecoder {
         slots
     }
 
-    #[cfg(feature = "jpeg-xl-reference")]
+    #[cfg(feature = "jpeg-xl-reference-decode")]
     pub(super) fn oversized_reference_before(
         &self,
         index: usize,
@@ -567,7 +567,7 @@ impl JpegXlDecoder {
         })
     }
 
-    #[cfg(feature = "jpeg-xl-reference")]
+    #[cfg(feature = "jpeg-xl-reference-decode")]
     pub(super) fn raw_targets(
         &self,
         range: std::ops::Range<usize>,
@@ -740,7 +740,7 @@ impl JpegXlDecoder {
     // jxl-rs requests linear sRGB for floating-point XYB output with an
     // embedded ICC profile. Choose this before compositing saved layers,
     // without changing the original-profile behavior of the public decoder.
-    #[cfg(feature = "jpeg-xl-reference")]
+    #[cfg(feature = "jpeg-xl-reference-decode")]
     pub(super) fn for_reference(data: &[u8], prefix: bool) -> Result<Self, CodecError> {
         let (mut image, sources) = mixed::read(data, prefix)?;
         let m = &image.image_header().metadata;
@@ -768,7 +768,7 @@ impl JpegXlDecoder {
     fn checked(self) -> Result<Self, CodecError> {
         use jxl_oxide::frame::BlendMode::Replace;
         let decoder = self;
-        #[cfg(feature = "jpeg-xl-reference")]
+        #[cfg(feature = "jpeg-xl-reference-decode")]
         if decoder.reference_hdr.is_some() {
             return Ok(decoder);
         }
@@ -898,7 +898,7 @@ impl JpegXlDecoder {
     /// The renderer can interpolate incorrect values for subsampled extra
     /// channels that are only one sample wide or tall before upsampling.
     pub fn planar_frame(&self, index: usize) -> Result<Vec<Image<f32>>, CodecError> {
-        #[cfg(feature = "jpeg-xl-reference")]
+        #[cfg(feature = "jpeg-xl-reference-decode")]
         if let Some(data) = &self.reference_hdr {
             if index >= self.frame_count() {
                 return Err(super::invalid());
@@ -1027,7 +1027,7 @@ impl JpegXlDecoder {
     }
 
     fn direct_render(&self, index: usize) -> bool {
-        #[cfg(feature = "jpeg-xl-reference")]
+        #[cfg(feature = "jpeg-xl-reference-decode")]
         if self.reference_hdr.is_some() {
             return false;
         }

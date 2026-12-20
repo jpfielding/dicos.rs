@@ -17,9 +17,12 @@
 //! rules: `Ra(0,y) = Rb`, `Rc(0,y)` retains the prior line's seed, and
 //! `Rd(width-1,y) = Rb`.
 
+#[cfg(feature = "encode")]
 use std::io::Write;
 
-use crate::bitstream::{BitReader, BitWriter};
+use crate::bitstream::BitReader;
+#[cfg(feature = "encode")]
+use crate::bitstream::BitWriter;
 use crate::context::ContextModel;
 use crate::error::CodecError;
 use crate::predictor::clamp;
@@ -36,6 +39,7 @@ const RUN_CTX_BASE: usize = 365;
 /// `correction` is `0` normally or `-1` (all-ones) when the `k == 0 && NEAR == 0`
 /// bias-flip case applies; the XOR realizes both the flip and its inverse.
 #[inline]
+#[cfg(any(test, feature = "encode"))]
 pub(crate) fn map_error(err_val: i32, correction: i32) -> u32 {
     let v = correction ^ err_val;
     if v >= 0 {
@@ -55,6 +59,7 @@ pub(crate) fn unmap_error(mapped: u32, correction: i32) -> i32 {
 
 /// Near-lossless error quantization (T.87 A.4.4). Identity when `near == 0`.
 #[inline]
+#[cfg(any(test, feature = "encode"))]
 pub(crate) fn quantize(e: i32, near: i32) -> i32 {
     if near == 0 {
         return e;
@@ -68,6 +73,7 @@ pub(crate) fn quantize(e: i32, near: i32) -> i32 {
 
 /// Modulo reduction of the (quantized) error into the coding range (A.4.5).
 #[inline]
+#[cfg(feature = "encode")]
 pub(crate) fn modulo_range(mut e: i32, range: i32) -> i32 {
     if e < 0 {
         e += range;
@@ -112,6 +118,7 @@ pub(crate) fn fix_reconstructed(value: i32, near: i32, range: i32, max_val: i32)
 // ---------------------------------------------------------------------------
 
 /// Emit the run-length code for a run of `run_length` samples (A.7.1.2).
+#[cfg(feature = "encode")]
 pub(crate) fn encode_run_pixels<W: Write>(
     bw: &mut BitWriter<W>,
     ctx: &mut ContextModel,
@@ -185,11 +192,13 @@ fn interruption_params(ra: i32, rb: i32, near: i32, sample_interleaved: bool) ->
 
 /// Run-interruption error-mapping predicate `map` (T.87 code segment A.21).
 #[inline]
+#[cfg(feature = "encode")]
 fn run_map(err: i32, k: i32, nn: i32, n: i32) -> bool {
     (k == 0 && err > 0 && 2 * nn < n) || (err < 0 && 2 * nn >= n) || (err < 0 && k != 0)
 }
 
 /// Encode one run-interruption sample (A.7.2); returns the reconstructed value.
+#[cfg(feature = "encode")]
 pub(crate) fn encode_run_interruption<W: Write>(
     bw: &mut BitWriter<W>,
     ctx: &mut ContextModel,

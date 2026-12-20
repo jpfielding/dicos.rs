@@ -1,11 +1,12 @@
 //! ITU-T T.870 Annex F integer lifting transform.
 use crate::{CodecError, Plane};
+#[cfg(feature = "encode")]
 use std::io::Write;
 
 /// A row in a JPEG-LS Part 2 inverse colour transform.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LiftingStep {
-    /// Wire ID from [`crate::EncodeOptions::component_ids`], defaulting to the one-based plane number.
+    /// Wire ID from `crate::EncodeOptions::component_ids`, defaulting to the one-based plane number.
     pub component: u8,
     /// CENTER flag. If set, subtract the prediction on decode.
     pub centered: bool,
@@ -56,6 +57,7 @@ impl LiftingTransform {
         Ok(Self { maximum, steps })
     }
 
+    #[cfg(feature = "encode")]
     pub(crate) fn write(&self, w: &mut dyn Write) -> Result<(), CodecError> {
         let n = self.steps.len();
         let length = u16::try_from(6 + 2 * n * n).map_err(|_| invalid())?;

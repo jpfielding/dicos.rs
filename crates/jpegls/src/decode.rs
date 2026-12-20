@@ -10,6 +10,7 @@ use crate::error::CodecError;
 use crate::scan::Scan;
 use crate::{DecodeOptions, InterleaveMode, PresetParameters, Profile, ScanParameters, ScanSpec};
 
+#[cfg(feature = "legacy-decode")]
 use crate::legacy;
 mod format;
 mod window;
@@ -1482,6 +1483,12 @@ impl<'a> Decoder<'a> {
                 }
                 MARKER_SOF55 | 0xfff9 => {
                     self.extended = marker == 0xfff9;
+                    #[cfg(not(feature = "part2"))]
+                    if self.extended {
+                        return Err(CodecError::Unsupported(
+                            "JPEG-LS extensions require the part2 feature".into(),
+                        ));
+                    }
                     frame = Some(self.read_sof(length)?);
                 }
                 MARKER_LSE => self.read_lse(length, &mut presets)?,
@@ -1604,38 +1611,48 @@ impl<'a> Decoder<'a> {
             return Ok((image.samples, image.width, image.height));
         }
 
-        if self.lifting.is_some() || self.extended {
-            return Err(CodecError::Unsupported(
-                "use decode_image for JPEG-LS extensions".into(),
-            ));
+        #[cfg(not(feature = "legacy-decode"))]
+        {
+            Err(CodecError::Unsupported(
+                "LegacyGo decoding requires the legacy-decode feature".into(),
+            ))
         }
-        if scan.point_transform != 0 {
-            return Err(CodecError::Unsupported(
-                "legacy JPEG-LS point transform".into(),
-            ));
-        }
-        if self.height_marker.is_some() {
-            return Err(CodecError::Unsupported(
-                "legacy JPEG-LS deferred height".into(),
-            ));
-        }
-        let max_val = presets.validate(frame.precision, scan.near)?;
-        self.transform
-            .validate(1, frame.precision, scan.near, scan.ilv as u8)?;
 
-        let w = exp_width as usize;
-        let h = exp_height as usize;
-        let mut pixels = vec![0u16; w * h];
+        #[cfg(feature = "legacy-decode")]
+        {
+            if self.lifting.is_some() || self.extended {
+                return Err(CodecError::Unsupported(
+                    "use decode_image for JPEG-LS extensions".into(),
+                ));
+            }
+            if scan.point_transform != 0 {
+                return Err(CodecError::Unsupported(
+                    "legacy JPEG-LS point transform".into(),
+                ));
+            }
+            if self.height_marker.is_some() {
+                return Err(CodecError::Unsupported(
+                    "legacy JPEG-LS deferred height".into(),
+                ));
+            }
+            let max_val = presets.validate(frame.precision, scan.near)?;
+            self.transform
+                .validate(1, frame.precision, scan.near, scan.ilv as u8)?;
 
-        legacy::decode_scan(
-            &self.data[self.pos..],
-            &mut pixels,
-            w,
-            h,
-            max_val,
-            scan.near,
-        )?;
-        Ok((pixels, exp_width, exp_height))
+            let w = exp_width as usize;
+            let h = exp_height as usize;
+            let mut pixels = vec![0u16; w * h];
+
+            legacy::decode_scan(
+                &self.data[self.pos..],
+                &mut pixels,
+                w,
+                h,
+                max_val,
+                scan.near,
+            )?;
+            Ok((pixels, exp_width, exp_height))
+        }
     }
 
     /// Decode a full image, reading geometry
@@ -1772,6 +1789,13 @@ impl<'a> Decoder<'a> {
                 peaks: (self.extended || scan.point_transform != 0).then_some(&mut peaks),
             };
             let (consumed, bound) = if ctx.arithmetic {
+                #[cfg(not(feature = "part2"))]
+                {
+                    return Err(CodecError::Unsupported(
+                        "JPEG-LS arithmetic coding requires the part2 feature".into(),
+                    ));
+                }
+                #[cfg(feature = "part2")]
                 crate::arithmetic_scan::decode(
                     &self.data[scan_start..],
                     output,
@@ -1903,13 +1927,14 @@ fn scan_error(e: CodecError, offset: usize) -> CodecError {
 // Tests
 // ---------------------------------------------------------------------------
 
-#[cfg(test)]
+#[cfg(all(test, feature = "encode"))]
 mod tests {
     use super::*;
     use crate::encode::{encode_image, encode_scan_t87, encode_with_options};
     use crate::{EncodeOptions, Profile};
 
     #[test]
+    #[cfg(feature = "part2")]
     fn lifted_region_fits_one_pixel_budget_even_with_late_transform() {
         let opts = EncodeOptions {
             precision: Some(8),
@@ -1963,6 +1988,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "part2")]
     fn lifted_odd_grid_uses_shared_native_crop() {
         let opts = EncodeOptions {
             precision: Some(8),
@@ -2541,10 +2567,11 @@ mod tests {
         };
         encode_with_options(&pixels, 8, 8, &opts, &mut legacy).unwrap();
         assert_ne!(t87, legacy, "default profile must differ from legacy bytes");
-        // And each decodes under its own profile.
+        // Only the legacy decoder depends on the feature.
         let d1 = decode_with_options(&t87, 8, 8, &DecodeOptions::default())
             .unwrap()
             .0;
+        assert_eq!(d1, pixels);
         let d2 = decode_with_options(
             &legacy,
             8,
@@ -2552,10 +2579,10 @@ mod tests {
             &DecodeOptions {
                 profile: Profile::LegacyGo,
             },
-        )
-        .unwrap()
-        .0;
-        assert_eq!(d1, pixels);
-        assert_eq!(d2, pixels);
+        );
+        #[cfg(feature = "legacy-decode")]
+        assert_eq!(d2.unwrap().0, pixels);
+        #[cfg(not(feature = "legacy-decode"))]
+        assert!(matches!(d2, Err(CodecError::Unsupported(_))));
     }
 }

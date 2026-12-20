@@ -1,3 +1,4 @@
+#![cfg(feature = "encode")]
 //! Reverse of incremental_charls. Decode a seven-component CharLS 3 frame.
 use std::{fs, path::PathBuf, process::Command};
 

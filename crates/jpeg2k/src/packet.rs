@@ -18,6 +18,7 @@
 //! incremental.
 //!
 
+#[cfg(any(feature = "encode", test))]
 use crate::ebcot::CodedBlock;
 use crate::error::CodecError;
 use crate::geometry::Band;
@@ -45,6 +46,7 @@ impl Default for PacketBitWriter {
     }
 }
 
+#[cfg_attr(not(feature = "encode"), allow(dead_code))]
 impl PacketBitWriter {
     pub fn new() -> Self {
         Self {
@@ -203,6 +205,7 @@ impl<'a> PacketBitReader<'a> {
 // Number-of-passes code (T.800 Table B.4)
 // ---------------------------------------------------------------------------
 
+#[cfg(any(feature = "encode", test))]
 fn write_num_passes(bw: &mut PacketBitWriter, n: u32) {
     debug_assert!((1..=164).contains(&n), "num_passes out of range");
     if n == 1 {
@@ -297,12 +300,14 @@ pub struct BlockContribution {
 
 /// One quality layer of a precinct. The final layer omits no planes.
 #[derive(Default)]
+#[cfg(any(feature = "encode", test))]
 pub struct Layer<'a> {
     pub index: usize,
     pub previews: &'a [u8],
     pub eph: bool,
 }
 
+#[cfg(any(feature = "encode", test))]
 impl Layer<'_> {
     fn first(&self, planes: u32) -> usize {
         self.previews
@@ -338,6 +343,7 @@ impl Layer<'_> {
 /// `blocks[i]` holds one `Option<CodedBlock>` per code-block in raster order
 /// (`None`/empty ⇒ not included). Bodies are appended in the same band-then-
 /// raster order in which their headers are coded.
+#[cfg(any(feature = "encode", test))]
 pub fn write_packet(
     states: &mut [PrecinctState],
     bands: &[Band],

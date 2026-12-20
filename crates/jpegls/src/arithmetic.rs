@@ -75,12 +75,14 @@ impl Context {
     }
 }
 
+#[cfg(any(test, feature = "encode"))]
 pub(crate) struct Encoder {
     range: u32,
     code: u32,
     bytes: Vec<u8>,
 }
 
+#[cfg(any(test, feature = "encode"))]
 impl Encoder {
     pub(crate) fn new() -> Self {
         Self {
@@ -127,6 +129,7 @@ impl Encoder {
         self.code = (self.code % RADIX) * RADIX;
     }
 
+    #[cfg(feature = "encode")]
     pub(crate) fn restart(&mut self, marker: &[u8]) {
         self.emit();
         self.emit();

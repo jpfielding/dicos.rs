@@ -1,3 +1,5 @@
+#![cfg(feature = "encode")]
+
 use jpegrle::{decode_gray, encode_byte_planes, SegmentOrder};
 
 fn frame(bytes: &[u8]) -> Vec<u8> {

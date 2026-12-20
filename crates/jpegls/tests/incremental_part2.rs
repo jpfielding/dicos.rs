@@ -1,3 +1,5 @@
+#![cfg(feature = "encode")]
+#![cfg(feature = "part2")]
 use jpegls::{
     decode_image, encode_image, EncodeOptions, EntropyCoding, NearChange, PlanarEncoder,
     PresetParameters, ScanExtensions,

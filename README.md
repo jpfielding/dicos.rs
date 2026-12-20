@@ -76,15 +76,28 @@ For a 49 × 35 canvas at 4×, supply 13 × 9 color planes. The decoder restores 
 The optional [`htj2k` feature](crates/dicos/README.md#high-throughput-jpeg-2000)
 adds JPEG 2000 Part 15 through the pure Rust `htj2k` crate and the
 workspace JPEG 2000 packet decoder.
+Roxel selects `all-decoders` (Rust 1.88+) for all eight image readers and ICC.
+It omits optional pixel encoders and legacy JPEG-LS and JPEG 2000 readers.
+Select individual readers such as `color-jpeg-decode` or `jpeg-extended-decode`
+for smaller builds. Cargo combines features across dependencies.
+For x86-64 builds, `htj2k-decode-simd` (Rust 1.87+) enables runtime AVX2
+dispatch for eligible HTJ2K cleanup passes. Use `htj2k-simd` for encoding
+and decoding. Both features retain scalar fallbacks for other CPUs and
+wide coefficients.
 The `jpeg-extended` feature uses `oxiarc-jpeg` for 8- and 12-bit JPEG Extended
 with monochrome and standalone color encoding and decoding. DICOM Extended
 output is monochrome. The same feature supports fourteen retired JPEG syntaxes
 for [legacy interchange](crates/dicos/README.md#retired-jpeg-processes),
 including arithmetic lossless, progressive, hierarchical DCT and hierarchical predictive
 coding. The workspace minimum is Rust 1.85.
-The `jpeg-xl`, `all-codecs` and `cli` features require Rust 1.88 or later.
-Add `jpeg-xl-reference` for independent RGBA decoding via the JPEG XL
-project's pure Rust `jxl` crate (Rust 1.89 or later).
+Use `jpeg-xl-decode` for JPEG XL reading and JPEG reconstruction without the Modular image writer.
+The `jpeg-xl-decode`, `jpeg-xl`, `all-codecs` and `cli` features require Rust 1.88 or later.
+On native targets, add `threads` to opt into Rayon in enabled JPEG and
+JPEG XL backends. Leave it off in browser builds. Neither `threads` nor
+`htj2k-simd` is selected by `all-codecs`.
+Add `jpeg-xl-reference-decode` for independent RGBA decoding via the JPEG XL
+project's pure Rust `jxl` crate (Rust 1.89 or later). The existing
+`jpeg-xl-reference` feature also enables the Modular writer.
 Add `jpeg-xl-encode` explicitly for perceptual VarDCT encoding and reversible
 JPEG Baseline transcoding. This extension uses pure Rust `jixel` and
 requires Rust 1.94 or later.
@@ -95,6 +108,10 @@ requires Rust 1.94 or later.
 | **pure_jpegli** | `jpegli` | ITU-T T.81 Annex H | DPCM (Process 14, predictors 1–7) |
 | **pure_jpegls** | `jpegls` | ITU-T T.87 and T.870 | LOCO-I and arithmetic coding, lossless and near-lossless |
 | **pure_jpegrle** | `jpegrle` | DICOM Part 5 Annex G | PackBits RLE |
+
+Each standalone package enables `encode` by default. Set `default-features = false`
+for a decoder-only build. This also disables optional legacy readers and JPEG-LS
+Part 2 where applicable. See the [migration guide](MIGRATION.md) for combinations.
 
 #### Codec coverage
 

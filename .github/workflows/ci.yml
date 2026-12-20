@@ -29,15 +29,25 @@ jobs:
       - if: matrix.rust == '1.85.0'
         run: |
           cargo check --locked -p dicos --no-default-features
+          cargo check --locked -p dicos --features color-jpeg-decode,jpeg-extended-decode,jpegli-decode,jpegls-decode,rle-decode,jpeg2k-decode,htj2k-decode
           cargo check --locked -p dicos --features color-jpeg,jpeg-extended
       - if: matrix.rust == '1.88.0'
         run: |
-          cargo check --locked -p dicos --features jpeg-xl
+          cargo test --locked -p dicos --features jpeg-xl-decode --test xl_read
+          cargo check --locked -p dicos --features all-decoders
+          cargo test --locked -p dicos --features jpeg-xl --test xl_read
           cargo test --locked -p dicos --features jpeg-xl-compression --test jxl_boxes
           cargo check --locked -p dicos --features all-codecs
+          cargo check --locked -p dicos --features htj2k-simd
           cargo check --locked -p dicos --features cli
       - if: matrix.rust == '1.89.0'
-        run: cargo check --locked -p dicos --features jpeg-xl-reference
+        run: |
+          cargo tree --locked -p dicos --features jpeg-xl-reference-decode --depth 0 --format ',{f},' > "$RUNNER_TEMP/xl-features"
+          if grep -F ',jpeg-xl,' "$RUNNER_TEMP/xl-features"; then
+            exit 1
+          fi
+          cargo test --locked -p dicos --features jpeg-xl-reference-decode --test xl_read
+          cargo check --locked -p dicos --features jpeg-xl-reference
 
   test:
     name: fmt / clippy / test
@@ -73,6 +83,32 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets --all-features
 
+      - name: Standalone codec feature combinations
+        run: |
+          cargo tree --locked --color never -p dicos --features jpegls-decode --edges normal --prefix none --format '{p},{f},' > "$RUNNER_TEMP/ls-features"
+          if grep -E '^pure_jpegls .*,(part2|encode|legacy-decode),' "$RUNNER_TEMP/ls-features"; then
+            exit 1
+          fi
+          for features in jpegls-decode jpegls-part2 'jpegls-decode,jpegls?/part2'; do
+            cargo test --locked -p dicos --features "$features" --test ls_part2_read
+          done
+          cargo check --locked -p dicos --all-targets --features color-jpeg
+          for features in htj2k htj2k,jpeg2k-decode; do
+            cargo tree --locked -p dicos --features "$features" --depth 0 --format ',{f},' > "$RUNNER_TEMP/ht-features"
+            if grep -F ',jpeg2k,' "$RUNNER_TEMP/ht-features"; then
+              exit 1
+            fi
+            cargo test --locked -p dicos --features "$features" --test htj2k --test codec_read
+          done
+          cargo test --locked --no-default-features -p pure_jpegrle -p pure_jpegli -p pure_jpegls -p pure_jpeg2k --test decode_only
+          cargo test --locked -p pure_jpegls --no-default-features --features encode --lib --test legacy_fixtures --test part2_feature
+          cargo check --locked -p pure_jpegls --no-default-features --features legacy-decode
+          cargo check --locked -p pure_jpegls --no-default-features --features part2
+          cargo check --locked -p pure_jpeg2k --no-default-features --features encode
+          cargo check --locked -p pure_jpeg2k --no-default-features --features htj2k,icc
+          cargo check --locked -p dicos --no-default-features --features threads
+          cargo test --locked -p dicos --features jpeg-xl,jxl-oxide/rayon --lib decoder_pool_follows_feature_and_target
+
       - name: Check JPEG-LS fuzz targets
         run: cargo check --manifest-path crates/jpegls/fuzz/Cargo.toml --bins --locked
 
@@ -106,6 +142,18 @@ jobs:
 
       - name: Clippy (wasm32)
         run: cargo clippy -p roxel --target wasm32-unknown-unknown
+
+      - name: Check browser codec feature isolation
+        run: |
+          cargo tree --locked --color never -p roxel --target wasm32-unknown-unknown --edges normal --prefix none --format '{p},{f},' > "$RUNNER_TEMP/viewer-features"
+          if grep -E '^(pure_jpeg[^ ]+ .*,(encode|legacy-decode),|dicos .*,(color-jpeg|jpeg-extended|jpeg-xl|jpegli|jpegls|rle|jpeg2k|htj2k),)' "$RUNNER_TEMP/viewer-features"; then
+            exit 1
+          fi
+          cargo tree --locked --color never -p dicos --target wasm32-unknown-unknown --features all-codecs --edges normal --prefix none > "$RUNNER_TEMP/browser-codecs"
+          if grep -E '^(rayon|rayon-core|multiversion) ' "$RUNNER_TEMP/browser-codecs"; then
+            exit 1
+          fi
+          cargo check --locked -p dicos --target wasm32-unknown-unknown --features all-codecs,threads,htj2k-simd
 
   # Confirm every publishable crate still packages cleanly. Catches missing
   # versions on path deps, stray files, and bad metadata before a tag is cut.
@@ -261,6 +309,10 @@ jobs:
             curl -fsSL --retry 3 "https://raw.githubusercontent.com/team-charls/charls/71019a64997c74654b2f5f6100a5ebb4ae270c69/test/data/$file" -o "$RUNNER_TEMP/fixtures/charls/${file##*/}"
           done
           export PYDICOM_FIXTURES="$RUNNER_TEMP/fixtures"
+          cargo test --locked --release -p dicos --features jpeg-xl-reference-decode --test jxl_preview --test jxl_progressive_public -- --ignored
+          for features in rle-decode jpegli-decode jpegls-decode jpeg2k-decode htj2k-decode color-jpeg-decode jpeg-extended-decode all-decoders; do
+            cargo test --locked -p dicos --features "$features" --test codec_read --test xl_read -- --include-ignored
+          done
           cargo test --release -p dicos --features all-codecs,jpeg-xl-encode,jpeg-xl-reference --lib public_curves_in_modular_layers -- --ignored
           cargo test --release -p dicos --features all-codecs,jpeg-xl-encode,jpeg-xl-reference --test pydicom --test jxl --test jxl_encode --test jxl_reference --test jxl_cmyk_mul --test jxl_planar_icc --test jxl_target_icc --test jxl_animation_icc --test jxl_preview --test jxl_info --test jxl_region --test jxl_extra_region --test jxl_progressive_public --test jxl_transcode_public -- --ignored
 
@@ -279,6 +331,10 @@ jobs:
       - name: HTJ2K progressive encoder interoperability
         run: |
           DICOS_INTEROP=1 cargo test --locked -p dicos --features htj2k,jpeg2k --test htj2k
+          DICOS_INTEROP=1 cargo test --locked -p dicos --features htj2k-simd,jpeg2k --test htj2k
+          cargo test --locked -p pure_jpeg2k --features htj2k-simd --test ht_simd
+          cargo test --locked -p pure_jpeg2k --features htj2k-simd --lib cleanup_and_refinement_match_scalar_reconstruction
+          PYDICOM_FIXTURES="$RUNNER_TEMP/fixtures" cargo test --locked -p dicos --features htj2k-decode-simd --test codec_read -- --include-ignored
           DICOS_INTEROP=1 cargo test --locked -p pure_jpeg2k --features htj2k --test component_styles --test htwide --test rate_component_interop --test quantization --test quantization_compat --test comments --test ht_refinement --test ht_whole_openjpeg --test ht_resolution_openjpeg --test resolution_openjpeg --test ht_one_plane --test jpx_openjpeg
           DICOS_INTEROP=1 cargo test --locked -p pure_jpeg2k --features htj2k --test profile_openjpeg --test ht_sequence -- --include-ignored
 

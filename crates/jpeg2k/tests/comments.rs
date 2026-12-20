@@ -1,3 +1,4 @@
+#![cfg(feature = "encode")]
 use jpeg2k::{decode_planar64, encode_gray64, Comment, DecodeOptions, Jpeg2kOptions};
 
 fn modes() -> impl Iterator<Item = bool> {

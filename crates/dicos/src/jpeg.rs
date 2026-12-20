@@ -54,6 +54,7 @@ pub(crate) fn decoder_options(
     opts
 }
 
+#[cfg(any(feature = "color-jpeg", feature = "jpeg-extended"))]
 pub(crate) fn encoder<W: std::io::Write>(
     out: W,
     mut options: oxiarc_jpeg::EncodeOptions,

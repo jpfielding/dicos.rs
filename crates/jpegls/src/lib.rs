@@ -5,16 +5,19 @@
 //!
 //! # Conformance scope
 //!
-//! T.87 images with 1 to 255 components through [`decode_image`] and [`encode_image`],
+//! T.87 images with 1 to 255 components through [`decode_image`] and `encode_image`,
 //! with planar, line and sample interleave, precision `2..=16`, LSE ID=1
 //! presets, DNL heights, run mode and near-lossless coding. Restart intervals count MCU rows.
-//! Use [`decode_sampled_image`] and [`encode_sampled_image`] to retain native
+//! Use [`decode_sampled_image`] and `encode_sampled_image` to retain native
 //! plane sizes. [`decode_image`] repeats subsampled values to fill the frame.
 //!
 //! Use [`decode_mapped_image`] to retain mapping tables and indices.
-//! [`EncodeOptions::uses_extensions`] reports whether the requested
+//! `EncodeOptions::uses_extensions` reports whether the requested
 //! coding tools select a T.870 Part 2 stream. These include arithmetic
 //! coding, component lifting, visual quantization and mid-scan changes.
+//! T.870 encoding and decoding require the default `part2` feature.
+//! T.87 decoding works without default features. Image and mapping table
+//! encoders require the default `encode` feature.
 //!
 //! # Profiles
 //!
@@ -23,7 +26,9 @@
 //! bitstream (T.81-style `0xFF00` stuffing, no run mode, uncapped Golomb) for
 //! reading and writing files produced by earlier releases.
 
+#[cfg(feature = "part2")]
 mod arithmetic;
+#[cfg(feature = "part2")]
 mod arithmetic_scan;
 mod color;
 mod lifting;
@@ -38,17 +43,18 @@ mod bitstream;
 mod context;
 pub use context::PresetParameters;
 mod decode;
+#[cfg(feature = "encode")]
 mod encode;
 // Frozen 1.0.0 coder. Retains verbatim helpers (write_byte/write_u16be/...)
 // that the public path no longer calls; see legacy.rs. DO NOT MODIFY.
 mod join;
 #[allow(dead_code)]
 mod legacy;
+pub use mapping::{MappedImage, MappingTable};
 mod mapping;
 pub use join::{join_mapping_tables, split_mapping_tables};
-pub use mapping::{
-    encode_mapping_tables, encode_mapping_tables_with_metadata, MappedImage, MappingTable,
-};
+#[cfg(feature = "encode")]
+pub use mapping::{encode_mapping_tables, encode_mapping_tables_with_metadata};
 mod packing;
 mod predictor;
 mod run_mode;
@@ -69,6 +75,7 @@ pub use decode::{
     read_stream_info, visit_mapping_tables, visit_metadata, DecodeImageOptions, DecodedImage,
     ImageHeader, IndexedImage, Region, SampledImage, ScanInfo, StreamFormat, StreamInfo,
 };
+#[cfg(feature = "encode")]
 pub use encode::{
     encode, encode_from, encode_from_u8, encode_image, encode_sampled_image, encode_with_options,
     PlanarEncoder,
@@ -90,6 +97,7 @@ pub enum Profile {
     #[default]
     T87,
     /// Frozen 1.0.0 / Go-compatible bytes (lossless only).
+    /// Decoding requires the default `legacy-decode` feature.
     LegacyGo,
 }
 
@@ -188,6 +196,7 @@ pub struct ScanExtensions {
 /// Options controlling [`encode_with_options`].
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg(feature = "encode")]
 pub struct EncodeOptions {
     metadata: Vec<u8>,
     scan_metadata: Vec<Vec<u8>>,
@@ -286,6 +295,7 @@ pub struct EncodeOptions {
     pub lifting_transform: Option<LiftingTransform>,
 }
 
+#[cfg(feature = "encode")]
 impl EncodeOptions {
     /// Estimate output bytes for a full-resolution frame before encoding.
     ///
@@ -568,6 +578,7 @@ pub fn write_with_metadata(
 }
 
 impl<'a> MetadataSegment<'a> {
+    #[cfg(feature = "encode")]
     fn append_to(self, output: &mut Vec<u8>) -> Result<(), CodecError> {
         let (header, bytes) = self.encoder_parts()?;
         output.extend_from_slice(&header);
@@ -575,6 +586,7 @@ impl<'a> MetadataSegment<'a> {
         Ok(())
     }
 
+    #[cfg(feature = "encode")]
     fn encoder_parts(self) -> Result<([u8; 4], &'a [u8]), CodecError> {
         if let MetadataSegment::Application(8, data) = self {
             if data.starts_with(b"mrfx") || data.starts_with(b"SPIFF\0") {

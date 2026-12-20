@@ -1,3 +1,4 @@
+#![cfg(feature = "encode")]
 use jpegli::{decode, encode, read_jfif_header, write_jfif_header, write_marker, JfifHeader};
 
 fn frame() -> Vec<u8> {

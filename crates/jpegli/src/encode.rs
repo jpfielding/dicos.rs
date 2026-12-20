@@ -8,6 +8,7 @@ use std::io::Write;
 use crate::error::CodecError;
 
 use crate::huffman::{build_default_table, HuffmanTable};
+use crate::ScanSpec;
 use crate::{scan, Component};
 
 // ---------------------------------------------------------------------------
@@ -17,7 +18,6 @@ use crate::{scan, Component};
 const MARKER_SOI: u16 = 0xFFD8;
 const MARKER_EOI: u16 = 0xFFD9;
 const MARKER_SOF3: u16 = 0xFFC3;
-const MARKER_DHT: u16 = 0xFFC4;
 const MARKER_SOS: u16 = 0xFFDA;
 const MARKER_APP0: u16 = 0xFFE0;
 const MARKER_APP14: u16 = 0xFFEE;
@@ -27,19 +27,6 @@ const MARKER_DRI: u16 = 0xFFDD;
 // ---------------------------------------------------------------------------
 // Encode options
 // ---------------------------------------------------------------------------
-
-/// One JPEG Lossless scan. Components are zero-based indices into the
-/// frame, in increasing order within each scan (T.81 A.2).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ScanSpec {
-    pub components: Vec<usize>,
-    /// Predictor selection value from 1 through 7.
-    pub predictor: u8,
-    /// Low bits to discard before prediction. Must be below the frame precision.
-    pub point_transform: u8,
-    /// MCU rows per restart interval. Zero disables restarts.
-    pub restart_interval_rows: u16,
-}
 
 /// Color metadata for a lossless JPEG image. No sample conversion is performed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -643,7 +630,7 @@ fn encode_components(
                 write_table_stream(*target, slots)?;
                 mode = TableMode::Inline;
             } else if index == 0 || opts.optimize_huffman {
-                write_dht(w, slots)?;
+                crate::huffman::write_dht(w, slots)?;
             }
             slots
         };
@@ -752,30 +739,8 @@ fn write_table_stream(
     tables: [Option<&HuffmanTable>; 4],
 ) -> Result<(), CodecError> {
     write_marker(w, MARKER_SOI)?;
-    write_dht(w, tables)?;
+    crate::huffman::write_dht(w, tables)?;
     write_marker(w, MARKER_EOI)
-}
-
-/// Write DHT (Define Huffman Table) marker segment.
-pub(crate) fn write_dht(
-    w: &mut dyn Write,
-    tables: [Option<&HuffmanTable>; 4],
-) -> Result<(), CodecError> {
-    write_marker(w, MARKER_DHT)?;
-    // Each DC table has a selector byte, 16 code counts and the symbols.
-    let length = 2 + tables
-        .iter()
-        .flatten()
-        .map(|t| 17 + t.values.len() as u16)
-        .sum::<u16>();
-    w.write_all(&length.to_be_bytes())?;
-    for (id, table) in tables.into_iter().enumerate() {
-        let Some(table) = table else { continue };
-        w.write_all(&[id as u8])?;
-        w.write_all(&table.bits[1..])?;
-        w.write_all(&table.values)?;
-    }
-    Ok(())
 }
 
 /// Write DRI (Define Restart Interval) marker segment (T.81 B.2.4).

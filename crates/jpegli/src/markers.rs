@@ -13,6 +13,7 @@ pub fn visit_markers<'a>(
 
 /// Append one APP0–APP15 or COM segment after leading metadata without
 /// recompressing the image. Use a code without FF and at most 65533 bytes.
+#[cfg(feature = "encode")]
 pub fn write_marker(frame: &[u8], code: u8, payload: &[u8]) -> Result<Vec<u8>, CodecError> {
     let offset = walk(frame, |_, _| {})?;
     let mut out = Vec::with_capacity(frame.len() + payload.len().min(65533) + 4);
@@ -167,6 +168,7 @@ pub fn read_jfif_header(frame: &[u8]) -> Result<Option<JfifHeader>, CodecError> 
 
 /// Update JFIF metadata or insert a thumbnail-free APP0 immediately after SOI.
 /// Choose this only for grayscale or YCbCr data. No color conversion is performed.
+#[cfg(feature = "encode")]
 pub fn write_jfif_header(frame: &[u8], header: JfifHeader) -> Result<Vec<u8>, CodecError> {
     let payload = header.payload()?;
     if let Some(start) = jfif_offset(frame)? {
@@ -309,6 +311,7 @@ pub fn read_icc_profile(frame: &[u8]) -> Result<Option<std::borrow::Cow<'_, [u8]
 }
 
 /// Add a nonempty ICC profile in up to 255 APP2 chunks. Reject existing profiles.
+#[cfg(feature = "encode")]
 pub fn write_icc_profile(frame: &[u8], profile: &[u8]) -> Result<Vec<u8>, CodecError> {
     let mut existing = false;
     let at = walk(frame, |code, body| {
@@ -351,6 +354,7 @@ pub(crate) fn append_icc(out: &mut Vec<u8>, profile: &[u8]) -> Result<(), CodecE
 
 /// Remove all ICC chunks and optionally install a replacement, preserving
 /// other metadata and entropy data. This does not convert pixel values.
+#[cfg(feature = "encode")]
 pub fn replace_icc_profile(frame: &[u8], profile: Option<&[u8]>) -> Result<Vec<u8>, CodecError> {
     let mut clean = Vec::new();
     let mut from = 0;

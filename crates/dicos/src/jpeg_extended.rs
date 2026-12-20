@@ -2,7 +2,7 @@
 //!
 //! [DICOM PS3.5 Table 8.2.1-1](https://dicom.nema.org/medical/dicom/current/output/chtml/part05/sect_8.2.html)
 //! limits the Extended transfer syntax to unsigned monochrome. Use
-//! [`Dataset::set_jpeg_extended_frames`] for DICOM. The SOF1 color functions
+//! `Dataset::set_jpeg_extended_frames` for DICOM. The SOF1 color functions
 //! operate on standalone JPEG streams.
 mod abbreviated;
 mod arithmetic;
@@ -11,9 +11,11 @@ mod coefficient_writer;
 mod crop;
 mod entropy;
 pub use entropy::{ComponentHuffman, HuffmanDefinition};
+#[cfg(feature = "jpeg-extended")]
 mod forward;
 mod insert;
 mod native_decode;
+#[cfg(feature = "jpeg-extended")]
 mod native_encode;
 pub use native_decode::{
     decode_native_planes, decode_native_planes_with_method, decode_native_planes_with_scan_limit,
@@ -57,8 +59,10 @@ const MAX_PROGRESSIVE_SCANS: usize = 4 * 64 * 14;
 const DEFAULT_COEFFICIENT_SCAN_LIMIT: u32 = 1024;
 pub(crate) use hierarchy::dct::geiis_range_recovery;
 pub use hierarchy::dct::{read_coefficients, read_coefficients_with_scan_limit, DctPlane};
+pub use hierarchy::decode_hierarchical_planes;
+#[cfg(feature = "jpeg-extended")]
 pub use hierarchy::{
-    decode_hierarchical_planes, encode_hierarchical_lossless_ybr, encode_hierarchical_planes,
+    encode_hierarchical_lossless_ybr, encode_hierarchical_planes,
     encode_hierarchical_planes_with_expansions, encode_hierarchical_planes_with_levels,
     encode_hierarchical_planes_with_metadata, encode_hierarchical_planes_with_schedule,
     encode_hierarchical_ybr, encode_hierarchical_ybr_with_expansions,
@@ -71,11 +75,15 @@ use crate::{
     codec_registry::{jpeg_dimensions, jpeg_sof_index},
     img::Image,
     jpeg::backend,
-    transfer, CodecError, Dataset, DicosError, GrayImage, PixelData, RgbImage,
+    transfer, CodecError, GrayImage, RgbImage,
 };
+#[cfg(feature = "jpeg-extended")]
+use crate::{Dataset, DicosError, PixelData};
+use oxiarc_jpeg::{CodingProcess, ColorSpace, EntropyCoding};
+#[cfg(feature = "jpeg-extended")]
 use oxiarc_jpeg::{
-    CodingProcess, ColorSpace, EncodeOptions, EncodeProcess, EntropyCoding, InputColor,
-    MarkerPolicy, QuantTable, QuantTableSource, RestartInterval, Subsampling,
+    EncodeOptions, EncodeProcess, InputColor, MarkerPolicy, QuantTable, QuantTableSource,
+    RestartInterval, Subsampling,
 };
 pub use oxiarc_jpeg::{ScanSpec, Upsampling};
 use std::io::Write;
@@ -246,6 +254,13 @@ impl Codec for Process {
     fn transfer_syntax_uid(&self) -> &str {
         self.uid
     }
+    #[cfg(not(feature = "jpeg-extended"))]
+    fn encode(&self, _: &GrayImage<u16>, _: &mut dyn Write) -> Result<(), CodecError> {
+        Err(CodecError::Unsupported(
+            "JPEG encoding requires jpeg-extended".into(),
+        ))
+    }
+    #[cfg(feature = "jpeg-extended")]
     fn encode(&self, img: &GrayImage<u16>, w: &mut dyn Write) -> Result<(), CodecError> {
         let data = if self.hierarchical_lossless() {
             self.encode_hierarchy(img.data(), img.width(), img.height(), 16, false)?
@@ -309,6 +324,7 @@ pub enum Color {
 /// Encode an RGB image at 8 or 12 bits per channel and quality 1–100.
 /// Output is lossy even at quality 100. The stream uses SOF1 at both precisions.
 #[clippy::msrv = "1.85.0"] // The optional oxiarc-jpeg dependency requires Rust 1.85.
+#[cfg(feature = "jpeg-extended")]
 pub fn encode_rgb(
     image: &RgbImage,
     bits: u8,
@@ -672,6 +688,7 @@ fn read_with_options(
     Ok(samples)
 }
 
+#[cfg(feature = "jpeg-extended")]
 fn dct_options(
     process: &Process,
     bits: u8,
@@ -710,6 +727,7 @@ fn dct_options(
     )
 }
 
+#[cfg(feature = "jpeg-extended")]
 fn dct_settings(
     process: &Process,
     bits: u8,
@@ -739,6 +757,7 @@ fn dct_settings(
     }
 }
 
+#[cfg(feature = "jpeg-extended")]
 fn encode_frame(
     process: &Process,
     pixels: &[u16],
@@ -757,6 +776,7 @@ fn encode_frame(
     write_dct(process, pixels, w, h, input, opts, None)
 }
 
+#[cfg(feature = "jpeg-extended")]
 fn validate_dct(
     process: &Process,
     bits: u8,
@@ -776,6 +796,7 @@ fn validate_dct(
 
 /// Four-component storage for a standalone JPEG. YCCK keeps K at full resolution.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(feature = "jpeg-extended")]
 pub enum CmykColor {
     Cmyk,
     Ycck444,
@@ -786,6 +807,7 @@ pub enum CmykColor {
     Ycck441,
 }
 
+#[cfg(feature = "jpeg-extended")]
 fn standalone_dct(uid: &str) -> Result<&'static Process, CodecError> {
     if uid == BASELINE.uid {
         return Ok(&BASELINE);
@@ -800,6 +822,7 @@ fn standalone_dct(uid: &str) -> Result<&'static Process, CodecError> {
 /// Encode a standalone two-component image. Both channels are independent.
 /// Use a JPEG process UID ending in .50–.56, 8 or 12 bits (.50 only 8),
 /// and quality 1–100. No alpha semantics are implied.
+#[cfg(feature = "jpeg-extended")]
 pub fn encode_pair(
     image: &Image<[u16; 2]>,
     bits: u8,
@@ -811,6 +834,7 @@ pub fn encode_pair(
 
 /// Encode a standalone four-channel JPEG with zero denoting no ink.
 /// The process UID, precision and quality follow [`encode_pair`].
+#[cfg(feature = "jpeg-extended")]
 pub fn encode_cmyk(
     image: &Image<[u16; 4]>,
     bits: u8,
@@ -823,6 +847,7 @@ pub fn encode_cmyk(
 
 /// Standalone non-hierarchical JPEG DCT encoding, transfer syntax UIDs .50–.56.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg(feature = "jpeg-extended")]
 pub struct DctOptions {
     /// APP and COM segments written after the encoder's color marker.
     pub metadata: crate::jpeg_markers::Metadata,
@@ -876,6 +901,7 @@ pub struct DctOptions {
     pub scans: Option<Vec<ScanSpec>>,
 }
 
+#[cfg(feature = "jpeg-extended")]
 impl DctOptions {
     /// Select quality-scaled tables and no restarts.
     pub const fn new(precision: u8, quality: u8) -> Self {
@@ -1127,6 +1153,7 @@ impl DctOptions {
     }
 }
 
+#[cfg(feature = "jpeg-extended")]
 fn write_dct(
     process: &Process,
     pixels: &[u16],
@@ -1157,6 +1184,7 @@ fn write_dct(
     )
 }
 
+#[cfg(feature = "jpeg-extended")]
 fn confirm_process(mut bytes: Vec<u8>, process: &Process, bits: u8) -> Result<Vec<u8>, CodecError> {
     // Baseline sequential syntax is a subset of Process 2. The encoder
     // picks SOF0 whenever possible, but UID .51 requires SOF1 on output.
@@ -1176,6 +1204,7 @@ fn confirm_process(mut bytes: Vec<u8>, process: &Process, bits: u8) -> Result<Ve
 
 /// Arithmetic JPEG Lossless (Process 15) encoding parameters.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(feature = "jpeg-extended")]
 pub struct LosslessOptions {
     /// Stored sample precision, 2 through 16 bits.
     pub precision: u16,
@@ -1187,6 +1216,7 @@ pub struct LosslessOptions {
     pub restart_rows: u16,
 }
 
+#[cfg(feature = "jpeg-extended")]
 impl LosslessOptions {
     /// Select predictor 1 with no point transform or restarts.
     pub const fn new(precision: u16) -> Self {
@@ -1237,11 +1267,13 @@ impl LosslessOptions {
 
 /// Arithmetic lossless encoder borrowing a validated set of JPEG markers.
 #[derive(Clone, Copy, Debug)]
+#[cfg(feature = "jpeg-extended")]
 pub struct LosslessEncoder<'a> {
     options: LosslessOptions,
     metadata: &'a crate::jpeg_markers::Metadata,
 }
 
+#[cfg(feature = "jpeg-extended")]
 impl LosslessEncoder<'_> {
     /// Encode a monochrome image.
     pub fn encode_gray(self, image: &GrayImage<u16>) -> Result<Vec<u8>, CodecError> {
@@ -1345,6 +1377,7 @@ impl LosslessEncoder<'_> {
     }
 }
 
+#[cfg(feature = "jpeg-extended")]
 impl Dataset {
     /// Encode independent RGB components using arithmetic JPEG Lossless.
     pub fn set_arithmetic_jpeg_rgb_frames(

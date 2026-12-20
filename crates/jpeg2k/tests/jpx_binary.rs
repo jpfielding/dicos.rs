@@ -1,3 +1,4 @@
+#![cfg(feature = "encode")]
 use jpeg2k::{
     encode_jpx, encode_planar64, ComponentPlane, Jpeg2kOptions, JpxFile, JpxLayer, PlanarImage,
 };

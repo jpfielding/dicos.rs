@@ -1,3 +1,4 @@
+#![cfg(feature = "encode")]
 //! Compare coded planes before inverse RCT with OpenJPEG's component selection.
 use jpeg2k::{decode_components64, encode_rgb, Jpeg2kOptions};
 use std::{fs, process::Command};

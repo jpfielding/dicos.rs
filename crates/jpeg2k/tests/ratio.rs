@@ -1,3 +1,4 @@
+#![cfg(feature = "encode")]
 use jpeg2k::{rate, Jpeg2kOptions};
 
 #[test]

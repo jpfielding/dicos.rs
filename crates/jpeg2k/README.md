@@ -2,6 +2,21 @@
 
 Pure Rust implementation of JPEG 2000 Part-1 (ITU-T T.800 / ISO/IEC 15444-1) encoder and decoder.
 
+The default features are `encode` and `legacy-decode`. A decoder that only
+needs standard streams can use the following dependency.
+
+```toml
+jpeg2k = { package = "pure_jpeg2k", path = "crates/jpeg2k", default-features = false }
+```
+
+Add `features = ["encode"]` if you previously disabled defaults to exclude
+only the legacy decoder. The `icc` and `htj2k` features work independently.
+Without `encode`, the public encoding functions, strided input, JPX
+externalization, rate control and profile presets are unavailable. The
+decoder retains shared coding parameters, transforms, packet and container
+helpers. Cargo combines features across users of the same dependency, so
+another dependency enabling `encode` restores those APIs.
+
 Use `Jpeg2kOptions::comments` to write ordered binary and Latin-1 main-header
 COM segments. Read them with `jpeg2k::comments(bytes)?` on raw codestreams,
 JP2 or JPH. Use `jpeg2k::tile_part_comments(bytes)?` separately for tile-part
@@ -549,6 +564,13 @@ transfer-syntax-tagged data.
 - **Pure Rust**: No external codec dependencies
 
 ## HT block coding
+
+Enable `htj2k-simd` (Rust 1.87+) for runtime AVX2 dispatch on x86-64.
+With `default-features = false`, this enables HT decoding alone. Add
+`encode` for writing. Cleanup passes with at most 30 magnitude planes
+can use 32-bit sign-magnitude words. The decoder keeps refinement with
+29 missing MSBs on the 64-bit path. Larger budgets and blocks that exceed
+the smaller encoder buffer also use 64-bit routines.
 
 The optional `htj2k` feature adds Part 15 block coding via the pure Rust
 `htj2k` crate. Set `high_throughput = true` on both `Jpeg2kOptions` and

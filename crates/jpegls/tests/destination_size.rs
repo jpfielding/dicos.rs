@@ -1,3 +1,4 @@
+#![cfg(feature = "encode")]
 use jpegls::{encode_image, EncodeOptions, MappingTable, MetadataSegment};
 
 #[test]

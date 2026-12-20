@@ -1,3 +1,4 @@
+#![cfg(feature = "encode")]
 use jpegli::{
     decode, encode_abbreviated, encode_with_options, read_adobe_header, read_icc_profile,
     visit_markers, write_icc_profile, write_marker, AdobeHeader, ColorMarker, Component,

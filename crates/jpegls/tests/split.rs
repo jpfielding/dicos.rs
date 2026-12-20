@@ -1,3 +1,4 @@
+#![cfg(feature = "encode")]
 use jpegls::{
     decode_mapped_image, encode_image, encode_mapping_tables, join_mapping_tables, read_header,
     read_stream_info, split_mapping_tables, write_spiff, EncodeOptions, MappingTable, StreamFormat,

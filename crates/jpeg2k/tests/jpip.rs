@@ -1,3 +1,4 @@
+#![cfg(feature = "encode")]
 use jpeg2k::{decode, encode, reassemble_jpt, Jpeg2kOptions};
 
 fn fixture() -> (Vec<u8>, Vec<u8>, Vec<u16>) {

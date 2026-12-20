@@ -1,3 +1,4 @@
+#![cfg(feature = "encode")]
 use jpegls::{decode_into, encode_sampled_image, InterleaveMode::*};
 
 fn frame() -> Vec<u8> {

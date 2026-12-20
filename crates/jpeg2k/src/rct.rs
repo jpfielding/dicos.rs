@@ -7,6 +7,7 @@ use crate::dwt::Coefficient;
 /// Forward RCT: RGB -> YCbCr (reversible).
 ///
 /// `r`, `g`, `b` are modified in place to become Y, Cb, Cr respectively.
+#[cfg(any(feature = "encode", test))]
 pub fn forward_rct_in_place<T: Coefficient>(r: &mut [T], g: &mut [T], b: &mut [T]) {
     for i in 0..r.len() {
         let ri = r[i].into();
@@ -19,6 +20,7 @@ pub fn forward_rct_in_place<T: Coefficient>(r: &mut [T], g: &mut [T], b: &mut [T
 }
 
 /// Forward ICT on level-shifted samples, retaining fractions for the 9/7 DWT.
+#[cfg(any(feature = "encode", test))]
 pub fn forward_ict_in_place(r: &mut [f32], g: &mut [f32], b: &mut [f32]) {
     for ((r, g), b) in r.iter_mut().zip(g).zip(b) {
         let (red, green, blue) = (*r, *g, *b);

@@ -191,6 +191,7 @@ pub(super) fn copy_bits(
     }
 }
 
+#[cfg(feature = "jpeg-xl")]
 #[test]
 fn normalize_both_source_layouts_without_consuming_toc_sizes() {
     let data =
@@ -222,6 +223,7 @@ fn normalize_both_source_layouts_without_consuming_toc_sizes() {
     }
 }
 
+#[cfg(feature = "jpeg-xl")]
 #[test]
 fn mixed_sources_realign_permutation_before_group_sizes() {
     let data =

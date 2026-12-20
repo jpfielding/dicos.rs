@@ -200,7 +200,7 @@ impl Dataset {
     /// an embedded JPEG ICC profile or a recognized Color Space label.
     pub fn srgb_frame(&self, index: usize) -> Result<RgbImage, DicosError> {
         let profile = self.icc_profile()?.map(transform).transpose()?;
-        #[cfg(feature = "jpeg-xl")]
+        #[cfg(feature = "jpeg-xl-decode")]
         if self.transfer_syntax().is_jpeg_xl() {
             return self.jxl_srgb_frame(index, profile);
         }

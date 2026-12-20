@@ -1,3 +1,4 @@
+#![cfg(feature = "encode")]
 use jpegli::{encode_rgb, encode_with_options, EncodeOptions, PackedRgb, Region, RgbFormat};
 
 #[test]

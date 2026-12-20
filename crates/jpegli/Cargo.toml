@@ -16,6 +16,10 @@ categories = ["compression", "multimedia::images"]
 [lib]
 name = "jpegli"
 
+[features]
+default = ["encode"]
+encode = []
+
 [dependencies]
 thiserror.workspace = true
 

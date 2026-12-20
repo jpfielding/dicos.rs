@@ -122,7 +122,7 @@ pub(crate) fn write_prefix(
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "encode"))]
 mod tests {
     use super::*;
 

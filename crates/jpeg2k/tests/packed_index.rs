@@ -1,3 +1,4 @@
+#![cfg(feature = "encode")]
 //! Compare PPM/PPT packet locations with independent inline encodings.
 use jpeg2k::{
     decode_planar, encode_jp2_planar, index_jp2, packet_index, tile_part_index, ComponentPlane,

@@ -1,3 +1,4 @@
+#![cfg(feature = "encode")]
 use jpeg2k::{
     encode_jp2_planar, encode_planar, read_header, ComponentPlane, Jp2ColorSpace, Jpeg2kOptions,
     PlanarImage, ProgressionOrder,

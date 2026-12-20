@@ -333,7 +333,7 @@ pub(super) fn write_scans(
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "jpeg-extended"))]
 mod tests {
     use crate::{
         jpeg_extended::{read_coefficients, CoefficientCoding::*, DctPlane},

@@ -652,7 +652,7 @@ fn jpegls_rgb_transfer_syntax_accounts_for_later_scans() {
     }
 }
 
-#[cfg(any(feature = "jpegli", feature = "color-jpeg"))]
+#[cfg(feature = "jpegli")]
 #[test]
 fn sampled_lossless_ybr_in_part10() {
     let mut opts = jpegli::EncodeOptions::default();

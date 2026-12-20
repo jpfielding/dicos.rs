@@ -1,3 +1,4 @@
+#![cfg(feature = "encode")]
 use jpegls::{
     decode_region_into, decode_sampled_image, CodecError, EncodeOptions, InterleaveMode,
     PlanarEncoder, Region,

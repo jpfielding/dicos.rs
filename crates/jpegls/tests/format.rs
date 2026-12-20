@@ -1,3 +1,4 @@
+#![cfg(feature = "encode")]
 use jpegls::{
     encode_image, encode_mapping_tables, read_stream_info, EncodeOptions, MappingTable,
     StreamFormat::*,
@@ -13,6 +14,9 @@ fn external_table_in_later_scan() {
     assert!(info.component_ids.is_empty() && info.scans.is_empty());
     for external in [true, false] {
         for arithmetic in [true, false] {
+            if arithmetic && !cfg!(feature = "part2") {
+                continue;
+            }
             let mut opts = EncodeOptions::default();
             opts.precision = Some(8);
             opts.defer_height = true;

@@ -1,3 +1,4 @@
+#![cfg(feature = "encode")]
 use jpeg2k::{
     encode, encode_jpx, error::CodecError, externalize_jpx, Jpeg2kOptions, JpxFile, JpxFragment,
     JpxFragmentStorage, JpxFrame, JpxLayer,

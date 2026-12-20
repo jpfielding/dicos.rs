@@ -1,3 +1,4 @@
+#![cfg(feature = "encode")]
 //! Check cumulative packet budgets and independently decode each LRCP layer.
 use jpeg2k::{rate, Jpeg2kOptions, ProgressionOrder};
 use std::{fs, process::Command};

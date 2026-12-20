@@ -130,6 +130,7 @@ impl HuffmanTable {
     /// Find the code and size for a given symbol value (used during encoding).
     ///
     /// Returns `Some((code, size))` or `None` if the symbol is not in the table.
+    #[cfg(any(test, feature = "encode"))]
     pub fn encode_symbol(&self, symbol: u8) -> Option<(u16, u8)> {
         for (i, &val) in self.values.iter().enumerate() {
             if val == symbol {
@@ -141,6 +142,7 @@ impl HuffmanTable {
 
     /// An installed decoder table may contain
     /// symbols outside Annex H, duplicates or an all-ones padding code.
+    #[cfg(any(test, feature = "encode"))]
     pub(crate) fn encoding_lengths(&self) -> Option<[u8; 17]> {
         if self.values.is_empty() {
             return None;
@@ -158,6 +160,7 @@ impl HuffmanTable {
     }
 
     /// Count category bits only.
+    #[cfg(any(test, feature = "encode"))]
     pub(crate) fn encoding_cost(&self, hist: &Histogram) -> Option<u64> {
         let lengths = self.encoding_lengths()?;
         let mut cost = 0;
@@ -216,6 +219,7 @@ pub(crate) fn bits_valid(bits: &[u8; 17]) -> bool {
 ///
 /// For JPEG lossless, the category indicates how many additional bits are
 /// needed to represent the magnitude of the difference.
+#[cfg(any(test, feature = "encode"))]
 pub(crate) fn categorize(diff: i32) -> u8 {
     let abs = diff.unsigned_abs();
     if abs == 0 {
@@ -246,6 +250,7 @@ pub(crate) fn extend(bits: u32, ssss: u8) -> i32 {
 ///
 /// This table covers SSSS categories 0-16, which is sufficient for all
 /// possible difference values in a 16-bit image.
+#[cfg(any(test, feature = "encode"))]
 pub(crate) fn build_default_table() -> HuffmanTable {
     // Fixed distribution covering 17 symbols (SSSS 0..=16):
     // bits[2]=1, bits[3]=5, bits[4..=14]=1 each => 1+5+11 = 17
@@ -269,10 +274,12 @@ pub(crate) fn build_default_table() -> HuffmanTable {
 }
 
 /// Frequencies of the 17 possible modular difference categories.
+#[cfg(any(test, feature = "encode"))]
 pub(crate) type Histogram = [u64; 17];
 
 /// T.81 K.2. Include a spare leaf so no category gets an all-ones code.
 /// Each heap node carries the bit mask of its leaves, with bit 0 reserved.
+#[cfg(any(test, feature = "encode"))]
 fn optimized(hist: &Histogram) -> HuffmanTable {
     use std::{cmp::Reverse, collections::BinaryHeap};
     let mut heap = BinaryHeap::new();
@@ -320,6 +327,7 @@ fn optimized(hist: &Histogram) -> HuffmanTable {
 
 /// Compare all partitions of the scan components into shared DC tables.
 /// Additional magnitude bits are identical. Stuffing and final padding can vary.
+#[cfg(any(test, feature = "encode"))]
 pub(crate) fn scan_tables(histograms: &[Histogram]) -> (Vec<HuffmanTable>, [u8; 4]) {
     fn cost(table: &HuffmanTable, hist: &Histogram) -> u64 {
         let definition = 8 * (17 + table.values.len() as u64);
@@ -382,6 +390,28 @@ pub(crate) fn scan_tables(histograms: &[Histogram]) -> (Vec<HuffmanTable>, [u8; 
         remaining ^= group;
     }
     (tables, selectors)
+}
+
+/// Write DHT (Define Huffman Table) marker segment.
+pub(crate) fn write_dht(
+    w: &mut dyn std::io::Write,
+    tables: [Option<&HuffmanTable>; 4],
+) -> Result<(), crate::error::CodecError> {
+    w.write_all(&[0xff, 0xc4])?;
+    // Each DC table has a selector byte, 16 code counts and the symbols.
+    let length = 2 + tables
+        .iter()
+        .flatten()
+        .map(|t| 17 + t.values.len() as u16)
+        .sum::<u16>();
+    w.write_all(&length.to_be_bytes())?;
+    for (id, table) in tables.into_iter().enumerate() {
+        let Some(table) = table else { continue };
+        w.write_all(&[id as u8])?;
+        w.write_all(&table.bits[1..])?;
+        w.write_all(&table.values)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

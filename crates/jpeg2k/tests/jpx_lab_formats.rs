@@ -1,3 +1,4 @@
+#![cfg(feature = "encode")]
 //! T.801 equation M-18 with nominal channel maximum 1 for PXFM layers.
 use jpeg2k::{
     encode_jpx, encode_planar32, ComponentPlane, Jpeg2kOptions, JpxFile, JpxLab, JpxLayer,

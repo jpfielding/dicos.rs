@@ -1,3 +1,4 @@
+#![cfg(feature = "encode")]
 use jpegli::{encode_planes, split_jpeg_tables, Component, EncodeOptions, HuffmanTables};
 
 #[test]

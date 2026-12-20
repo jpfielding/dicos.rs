@@ -3676,20 +3676,44 @@ The base crate requires Rust 1.85.
 
 | Feature | Description |
 |---------|-------------|
+| `rle-decode` | Read RLE frames and decompress datasets. Included in `rle`. |
+| `jpegli-decode` | Read JPEG Lossless, including SV1. Included in `jpegli`. |
+| `jpegls-decode` | Read Part 1 JPEG-LS lossless and near-lossless streams. Included in `jpegls-part2`. |
+| `jpegls-part2` | Also read standalone T.870 streams (SOF57). Included in `jpegls` and `all-decoders`. |
 | `rle` | Enable RLE PackBits codec via `pure_jpegrle` package, imported as `jpegrle` |
 | `jpegls` | Enable JPEG-LS codec via `pure_jpegls` package, imported as `jpegls` |
 | `jpegli` | Enable JPEG Lossless codec via `pure_jpegli` package, imported as `jpegli` |
+| `jpeg2k-decode` | Read standard JPEG 2000, including multicomponent images and JPIP. Included in `jpeg2k`. |
+| `htj2k-decode` | Read HTJ2K, including JPIP. Included in `htj2k`. |
 | `jpeg2k` | Enable JPEG 2000 codec via `pure_jpeg2k` package, imported as `jpeg2k` |
 | `color-jpeg` | JPEG Baseline encoding and decoding with `oxiarc-jpeg`, plus color JPEG Lossless decoding with `pure_jpegli` |
+| `jpeg-xl-decode` | JPEG XL reading, box utilities and JPEG reconstruction (Rust 1.88 or newer). Included in `jpeg-xl`. |
 | `jpeg-xl` | Pure Rust JPEG XL Modular encoder and `malmal-jxl-oxide` decoder (Rust 1.88 or newer) |
 | `htj2k` | High-Throughput JPEG 2000 via pure Rust `htj2k` |
 | `jpeg-extended` | JPEG Extended, progressive and arithmetic coding via pure Rust `oxiarc-jpeg` (Rust 1.85 or newer) |
 | `icc` | ICC color conversion via `rusty_icc` (Rust 1.87 or newer) |
+| `color-jpeg-decode` | JPEG Baseline and color JPEG Lossless reading. Included in `color-jpeg`. |
+| `jpeg-extended-decode` | Extended, progressive, arithmetic and hierarchical JPEG reading. Retains coefficient transformations used for regional decoding. Included in `jpeg-extended`. |
+| `all-decoders` | All eight reader features and ICC, as used by Roxel (Rust 1.88 or newer). |
 | `all-codecs` | Enable all of the above (Rust 1.88 or newer) |
+| `htj2k-decode-simd` | Enable HTJ2K reading with runtime AVX2 dispatch for eligible cleanup passes on x86-64 (Rust 1.87 or newer). |
+| `htj2k-simd` | Enable HTJ2K encoding and decoding with runtime AVX2 dispatch. Wide blocks use scalar routines. |
+| `threads` | Opt into Rayon for enabled JPEG and JPEG XL backends. Does not select a codec. |
 | `jpeg-xl-compression` | Brotli writing for Exif, XML and custom boxes, bounded box decoding via `JpegXlBox::decoded` |
-| `jpeg-xl-reference` | Independent RGBA and extra-channel decoding via pure Rust `jxl` (Rust 1.89 or newer) |
+| `jpeg-xl-reference-decode` | Independent RGBA, extra-channel, preview and progressive decoding via pure Rust `jxl` (Rust 1.89 or newer) |
+| `jpeg-xl-reference` | Enable `jpeg-xl-reference-decode` and the `jpeg-xl` Modular writer. |
 | `cli` | Build the `dicosctl` binary (includes `all-codecs` + clap + serde_json) |
 | `jpeg-xl-encode` | Additional VarDCT and reversible JPEG encoders via pure Rust `jixel` (Rust 1.94 or newer) |
+
+For native builds, combine `threads` with `color-jpeg`, `jpeg-extended` or
+`jpeg-xl`. The JPEG backend can split large sequential scans at restart
+boundaries. JPEG XL uses the global Rayon pool on native targets with
+`threads` enabled. Its decoder explicitly selects serial execution on
+WASM and when `threads` is off, even if another dependency enables Rayon. Neither
+`all-codecs` nor `cli` enables `threads`. Omit it on browser targets to
+avoid linking Rayon. Explicitly selecting it (including via `--all-features`)
+also forwards the backend features on WASM, where ordinary browser builds
+cannot spawn worker threads. JPEG 2000 keeps its separate tile worker controls.
 
 ## CLI Usage (dicosctl)
 

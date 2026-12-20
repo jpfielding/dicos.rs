@@ -4,14 +4,18 @@
 //! Huffman symbol decoding, DPCM predictor selection (1-7), and the
 //! overall scan encode/decode loops.
 
-use std::io::{self, Read, Write};
+#[cfg(any(feature = "encode", test))]
+use std::io::Write;
+use std::io::{self, Read};
 
 #[path = "cornell.rs"]
 mod cornell;
 
 use crate::error::CodecError;
-use crate::huffman::{categorize, extend, HuffmanTable};
-#[cfg(test)]
+#[cfg(feature = "encode")]
+use crate::huffman::categorize;
+use crate::huffman::{extend, HuffmanTable};
+#[cfg(all(test, feature = "encode"))]
 use crate::Component;
 
 // ---------------------------------------------------------------------------
@@ -217,12 +221,14 @@ impl<R: Read> BitReader<R> {
 // ---------------------------------------------------------------------------
 
 /// Writes bits to a JPEG entropy-coded segment with byte stuffing.
+#[cfg(any(feature = "encode", test))]
 pub(crate) struct BitWriter<W> {
     writer: W,
     buf: u32,
     bits: u8,
 }
 
+#[cfg(any(feature = "encode", test))]
 impl<W: Write> BitWriter<W> {
     pub fn new(writer: W) -> Self {
         Self {
@@ -675,6 +681,7 @@ pub(crate) fn decode_components<R: Read>(
 
 /// Both passes must visit the same samples, including replicated edges,
 /// and reset prediction at the same restart boundaries.
+#[cfg(feature = "encode")]
 fn differences(
     pixel: impl Fn(usize, usize) -> u16,
     layout: &Layout,
@@ -697,6 +704,7 @@ fn differences(
     )
 }
 
+#[cfg(feature = "encode")]
 pub(crate) fn histograms(
     pixel: impl Fn(usize, usize) -> u16,
     layout: &Layout,
@@ -711,6 +719,7 @@ pub(crate) fn histograms(
     Ok(counts)
 }
 
+#[cfg(feature = "encode")]
 pub(crate) fn encode_components<W: Write>(
     writer: W,
     tables: [Option<&HuffmanTable>; 4],
@@ -759,7 +768,7 @@ pub(crate) fn encode_components<W: Write>(
     bw.flush().map(|_| ())
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "encode"))]
 mod tests {
     #[allow(clippy::too_many_arguments)]
     fn encode_scan<W: Write>(

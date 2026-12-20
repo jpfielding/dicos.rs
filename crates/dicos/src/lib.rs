@@ -24,23 +24,30 @@
 //! - `rle`: Enable RLE PackBits codec
 //! - `jpegls`: Enable JPEG-LS codec
 //! - `jpegli`: Enable JPEG Lossless codec
+//! - `jpegli-decode`, `jpegls-decode`, `rle-decode`: Enable readers without requesting writers.
+//! - `jpegls-part2`: Include standalone T.870 decoding alongside T.87.
 //! - `icc`: ICC input profiles and sRGB rendering (Rust 1.87+)
-//! - `jpeg-xl`: JPEG XL, including JPEG bitstream reconstruction (Rust 1.88+)
+//! - `jpeg-xl-decode`: JPEG XL reading and JPEG bitstream reconstruction (Rust 1.88+)
+//! - `jpeg-xl-reference-decode`: Independent JPEG XL decoding, preview and progressive reads (Rust 1.89+)
+//! - `jpeg-xl`: Adds Modular image writing to `jpeg-xl-decode`
 //! - `htj2k`: High-Throughput JPEG 2000 (Part 15)
+//! - `jpeg2k-decode`, `htj2k-decode`: Read standard streams without requesting writers or legacy decoding.
+//! - `htj2k-decode-simd`, `htj2k-simd`: Runtime AVX2 dispatch for eligible HT blocks (Rust 1.87+), with writing enabled by the latter.
 //! - `jpeg2k`: Enable JPEG 2000 codec
 //! - `color-jpeg`: JPEG Baseline encoding and decoding, plus lossless color JPEG decoding
 //! - `jpeg-extended`: JPEG Extended, progressive, arithmetic and hierarchical JPEG (Rust 1.85)
 //! - `jpeg-xl-encode`: JPEG XL VarDCT and JPEG Baseline recompression (Rust 1.94+)
+//! - `all-decoders`: Standard image readers and ICC without optional pixel encoders (Rust 1.88+)
 //! - `all-codecs`: Enable all codec families except the optional `jpeg-xl-encode` extension (Rust 1.88+)
 
 #![forbid(unsafe_code)]
 
-#[cfg(feature = "color-jpeg")]
+#[cfg(feature = "color-jpeg-decode")]
 mod baseline;
 mod charset;
 mod coded;
 mod equipment;
-#[cfg(any(feature = "color-jpeg", feature = "jpeg-extended"))]
+#[cfg(any(feature = "color-jpeg-decode", feature = "jpeg-extended-decode"))]
 mod jpeg;
 pub use coded::{CodeValue, CodedEntry};
 mod blending;
@@ -81,7 +88,7 @@ pub use geometry::{FrameGeometry, GeometrySpace, PixelSpacing, SpacingCalibratio
 mod gray;
 mod icon;
 mod jpeg2k_header;
-#[cfg(feature = "jpeg2k")]
+#[cfg(feature = "jpeg2k-decode")]
 mod jpeg2k_mc;
 mod jpeg_header;
 pub mod jpeg_markers;
@@ -90,9 +97,9 @@ mod jpeg_quality;
 mod jpip;
 mod jxl_header;
 mod rle_header;
-#[cfg(any(feature = "jpeg2k", feature = "htj2k"))]
+#[cfg(any(feature = "jpeg2k-decode", feature = "htj2k-decode"))]
 pub use jpeg2k::{JpipEnd, JpipStream};
-#[cfg(any(feature = "jpeg2k", feature = "htj2k"))]
+#[cfg(any(feature = "jpeg2k-decode", feature = "htj2k-decode"))]
 pub use jpip::{JpipSession, JpipWindow};
 mod modality;
 mod real_world;
@@ -101,20 +108,20 @@ mod presentation;
 mod private;
 pub use modality::{ModalityLut, ModalityTransform, Rescale};
 pub use presentation::PresentationTransform;
-#[cfg(feature = "htj2k")]
+#[cfg(feature = "htj2k-decode")]
 mod ht;
 #[cfg(feature = "icc")]
 mod icc;
 #[cfg(feature = "icc")]
 pub use icc::RgbColorSpace;
 pub mod img;
-#[cfg(feature = "jpeg-extended")]
+#[cfg(feature = "jpeg-extended-decode")]
 pub mod jpeg_extended;
-#[cfg(feature = "jpeg-xl")]
+#[cfg(feature = "jpeg-xl-decode")]
 mod jxl;
 #[cfg(all(feature = "jpeg-xl-encode", feature = "jpeg-xl-compression"))]
 pub use jxl::recompress_jpeg_to_jpeg_xl_with_effort;
-#[cfg(feature = "jpeg-xl-reference")]
+#[cfg(feature = "jpeg-xl-reference-decode")]
 pub use jxl::{
     decode_jpeg_xl_extra_channel, decode_jpeg_xl_extra_channel_into, decode_jpeg_xl_frame,
     decode_jpeg_xl_frames, decode_jpeg_xl_frames_with_selected_extra_channels,
@@ -131,7 +138,7 @@ pub use jxl::{
     JpegXlQualityMetric, JpegXlSpeed,
 };
 /// Native JPEG XL color declarations for Modular images and gain maps.
-#[cfg(feature = "jpeg-xl")]
+#[cfg(feature = "jpeg-xl-decode")]
 pub mod jpeg_xl_color {
     pub use jxl_color::{
         ColourEncoding, ColourSpace, Customxy, EnumColourEncoding, Primaries, RenderingIntent,
@@ -144,13 +151,16 @@ pub use jxl::{
     encode_jpeg_xl_gray, encode_jpeg_xl_gray_alpha, encode_jpeg_xl_planar,
     encode_jpeg_xl_planar_f16, encode_jpeg_xl_planar_f32, encode_jpeg_xl_planar_float_bits,
     encode_jpeg_xl_planar_with_icc, encode_jpeg_xl_planar_with_metadata, encode_jpeg_xl_rgb,
-    encode_jpeg_xl_rgba, encode_jpeg_xl_strided, jpeg_xl_boxes, jpeg_xl_gain_map,
-    reconstruct_jpeg_from_jpeg_xl, with_jpeg_xl_boxes, with_jpeg_xl_codestream_box,
-    with_jpeg_xl_gain_map, with_jpeg_xl_metadata, with_jpeg_xl_parts, JpegXlAlphaMode,
-    JpegXlAlternateColor, JpegXlAnimation, JpegXlBitDepth, JpegXlBlend, JpegXlBox, JpegXlDecoder,
-    JpegXlExtraChannel, JpegXlExtraChannelType, JpegXlFrameInfo, JpegXlGainMapBundle,
-    JpegXlHdrType, JpegXlLayer, JpegXlModularOptions, JpegXlReferences, JpegXlRegion,
-    JpegXlToneMapping,
+    encode_jpeg_xl_rgba, encode_jpeg_xl_strided, JpegXlBlend, JpegXlLayer, JpegXlModularOptions,
+    JpegXlReferences,
+};
+#[cfg(feature = "jpeg-xl-decode")]
+pub use jxl::{
+    jpeg_xl_boxes, jpeg_xl_gain_map, reconstruct_jpeg_from_jpeg_xl, with_jpeg_xl_boxes,
+    with_jpeg_xl_codestream_box, with_jpeg_xl_gain_map, with_jpeg_xl_metadata, with_jpeg_xl_parts,
+    JpegXlAlphaMode, JpegXlAlternateColor, JpegXlAnimation, JpegXlBitDepth, JpegXlBox,
+    JpegXlDecoder, JpegXlExtraChannel, JpegXlExtraChannelType, JpegXlFrameInfo,
+    JpegXlGainMapBundle, JpegXlHdrType, JpegXlRegion, JpegXlToneMapping,
 };
 #[cfg(feature = "jpeg-xl-compression")]
 pub use jxl::{with_jpeg_xl_compressed_boxes, with_jpeg_xl_compressed_metadata};
@@ -174,7 +184,7 @@ mod frame_pointers;
 pub use frame_pointers::FrameOfInterest;
 mod extraction;
 pub use extraction::{FrameExtraction, FrameSelection};
-#[cfg(feature = "rle")]
+#[cfg(feature = "rle-decode")]
 mod rle;
 pub mod tag;
 mod temporal;
@@ -200,20 +210,26 @@ pub use jpeg2k::{
     Quantization as Jpeg2kQuantization, QuantizationStep as Jpeg2kQuantizationStep,
     RegionOfInterest as Jpeg2kRegionOfInterest, TileParts as Jpeg2kTileParts,
 };
+#[cfg(feature = "jpegli-decode")]
+pub use jpegli::{
+    AdobeHeader as JpegLosslessAdobeHeader, Component as JpegLosslessComponent,
+    DecodeOptions as JpegLosslessDecodeOptions, DecodedImage as JpegLosslessFrame,
+    HuffmanTables as JpegLosslessHuffmanTables, JfifHeader as JpegLosslessJfifHeader,
+    Preview as JpegLosslessPreview,
+};
 #[cfg(feature = "jpegli")]
 pub use jpegli::{
-    AdobeHeader as JpegLosslessAdobeHeader, ColorMarker as JpegLosslessColorMarker,
-    Component as JpegLosslessComponent, DecodeOptions as JpegLosslessDecodeOptions,
-    DecodedImage as JpegLosslessFrame, EncodeOptions as JpegLosslessEncodeOptions,
-    HuffmanTables as JpegLosslessHuffmanTables, JfifHeader as JpegLosslessJfifHeader,
-    Preview as JpegLosslessPreview, ScanSpec as JpegLosslessScanSpec,
+    ColorMarker as JpegLosslessColorMarker, EncodeOptions as JpegLosslessEncodeOptions,
+    ScanSpec as JpegLosslessScanSpec,
 };
 #[cfg(feature = "jpegls")]
+pub use jpegls::EncodeOptions as JpegLsEncodeOptions;
+#[cfg(feature = "jpegls-decode")]
 pub use jpegls::{
-    ColorTransform as JpegLsColorTransform, EncodeOptions as JpegLsEncodeOptions,
-    EntropyCoding as JpegLsEntropyCoding, InterleaveMode as JpegLsInterleaveMode,
-    LiftingStep as JpegLsLiftingStep, LiftingTransform as JpegLsLiftingTransform,
-    MappedImage as JpegLsFrame, MappingTable as JpegLsMappingTable, Plane as JpegLsPlane,
+    ColorTransform as JpegLsColorTransform, EntropyCoding as JpegLsEntropyCoding,
+    InterleaveMode as JpegLsInterleaveMode, LiftingStep as JpegLsLiftingStep,
+    LiftingTransform as JpegLsLiftingTransform, MappedImage as JpegLsFrame,
+    MappingTable as JpegLsMappingTable, Plane as JpegLsPlane,
     PresetParameters as JpegLsPresetParameters, SampledImage as JpegLsSampledImage,
     ScanExtensions as JpegLsScanExtensions, ScanParameters as JpegLsScanParameters,
     ScanSpec as JpegLsScanSpec,

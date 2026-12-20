@@ -1,3 +1,4 @@
+#![cfg(feature = "encode")]
 //! Hand-built 4x2 image with two independent tiles and one reversible 5/3 level.
 //! Uses neither the Rust encoder nor its packet writer to construct test input.
 use jpeg2k::{decode_gray64, DecodeOptions};

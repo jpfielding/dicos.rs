@@ -1,3 +1,5 @@
+#![cfg(feature = "encode")]
+
 use jpegrle::*;
 
 #[test]

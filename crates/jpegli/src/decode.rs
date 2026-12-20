@@ -786,7 +786,7 @@ impl HuffmanTables {
         let required = std::array::from_fn(|i| self.dc[i].as_ref().filter(|_| dec.inherited[i]));
         let mut out = Vec::new();
         out.extend_from_slice(&data[..offset]);
-        crate::encode::write_dht(&mut out, required)?;
+        crate::huffman::write_dht(&mut out, required)?;
         out.extend_from_slice(&data[offset..]);
         Ok(out)
     }
@@ -1636,7 +1636,7 @@ fn parse_dri<R: Read>(r: &mut R, dec: &mut Decoder) -> Result<(), CodecError> {
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "encode"))]
 mod tests {
     use super::*;
 

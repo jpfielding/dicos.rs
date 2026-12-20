@@ -1,3 +1,4 @@
+#![cfg(feature = "encode")]
 //! Walk the emitted boxes and packet delimiters without using the index reader.
 use jpeg2k::{
     encode_jp2_planar, index_jp2, ComponentPlane, Jp2ColorSpace, Jpeg2kOptions, PlanarImage,

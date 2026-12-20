@@ -90,6 +90,7 @@ fn adapt(
     Ok(Some((boxes, sources)))
 }
 
+#[cfg(feature = "jpeg-xl")]
 #[test]
 fn prefix_keeps_mixed_frame_before_incomplete_crop() {
     use crate::{
@@ -151,7 +152,7 @@ fn prefix_keeps_mixed_frame_before_incomplete_crop() {
         let (image, blends) = read(&stream[..end], true).unwrap();
         assert_eq!(image.num_loaded_keyframes(), 1);
         assert_eq!(blends[1][1].mode, jxl_oxide::frame::BlendMode::Replace);
-        #[cfg(feature = "jpeg-xl-reference")]
+        #[cfg(feature = "jpeg-xl-reference-decode")]
         {
             let decoder = super::JpegXlDecoder::for_reference(&stream[..end], true).unwrap();
             let frame = decoder.rgba_frame(0).unwrap();

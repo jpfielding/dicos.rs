@@ -1,3 +1,4 @@
+#![cfg(feature = "encode")]
 use jpegli::{encode_planes, Component, DecodeOptions, EncodeOptions, ScanSpec};
 
 // 7x5 pixels, 35 + 2 * (4x3) native samples, without interleaved MCU padding.

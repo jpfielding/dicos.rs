@@ -1,3 +1,4 @@
+#![cfg(feature = "encode")]
 use jpegls::{
     decode_image, decode_image_with_options, encode_image, CodecError, DecodeImageOptions,
     EncodeOptions,

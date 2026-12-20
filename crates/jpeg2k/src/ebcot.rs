@@ -60,6 +60,7 @@ impl CodeBlockStyle {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg(any(feature = "encode", test))]
 pub struct CodedBlock {
     /// If set, contribute all passes in this layer instead of splitting by bit plane.
     pub whole_layer: Option<usize>,
@@ -79,6 +80,7 @@ pub struct CodedBlock {
 ///
 /// `coeffs` holds `w * h` samples in row-major order. Sign-magnitude coding is
 /// internal. An all-zero block produces no passes or segments.
+#[cfg(any(feature = "encode", test))]
 pub fn encode_code_block(
     coeffs: &[i128],
     w: usize,
@@ -426,8 +428,10 @@ fn zc_context(h: u32, v: u32, d: u32, band: BandKind) -> u8 {
 // ---------------------------------------------------------------------------
 
 enum Mq<'d> {
+    #[cfg_attr(not(feature = "encode"), allow(dead_code))]
     RawEnc(PacketBitWriter),
     RawDec(PacketBitReader<'d>),
+    #[cfg_attr(not(feature = "encode"), allow(dead_code))]
     Enc(MqEncoder),
     Dec(MqDecoder<'d>),
 }
@@ -483,6 +487,7 @@ impl<'d> Tier1<'d> {
         }
     }
 
+    #[cfg(any(feature = "encode", test))]
     fn finish_encoder(&mut self, data: &mut Vec<u8>) {
         let predictable = self.style.predictable_termination;
         match &mut self.mq {

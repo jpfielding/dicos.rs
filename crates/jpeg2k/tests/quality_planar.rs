@@ -1,3 +1,4 @@
+#![cfg(feature = "encode")]
 use jpeg2k::{rate, ComponentPlane, DecodeOptions, Jpeg2kOptions, PlanarImage};
 
 fn image() -> PlanarImage<u64> {

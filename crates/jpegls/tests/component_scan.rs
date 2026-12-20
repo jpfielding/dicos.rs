@@ -1,3 +1,4 @@
+#![cfg(feature = "encode")]
 use jpegls::{encode_image, read_stream_info, EncodeOptions, InterleaveMode, ScanSpec};
 
 #[test]

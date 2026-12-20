@@ -1,3 +1,4 @@
+#![cfg(feature = "encode")]
 //! Measure the samples reconstructed by OpenJPEG at each quality layer.
 use jpeg2k::{rate, Jpeg2kOptions};
 use std::{fs, process::Command};

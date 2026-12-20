@@ -68,6 +68,7 @@ impl Packing {
 
     // When NEARRUN differs from NEAR the same set of observed symbols
     // is ranked within the current alphabet (T.870 D.1.2).
+    #[cfg(feature = "encode")]
     pub fn pack(&self, symbol: u32, range: i32) -> u32 {
         let before = self.below(symbol as usize);
         if self.seen[symbol as usize] {

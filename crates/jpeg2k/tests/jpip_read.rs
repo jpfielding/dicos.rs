@@ -1,3 +1,4 @@
+#![cfg(feature = "encode")]
 //! Compare JPIP fragment lookups with an independent walk of the packet headers.
 use jpeg2k::{
     encode_jp2_planar, encode_tpix, index_jp2, packet_index, read_jp2_index, ComponentPlane,

@@ -1,6 +1,9 @@
-#![cfg(feature = "jpeg-xl-reference")]
-use dicos::{decode_jpeg_xl_preview, encode_jpeg_xl_rgb, img::Image};
+#![cfg(feature = "jpeg-xl-reference-decode")]
+use dicos::decode_jpeg_xl_preview;
+#[cfg(feature = "jpeg-xl")]
+use dicos::{encode_jpeg_xl_rgb, img::Image};
 
+#[cfg(feature = "jpeg-xl")]
 #[test]
 fn no_preview() {
     let image = Image::new(8, 8, [0u16, 0, 255]);
@@ -45,6 +48,7 @@ fn reference_preview() {
 
 // Insert preview metadata in the 8-bit Modular RGB header. The preview
 // and main image use distinct dimensions and colors to detect substitution.
+#[cfg(feature = "jpeg-xl")]
 #[test]
 fn preview_before_main() {
     let main = encode_jpeg_xl_rgb(&Image::new(32, 24, [0u16, 0, 255]), 8).unwrap();

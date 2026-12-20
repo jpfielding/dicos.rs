@@ -3,7 +3,7 @@ use crate::{
     modality::{invalid, single},
     tag, transfer, Dataset, DicosError, Vr,
 };
-#[cfg(any(feature = "jpeg2k", feature = "htj2k"))]
+#[cfg(any(feature = "jpeg2k-decode", feature = "htj2k-decode"))]
 use std::{num::NonZeroU16, ops::Range};
 
 const URL: crate::Tag = tag::PIXEL_DATA_PROVIDER_URL;
@@ -118,7 +118,7 @@ impl Dataset {
     /// Reassemble and decode one full-size JPIP tile stream. Use the CSn
     /// from the response messages, independent of the frame URL selector.
     /// All responses must belong to the same target and include EOR.
-    #[cfg(any(feature = "jpeg2k", feature = "htj2k"))]
+    #[cfg(any(feature = "jpeg2k-decode", feature = "htj2k-decode"))]
     pub fn decode_jpt_frame(
         &self,
         csn: u64,
@@ -130,7 +130,7 @@ impl Dataset {
     /// Decode JPIP tile bins at reduced resolution or quality. A contiguous
     /// prefix through the last required packet suffices for reduced tiles.
     /// Layer and reduction limits follow [Self::decode_jpp_preview].
-    #[cfg(any(feature = "jpeg2k", feature = "htj2k"))]
+    #[cfg(any(feature = "jpeg2k-decode", feature = "htj2k-decode"))]
     pub fn decode_jpt_preview(
         &self,
         csn: u64,
@@ -147,7 +147,7 @@ impl Dataset {
     /// Supply the main header and a contiguous prefix through the last
     /// required packet of each intersecting tile. Fully requested tiles
     /// require complete bins. PPM ordering follows [Self::decode_jpp_frame].
-    #[cfg(any(feature = "jpeg2k", feature = "htj2k"))]
+    #[cfg(any(feature = "jpeg2k-decode", feature = "htj2k-decode"))]
     pub fn decode_jpt_window(
         &self,
         csn: u64,
@@ -168,7 +168,7 @@ impl Dataset {
     /// table unless all records are identical and the tile headers account
     /// for every part. Use SOD markers to separate successive tile-parts
     /// and their PPT index sets.
-    #[cfg(any(feature = "jpeg2k", feature = "htj2k"))]
+    #[cfg(any(feature = "jpeg2k-decode", feature = "htj2k-decode"))]
     pub fn decode_jpp_frame(
         &self,
         csn: u64,
@@ -183,7 +183,7 @@ impl Dataset {
     /// precinct may end after a contiguous prefix covering those layers.
     /// All main and tile headers, including packed headers, must be complete.
     /// The original dimensions and sample limits are still checked.
-    #[cfg(any(feature = "jpeg2k", feature = "htj2k"))]
+    #[cfg(any(feature = "jpeg2k-decode", feature = "htj2k-decode"))]
     pub fn decode_jpp_preview(
         &self,
         csn: u64,
@@ -201,7 +201,7 @@ impl Dataset {
     /// reference grid. Supply headers for intersecting tiles and precincts
     /// needed for synthesis, including any across the window boundary.
     /// Reduction and layer limits follow [Self::decode_jpp_preview].
-    #[cfg(any(feature = "jpeg2k", feature = "htj2k"))]
+    #[cfg(any(feature = "jpeg2k-decode", feature = "htj2k-decode"))]
     pub fn decode_jpp_window(
         &self,
         csn: u64,
@@ -219,14 +219,14 @@ impl Dataset {
     /// Decode a complete, full-size JP2, JPH or raw codestream supplied by
     /// the caller. Returns native component samples, including signed bit
     /// patterns. JPIP packet and tile data-bin streams require reassembly first.
-    #[cfg(any(feature = "jpeg2k", feature = "htj2k"))]
+    #[cfg(any(feature = "jpeg2k-decode", feature = "htj2k-decode"))]
     pub fn decode_jpip_frame(&self, data: &[u8]) -> Result<jpeg2k::PlanarImage<u64>, DicosError> {
         self.decode_jpip_preview(data, 0, None)
     }
 
     /// Decode a complete JP2, JPH or raw codestream using the reduction and
     /// quality limits of [Self::decode_jpp_preview].
-    #[cfg(any(feature = "jpeg2k", feature = "htj2k"))]
+    #[cfg(any(feature = "jpeg2k-decode", feature = "htj2k-decode"))]
     pub fn decode_jpip_preview(
         &self,
         data: &[u8],
@@ -238,7 +238,7 @@ impl Dataset {
 
     /// Decode a region of a complete JP2, JPH or raw codestream in the
     /// reduced image coordinates of [Self::decode_jpp_window].
-    #[cfg(any(feature = "jpeg2k", feature = "htj2k"))]
+    #[cfg(any(feature = "jpeg2k-decode", feature = "htj2k-decode"))]
     pub fn decode_jpip_window(
         &self,
         data: &[u8],
@@ -252,7 +252,7 @@ impl Dataset {
         })
     }
 
-    #[cfg(any(feature = "jpeg2k", feature = "htj2k"))]
+    #[cfg(any(feature = "jpeg2k-decode", feature = "htj2k-decode"))]
     fn jpip_image(
         &self,
         data: &[u8],
@@ -270,7 +270,7 @@ impl Dataset {
         })
     }
 
-    #[cfg(any(feature = "jpeg2k", feature = "htj2k"))]
+    #[cfg(any(feature = "jpeg2k-decode", feature = "htj2k-decode"))]
     fn jpip_layout(&self) -> Result<(usize, usize), DicosError> {
         self.jpip_provider_url()?;
         let syntax = self.transfer_syntax();
@@ -278,7 +278,7 @@ impl Dataset {
             syntax.uid(),
             transfer::JPIP_HTJ2K_REFERENCED | transfer::JPIP_HTJ2K_REFERENCED_DEFLATE
         );
-        if (ht && !cfg!(feature = "htj2k")) || (!ht && !cfg!(feature = "jpeg2k")) {
+        if (ht && !cfg!(feature = "htj2k-decode")) || (!ht && !cfg!(feature = "jpeg2k-decode")) {
             return Err(DicosError::UnsupportedTransferSyntax(syntax.uid().into()));
         }
         let n = usize::from(self.rows().unwrap_or_default())
@@ -294,7 +294,7 @@ impl Dataset {
     }
 }
 
-#[cfg(any(feature = "jpeg2k", feature = "htj2k"))]
+#[cfg(any(feature = "jpeg2k-decode", feature = "htj2k-decode"))]
 mod session;
-#[cfg(any(feature = "jpeg2k", feature = "htj2k"))]
+#[cfg(any(feature = "jpeg2k-decode", feature = "htj2k-decode"))]
 pub use session::{JpipSession, JpipWindow};

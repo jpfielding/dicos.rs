@@ -1,3 +1,4 @@
+#![cfg(feature = "encode")]
 use jpegli::{decode_rgb, encode_rgb, visit_markers, write_marker, EncodeOptions};
 
 fn fixture() -> Vec<u8> {

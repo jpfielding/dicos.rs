@@ -1,3 +1,4 @@
+#![cfg(feature = "encode")]
 use jpegls::{encode_image, ColorTransform, EncodeOptions, InterleaveMode, PlanarEncoder};
 use std::io::{self, Write};
 

@@ -1,3 +1,4 @@
+#![cfg(feature = "encode")]
 use jpegls::{encode_image, EncodeOptions};
 
 fn encode(samples: &[u16], components: u8, opts: &EncodeOptions) -> Vec<u8> {

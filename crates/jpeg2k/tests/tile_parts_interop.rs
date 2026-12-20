@@ -1,3 +1,4 @@
+#![cfg(feature = "encode")]
 //! Compare packet grouping with OpenJPEG independently of layer rate control.
 use jpeg2k::{encode_rgb, Jpeg2kOptions, ProgressionOrder, TileParts};
 use std::{fs, process::Command};

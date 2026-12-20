@@ -1,3 +1,4 @@
+#![cfg(feature = "encode")]
 //! Extended integer color spaces in JPX compositing layers.
 use jpeg2k::{
     encode_jpx, encode_planar, ComponentPlane, Jpeg2kOptions, JpxFile, JpxLayer, JpxSource,

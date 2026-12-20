@@ -28,6 +28,8 @@
 //! # Example
 //!
 //! ```
+//! # #[cfg(feature = "encode")]
+//! # {
 //! use jpegli::{encode, decode};
 //!
 //! let pixels = vec![100u16, 200, 300, 400];
@@ -36,11 +38,13 @@
 //!
 //! let (decoded, _, _) = decode(&buf, 2, 2).unwrap();
 //! assert_eq!(decoded, pixels);
+//! # }
 //! ```
 
 pub mod error;
 
 mod decode;
+#[cfg(feature = "encode")]
 mod encode;
 mod huffman;
 mod legacy_predict;
@@ -49,9 +53,11 @@ mod packed;
 pub use packed::{PackedRgb, RgbFormat};
 mod scan;
 pub use markers::{
-    read_adobe_header, read_icc_profile, read_jfif_header, replace_icc_profile, split_jpeg_tables,
-    visit_markers, write_icc_profile, write_jfif_header, write_marker, AdobeHeader, JfifHeader,
+    read_adobe_header, read_icc_profile, read_jfif_header, split_jpeg_tables, visit_markers,
+    AdobeHeader, JfifHeader,
 };
+#[cfg(feature = "encode")]
+pub use markers::{replace_icc_profile, write_icc_profile, write_jfif_header, write_marker};
 
 pub use decode::{
     decode, decode_image, decode_image_sv1, decode_into, decode_into_u8, decode_planes,
@@ -60,9 +66,10 @@ pub use decode::{
     decode_sv1_region_into_u8, read_header, DecodeOptions, DecodedImage, Header, HuffmanTables,
     Preview, Region, ScanTables,
 };
+#[cfg(feature = "encode")]
 pub use encode::{
     encode, encode_abbreviated, encode_planes, encode_rgb, encode_strided, encode_strided_u8,
-    encode_with_options, ColorMarker, EncodeOptions, ScanSpec,
+    encode_with_options, ColorMarker, EncodeOptions,
 };
 
 fn strided_len(width: usize, height: usize, components: usize, stride: usize) -> Option<usize> {
@@ -90,4 +97,16 @@ pub struct Component {
     pub sampling: (u8, u8),
     /// Row-major unsigned samples at the frame's precision.
     pub samples: Vec<u16>,
+}
+/// One JPEG Lossless scan. Components are zero-based indices into the
+/// frame, in increasing order within each scan (T.81 A.2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScanSpec {
+    pub components: Vec<usize>,
+    /// Predictor selection value from 1 through 7.
+    pub predictor: u8,
+    /// Low bits to discard before prediction. Must be below the frame precision.
+    pub point_transform: u8,
+    /// MCU rows per restart interval. Zero disables restarts.
+    pub restart_interval_rows: u16,
 }

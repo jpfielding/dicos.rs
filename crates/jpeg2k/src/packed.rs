@@ -1,6 +1,8 @@
 //! Packed packet headers (T.800 A.7.4 and A.7.5).
 use crate::bitstream::ByteReader;
-use crate::markers::{MARKER_PPM, MARKER_PPT};
+use crate::markers::MARKER_PPM;
+#[cfg(any(feature = "encode", test))]
+use crate::markers::MARKER_PPT;
 use crate::CodecError;
 
 /// Placement of JPEG 2000 packet headers. Packet bodies remain in tile data.
@@ -204,6 +206,7 @@ impl<'a> Cursor<'a> {
 
 /// Buffer complete packet headers so marker boundaries never split a header.
 /// In PPM the first header of each tile-part includes its four-byte Nppm.
+#[cfg(any(feature = "encode", test))]
 pub(crate) struct Writer {
     marker: u16,
     bytes: Vec<u8>,
@@ -211,6 +214,7 @@ pub(crate) struct Writer {
     part: usize,
 }
 
+#[cfg(any(feature = "encode", test))]
 impl Writer {
     const LIMIT: usize = u16::MAX as usize - 3;
 

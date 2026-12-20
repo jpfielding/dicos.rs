@@ -12,11 +12,16 @@ use std::collections::BTreeMap;
 use std::ops::ControlFlow;
 
 use crate::dwt;
-use crate::ebcot::{decode_code_block_with, encode_code_block, BlockInput, CodedBlock};
+use crate::ebcot::{decode_code_block_with, BlockInput};
 use crate::error::CodecError;
 use crate::geometry::{tile_geometry, Band, BandKind, CodeBlockGeom, Rect};
 use crate::markers::{CodMarker, ProgressionOrder, CODING_STYLE_EPH, CODING_STYLE_SOP};
-use crate::packet::{read_packet, write_packet, PrecinctState};
+use crate::packet::{read_packet, PrecinctState};
+#[cfg(any(feature = "encode", test))]
+use crate::{
+    ebcot::{encode_code_block, CodedBlock},
+    packet::write_packet,
+};
 
 /// Maximum tile area (samples) we will allocate for, guarding against hostile
 /// dimensions (matches the codestream-level cap in the plan).
@@ -54,6 +59,7 @@ fn checked_area(w: u32, h: u32) -> Result<usize, CodecError> {
 /// The block rectangle is band-native; its physical position in the full tile
 /// buffer is `band.placement + cb.rect.(x0, y0)`, indexed at the full tile
 /// `stride`.
+#[cfg(any(feature = "encode", test))]
 fn gather<T: dwt::Coefficient>(
     buf: &Plane<T>,
     stride: usize,
@@ -162,6 +168,7 @@ pub(crate) struct TileStyle<'a> {
 // populated layer needs 3*n-2 passes (55 planes), later layers need
 // 3*n (54 planes). From the finest boundary up, the first gap of 55
 // or more must therefore contain the first significant plane or be empty.
+#[cfg(any(feature = "encode", test))]
 pub(crate) fn mq_plane_limit(previews: &[u8]) -> u8 {
     let mut low = 0;
     for &high in previews.iter().rev() {
@@ -174,6 +181,7 @@ pub(crate) fn mq_plane_limit(previews: &[u8]) -> u8 {
 }
 
 impl crate::Jpeg2kOptions {
+    #[cfg(any(feature = "encode", test))]
     pub(crate) fn mq_limit(&self) -> u8 {
         // Whole blocks must fit all passes in one contribution.
         mq_plane_limit(if self.whole_blocks() {
@@ -185,6 +193,7 @@ impl crate::Jpeg2kOptions {
 }
 
 impl TileStyle<'_> {
+    #[cfg(any(feature = "encode", test))]
     pub(crate) fn plane_limit(&self, options: &crate::Jpeg2kOptions) -> u8 {
         use crate::markers::BlockCoding;
         // HT emits a single cleanup without previews. With 56 significant
@@ -342,6 +351,7 @@ fn visit_packets(
 
 /// Convert image-relative rectangles to a tile-component mask. Sampling
 /// rounds absolute endpoints only after adding the reference-grid origin.
+#[cfg(any(feature = "encode", test))]
 fn region_mask(
     options: &crate::Jpeg2kOptions,
     c: usize,
@@ -387,12 +397,14 @@ fn region_mask(
     mask
 }
 
+#[cfg(any(feature = "encode", test))]
 pub(crate) struct EncodedPart {
     pub end: usize,
     pub plt: Vec<u8>,
     pub ppt: Vec<u8>,
 }
 
+#[cfg(any(feature = "encode", test))]
 fn finish_part(
     end: usize,
     lengths: crate::plt::Writer,
@@ -411,6 +423,7 @@ fn finish_part(
 // Keep only coordinates up to and including the requested dimension.
 // LRCP and RLCP visit local precinct indices. The other orders merge
 // precincts by reference-grid position across components or resolutions.
+#[cfg(any(feature = "encode", test))]
 fn part_key(
     split: crate::TileParts,
     order: ProgressionOrder,
@@ -439,6 +452,7 @@ fn part_key(
     }
 }
 
+#[cfg(any(feature = "encode", test))]
 pub(crate) enum ShiftMeasure<'a> {
     Selected(&'a mut [u8]),
     Background {
@@ -449,6 +463,7 @@ pub(crate) enum ShiftMeasure<'a> {
 
 /// Encode each code-block once and emit its contributions in packet order.
 #[allow(clippy::too_many_arguments)]
+#[cfg(any(feature = "encode", test))]
 pub fn encode_components<T: dwt::Coefficient>(
     mut planes: Vec<Plane<T>>,
     tile: Rect,

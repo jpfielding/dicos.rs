@@ -1,4 +1,4 @@
-# Image codec support in 4.0.2
+# Image codec support in 4.1.0
 
 See the [3.1.0 inventory](https://github.com/jpfielding/dicos.rs/blob/v3.1.0/CODECS.md)
 for the previous APIs and the [migration guide](MIGRATION.md) for upgrade notes.
@@ -37,7 +37,10 @@ For the published 3.0.0 behavior, see the [release inventory](https://github.com
 
 [Roxel in the browser](https://jpfielding.github.io/dicos.rs/) loads grayscale
 volumes into a 16-bit sample buffer. Its volume loader uses the codec registry
-for compressed frames. Color, wide samples, standalone images and animations
+for compressed frames. It selects `all-decoders` for RLE, Baseline and Extended
+JPEG, JPEG Lossless, JPEG-LS, JPEG XL, JPEG 2000 and HTJ2K. Extended JPEG retains
+coefficient rewriting for region reads. Legacy Go JPEG-LS and raw-DWT JPEG 2000 streams
+require the full features. Color, wide samples, standalone images and animations
 have separate Rust APIs. The viewer cannot display every image the library reads.
 
 Use `codec_registry::decode_typed_frame` and `encode_typed_frames` for

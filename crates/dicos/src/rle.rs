@@ -1,8 +1,5 @@
 //! Recode stored samples directly, retaining palette indices and YBR components.
-use crate::{
-    color::{backend, encode_frames},
-    tag, transfer, Dataset, DicosError, PixelData, Vr,
-};
+use crate::{color::backend, tag, transfer, Dataset, DicosError, PixelData, Vr};
 
 fn invalid() -> DicosError {
     DicosError::Validation("invalid RLE pixel layout or frame count".into())
@@ -67,6 +64,7 @@ impl Layout {
         }
     }
 
+    #[cfg(feature = "rle")]
     fn encode(&self, words: &[u16], out: &mut Vec<u8>) -> Result<(), DicosError> {
         let (w, h) = (self.w, self.h);
         let n = w as usize * h as usize;
@@ -139,6 +137,7 @@ impl Layout {
 impl Dataset {
     /// Compress native integer frames without color conversion, windowing or
     /// changing palette indices. On failure the dataset stays unchanged.
+    #[cfg(feature = "rle")]
     pub fn compress_rle(&mut self) -> Result<(), DicosError> {
         let layout = Layout::read(self)?;
         if self.is_encapsulated() {
@@ -148,7 +147,7 @@ impl Dataset {
             .pixel_data()
             .and_then(PixelData::native_frames)
             .ok_or_else(invalid)?;
-        let pixels = encode_frames(frames, |words, out| layout.encode(words, out))?;
+        let pixels = crate::color::encode_frames(frames, |words, out| layout.encode(words, out))?;
         self.replace_pixel_storage(transfer::RLE_LOSSLESS, Vr::OB, pixels);
         Ok(())
     }

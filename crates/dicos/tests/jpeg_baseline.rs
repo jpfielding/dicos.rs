@@ -16,6 +16,55 @@ fn assert_baseline(ds: &Dataset, quality: u8) {
 }
 
 #[test]
+fn restart_bands_match_uninterrupted_scan() {
+    // 33 x 33 grayscale MCUs exceed oxiarc's 256-MCU parallel threshold.
+    let pixels = (0..257 * 259)
+        .map(|i| ((i * 37 + i / 257) % 256) as u16)
+        .collect();
+    let gray = [GrayImage::from_data(257, 259, pixels).unwrap()];
+    let decode = |rows| {
+        let mut opts = dicos::JpegBaselineOptions::new(90);
+        opts.restart_rows = rows;
+        let mut ds = Dataset::new();
+        ds.set_jpeg_baseline_frames_with_options(&gray, &opts)
+            .unwrap();
+        ds.gray_frame(0).unwrap()
+    };
+    assert_eq!(decode(1), decode(0));
+}
+
+#[test]
+fn subsampled_restart_bands_match_uninterrupted_scan() {
+    use dicos::{JpegBaselineOptions, JpegBaselineSampling};
+
+    // 17 x 17 MCUs at 4:2:0. Both edges are partial, and the 17th
+    // row forms a short final interval when restarting every two rows.
+    let pixels = (0..257 * 259)
+        .map(|i| {
+            let (x, y) = (i % 257, i / 257);
+            [x + 3 * y, 17 * x + y, 5 * x + 11 * y].map(|v| (v % 256) as u16)
+        })
+        .collect();
+    let frames = [RgbImage::from_data(257, 259, pixels).unwrap()];
+    let decode = |rows| {
+        let mut opts = JpegBaselineOptions::new(90);
+        opts.sampling = JpegBaselineSampling::S420;
+        opts.restart_rows = rows;
+        let mut ds = Dataset::new();
+        ds.set_jpeg_baseline_rgb_frames_with_options(&frames, JpegBaselineColor::YbrFull422, &opts)
+            .unwrap();
+        let frame = ds.pixel_data().unwrap().encapsulated_frame(0).unwrap();
+        let markers = frame
+            .windows(2)
+            .filter(|m| m[0] == 0xff && (0xd0..=0xd7).contains(&m[1]))
+            .count();
+        assert_eq!(markers, if rows == 0 { 0 } else { 8 });
+        ds.rgb_frame(0).unwrap()
+    };
+    assert_eq!(decode(2), decode(0));
+}
+
+#[test]
 fn every_quality_emits_baseline_gray() {
     let gray = GrayImage::new(9, 7, 42);
     for quality in 1..=100 {

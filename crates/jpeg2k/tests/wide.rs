@@ -1,3 +1,4 @@
+#![cfg(feature = "encode")]
 //! Sample widths that exceed the original u16 API.
 use jpeg2k::{self as j2k, Jpeg2kOptions};
 use std::process::Command;

@@ -1,3 +1,4 @@
+#![cfg(feature = "encode")]
 use jpegls::{
     decode_image, decode_mapped_image, decode_mapped_image_with_options, decode_mapping_tables,
     encode_image, encode_mapping_tables, DecodeImageOptions, EncodeOptions, InterleaveMode,
@@ -18,6 +19,7 @@ fn encode(opts: &EncodeOptions) -> Vec<u8> {
 }
 
 #[test]
+#[cfg(feature = "part2")]
 fn mapped_strips_keep_the_table_selected_at_scan_start() {
     use jpegls::NearChange;
     for arithmetic in [false, true] {

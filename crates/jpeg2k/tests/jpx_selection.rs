@@ -1,3 +1,4 @@
+#![cfg(feature = "encode")]
 use jpeg2k::{encode, encode_jpx, Jpeg2kOptions, JpxFile, JpxLayer};
 use std::time::Duration;
 

@@ -98,6 +98,7 @@ impl TagTree {
 
     /// Set a leaf value (encoder side). Propagates the running minimum up to the
     /// root so every interior node holds the minimum of its descendant leaves.
+    #[cfg_attr(not(feature = "encode"), allow(dead_code))]
     pub fn set(&mut self, x: u32, y: u32, value: u32) {
         if !self.in_range(x, y) {
             return;
@@ -142,6 +143,7 @@ impl TagTree {
     /// node it emits `0` while the lower bound is below both the threshold and
     /// the node value, and a single `1` when the value is reached below the
     /// threshold. State persists for later (higher-threshold) queries.
+    #[cfg_attr(not(feature = "encode"), allow(dead_code))]
     pub fn encode(&mut self, out: &mut dyn FnMut(u32), x: u32, y: u32, threshold: u32) {
         if !self.in_range(x, y) {
             return;

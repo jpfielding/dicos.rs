@@ -1,3 +1,4 @@
+#![cfg(feature = "encode")]
 use jpegls::{
     decode_mapping_tables, encode_mapping_tables, encode_mapping_tables_with_metadata,
     visit_metadata, write_with_metadata, MappingTable, MetadataSegment::*,

@@ -1,3 +1,4 @@
+#![cfg(feature = "encode")]
 use jpeg2k::{profile::Profile, ComponentPlane, PlanarImage};
 
 const IMF: Profile = Profile::Imf2K { reversible: true };

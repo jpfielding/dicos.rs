@@ -1,3 +1,4 @@
+#![cfg(feature = "encode")]
 use jpeg2k::{rate, Jpeg2kOptions, Quantization};
 
 fn input() -> (Jpeg2kOptions, Vec<[u16; 3]>) {

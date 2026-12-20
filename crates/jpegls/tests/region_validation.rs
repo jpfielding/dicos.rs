@@ -1,3 +1,4 @@
+#![cfg(feature = "encode")]
 use jpegls::{
     decode_image, decode_region_into, encode_image, CodecError, ColorTransform, EncodeOptions,
     InterleaveMode, LiftingStep, LiftingTransform, Region,
@@ -13,6 +14,9 @@ const CROP: Region = Region {
 #[test]
 fn point_transform_overflow_outside_crop_still_rejects_frame() {
     for arithmetic in [false, true] {
+        if arithmetic && !cfg!(feature = "part2") {
+            continue;
+        }
         let mut options = EncodeOptions::default();
         options.precision = Some(8);
         options.arithmetic = arithmetic;
@@ -40,6 +44,9 @@ fn inverse_color_and_lifting_transforms_match_full_frame() {
     use ColorTransform::{Hp1, Hp2, Hp3};
     let samples: Vec<_> = (0..60).map(|i| (i * 79 + 11) % 256).collect();
     for transform in [Hp1, Hp2, Hp3, ColorTransform::None] {
+        if transform == ColorTransform::None && !cfg!(feature = "part2") {
+            continue;
+        }
         let mut options = EncodeOptions::default();
         options.precision = Some(8);
         options.color_transform = transform;

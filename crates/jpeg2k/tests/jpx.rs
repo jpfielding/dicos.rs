@@ -1,3 +1,4 @@
+#![cfg(feature = "encode")]
 use jpeg2k::{decode_planar, error::CodecError, Jpeg2kOptions, JpxFile};
 use std::{borrow::Cow, env, fs, path::PathBuf};
 

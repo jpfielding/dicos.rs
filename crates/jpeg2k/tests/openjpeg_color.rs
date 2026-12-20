@@ -1,3 +1,4 @@
+#![cfg(feature = "encode")]
 //! OpenJPEG's extended enumerated colour spaces in JP2 containers.
 use jpeg2k::{
     decode_rgb, decode_rgba, encode_jp2_planar, encode_jpx, ComponentPlane, Jp2ColorSpace,

@@ -4,12 +4,16 @@ use crate::{
     jpeg::{backend, decoder},
     CodecError,
 };
+use oxiarc_jpeg::CodingProcess;
+#[cfg(feature = "color-jpeg")]
 use oxiarc_jpeg::{
-    CodingProcess, ColorSpace, EncodeOptions, InputColor, QuantTable, QuantTableSource,
-    RestartInterval, Subsampling,
+    ColorSpace, EncodeOptions, InputColor, QuantTable, QuantTableSource, RestartInterval,
+    Subsampling,
 };
+#[cfg(feature = "color-jpeg")]
 use std::io::Write;
 
+#[cfg(feature = "color-jpeg")]
 /// Chroma sampling in the JPEG codestream for full-range YCbCr.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum JpegBaselineSampling {
@@ -32,6 +36,7 @@ pub enum JpegBaselineSampling {
     S24,
 }
 
+#[cfg(feature = "color-jpeg")]
 /// JPEG Baseline encoding controls shared by grayscale, RGB and YBR frames.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
@@ -56,12 +61,14 @@ pub struct JpegBaselineOptions {
     pub optimize_huffman: bool,
 }
 
+#[cfg(feature = "color-jpeg")]
 impl Default for JpegBaselineOptions {
     fn default() -> Self {
         Self::new(90)
     }
 }
 
+#[cfg(feature = "color-jpeg")]
 impl JpegBaselineOptions {
     /// Use standard Huffman tables and no restart markers.
     pub const fn new(quality: u8) -> Self {
@@ -124,6 +131,7 @@ impl JpegBaselineOptions {
     }
 }
 
+#[cfg(feature = "color-jpeg")]
 /// Color representation stored by the JPEG Baseline encoder.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum JpegBaselineColor {
@@ -134,6 +142,7 @@ pub enum JpegBaselineColor {
     Rgb,
 }
 
+#[cfg(feature = "color-jpeg")]
 impl JpegBaselineColor {
     pub(crate) fn encode(
         self,
@@ -178,6 +187,7 @@ impl JpegBaselineColor {
     }
 }
 
+#[cfg(feature = "color-jpeg")]
 pub(crate) fn encode_gray(
     pixels: &[u16],
     width: u32,
@@ -194,6 +204,7 @@ pub(crate) fn encode_gray(
     )
 }
 
+#[cfg(feature = "color-jpeg")]
 fn encode_gray_with_options(
     pixels: &[u16],
     width: u32,
@@ -252,6 +263,7 @@ pub(crate) fn decode_samples(
     Ok(samples)
 }
 
+#[cfg(feature = "color-jpeg")]
 impl crate::Dataset {
     /// Encode unsigned 8-bit monochrome frames at quality 1 through 100.
     /// Even quality 100 is lossy. Preserves MONOCHROME1 when present.

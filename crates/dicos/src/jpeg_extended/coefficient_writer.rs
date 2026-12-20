@@ -632,7 +632,7 @@ fn check_blocks(
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "jpeg-extended"))]
 mod batch_tests {
     use super::*;
     use crate::{

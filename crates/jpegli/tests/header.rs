@@ -1,3 +1,4 @@
+#![cfg(feature = "encode")]
 use jpegli::{encode, read_header};
 
 #[test]

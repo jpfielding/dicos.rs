@@ -1,3 +1,4 @@
+#![cfg(feature = "encode")]
 //! Check parallel tile assembly against OpenJPEG and the original sample grid.
 use jpeg2k::{
     encode_planar64_parallel, tile_part_index, ComponentPlane, DecodeOptions, Jpeg2kOptions,

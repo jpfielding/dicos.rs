@@ -142,7 +142,7 @@ fn inspect(data: &[u8], sof: u8, max_scans: u32, stop: Option<usize>) -> Option<
         .then_some((successive, data.len() - rest.len()))
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "jpeg-extended"))]
 mod tests {
     use super::progressive_preview;
     use crate::jpeg_extended::{DctDecodeOptions, DctOptions};

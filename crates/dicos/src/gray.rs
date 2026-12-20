@@ -101,10 +101,10 @@ impl Layout {
     // JPEG decoders return right-aligned values. Native overlay masks and
     // High Bit shifts do not apply. Interpret signed codes at frame precision.
     #[cfg(any(
-        feature = "jpegli",
-        feature = "jpegls",
-        feature = "jpeg2k",
-        feature = "jpeg-extended"
+        feature = "jpegli-decode",
+        feature = "jpegls-decode",
+        feature = "jpeg2k-decode",
+        feature = "jpeg-extended-decode"
     ))]
     fn jpeg_image(
         &self,
@@ -241,8 +241,8 @@ impl Dataset {
     pub(crate) fn check_reduction(&self, reduce: u8) -> Result<(), DicosError> {
         if reduce != 0 {
             let ts = self.transfer_syntax();
-            if !(cfg!(feature = "jpeg2k") && ts.is_jpeg_2000()
-                || cfg!(feature = "htj2k") && ts.is_htj2k())
+            if !(cfg!(feature = "jpeg2k-decode") && ts.is_jpeg_2000()
+                || cfg!(feature = "htj2k-decode") && ts.is_htj2k())
             {
                 return Err(DicosError::Validation(
                     "resolution reduction requires a JPEG 2000 or HTJ2K frame".into(),
@@ -276,7 +276,7 @@ impl Dataset {
     ) -> Result<GrayImage<u16>, DicosError> {
         self.check_reduction(reduce)?;
         let layout = self.gray_layout(index, false, indexed)?;
-        #[cfg(feature = "jpeg2k")]
+        #[cfg(feature = "jpeg2k-decode")]
         if self.transfer_syntax().is_jpeg_2000_mc() {
             let plane = self
                 .jpeg2k_collection_frame(index, 1, reduce, jpeg2k::decode_planar)?
@@ -307,13 +307,17 @@ impl Dataset {
                 return Err(invalid());
             }
             match syntax.uid() {
-                #[cfg(feature = "jpeg-xl")]
+                #[cfg(feature = "jpeg-xl-decode")]
                 _ if syntax.is_jpeg_xl() => self.jxl_samples(frame, 1, |v| v as u16)?,
-                #[cfg(feature = "htj2k")]
+                #[cfg(feature = "htj2k-decode")]
                 _ if syntax.is_htj2k() => {
                     return Ok(self.ht_pixels(frame, reduce, |v| v as u16)?.into_gray());
                 }
-                #[cfg(any(feature = "jpegli", feature = "jpegls", feature = "jpeg-extended"))]
+                #[cfg(any(
+                    feature = "jpegli-decode",
+                    feature = "jpegls-decode",
+                    feature = "jpeg-extended-decode"
+                ))]
                 uid if syntax.is_jpeg_lossless() || syntax.is_jpeg_ls() => {
                     let samples = codec_registry::decode_frame(frame, w, h, uid)?;
                     let precision = codec_registry::jpeg_precision(frame)?;
@@ -331,7 +335,7 @@ impl Dataset {
                     };
                     return layout.jpeg_image(samples, sign_bits);
                 }
-                #[cfg(feature = "jpeg2k")]
+                #[cfg(feature = "jpeg2k-decode")]
                 transfer::JPEG_2000_LOSSLESS | transfer::JPEG_2000 => {
                     let decode = if indexed && reduce != 0 {
                         jpeg2k::decode_indices
@@ -349,12 +353,12 @@ impl Dataset {
                     }
                     .jpeg_image(plane.samples, plane.precision.into());
                 }
-                #[cfg(feature = "jpeg-extended")]
+                #[cfg(feature = "jpeg-extended-decode")]
                 uid if uid != transfer::JPEG_BASELINE && syntax.is_jpeg_dct() => {
                     let p = crate::jpeg_extended::process(uid).ok_or_else(invalid)?;
                     crate::jpeg_extended::decode_gray(p, frame, w, h, Some(layout.stored))?
                 }
-                #[cfg(feature = "rle")]
+                #[cfg(feature = "rle-decode")]
                 transfer::RLE_LOSSLESS => jpegrle::decode_gray(frame, w, h, layout.allocated)
                     .map_err(crate::color::backend("RLE"))?,
                 uid @ (transfer::DEFLATED_IMAGE_FRAME | transfer::ENCAPSULATED_UNCOMPRESSED) => {
@@ -420,7 +424,7 @@ impl Dataset {
     ) -> Result<GrayImage<u32>, DicosError> {
         self.check_reduction(reduce)?;
         let layout = self.gray_layout(index, true, false)?;
-        #[cfg(feature = "jpeg2k")]
+        #[cfg(feature = "jpeg2k-decode")]
         if self.transfer_syntax().is_jpeg_2000_mc() {
             let plane = self
                 .jpeg2k_collection_frame(index, 1, reduce, jpeg2k::decode_planar32)?
@@ -442,13 +446,13 @@ impl Dataset {
         } else {
             let frame = pd.encapsulated_frame(index).ok_or_else(invalid)?;
             match self.transfer_syntax().uid() {
-                #[cfg(feature = "jpeg-xl")]
+                #[cfg(feature = "jpeg-xl-decode")]
                 _ if self.transfer_syntax().is_jpeg_xl() => self.jxl_samples(frame, 1, |v| v)?,
-                #[cfg(feature = "htj2k")]
+                #[cfg(feature = "htj2k-decode")]
                 transfer::HTJ2K_LOSSLESS | transfer::HTJ2K_LOSSLESS_RPCL | transfer::HTJ2K => {
                     return Ok(self.ht_pixels(frame, reduce, |v| v as u32)?.into_gray());
                 }
-                #[cfg(feature = "jpeg2k")]
+                #[cfg(feature = "jpeg2k-decode")]
                 transfer::JPEG_2000_LOSSLESS | transfer::JPEG_2000 => {
                     let plane = self
                         .jpeg2k_image(frame, n, 1, reduce, jpeg2k::decode_planar32)?
@@ -457,7 +461,7 @@ impl Dataset {
                     return GrayImage::from_data(plane.width, plane.height, plane.samples)
                         .ok_or_else(invalid);
                 }
-                #[cfg(feature = "rle")]
+                #[cfg(feature = "rle-decode")]
                 transfer::RLE_LOSSLESS if layout.allocated == 32 => {
                     jpegrle::decode_gray32(frame, w, h).map_err(crate::color::backend("RLE"))?
                 }
@@ -492,7 +496,7 @@ impl Dataset {
         reduce: u8,
     ) -> Result<GrayImage<u64>, DicosError> {
         self.check_reduction(reduce)?;
-        #[cfg(any(feature = "jpeg2k", feature = "htj2k"))]
+        #[cfg(any(feature = "jpeg2k-decode", feature = "htj2k-decode"))]
         if self.transfer_syntax().is_jpeg_2000() || self.transfer_syntax().is_htj2k() {
             let plane = self.jpeg2k_40_frame(index, 1, reduce)?.components.remove(0);
             return GrayImage::from_data(plane.width, plane.height, plane.samples)

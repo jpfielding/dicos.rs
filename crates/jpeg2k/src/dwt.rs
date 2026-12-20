@@ -511,10 +511,12 @@ pub fn forward_mask(data: &mut [bool], tile: Rect, levels: u8, irreversible: boo
     });
 }
 
+#[cfg(any(feature = "encode", test))]
 pub fn forward_97(data: &mut [f32], tile: Rect, levels: u8) {
     transform_lines(data, tile, levels, false, forward_97_line);
 }
 
+#[cfg(any(feature = "encode", test))]
 pub(crate) fn forward_97_line(data: &mut [f32], stride: usize, line: &mut [f32], phase: usize) {
     if line.len() < 2 {
         return;

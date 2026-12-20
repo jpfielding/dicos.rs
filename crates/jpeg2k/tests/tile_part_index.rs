@@ -1,3 +1,4 @@
+#![cfg(feature = "encode")]
 use jpeg2k::{encode, encode_jp2_rgba, tile_part_index, DecodeOptions, Jpeg2kOptions, TileParts};
 use std::{fs, process::Command};
 

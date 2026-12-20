@@ -324,9 +324,7 @@ impl JpegXlProgressiveDecoder {
                 image.feed_bytes(input).map_err(backend)?
             }
         } else {
-            let mut reader = jxl_oxide::JxlImage::builder()
-                .alloc_tracker(jxl_oxide::AllocTracker::with_limit(LIMIT))
-                .build_uninit();
+            let mut reader = super::image_reader();
             let old = data.len();
             data.extend_from_slice(input);
             let used = reader

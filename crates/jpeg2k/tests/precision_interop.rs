@@ -1,3 +1,4 @@
+#![cfg(feature = "encode")]
 //! Compare clipping and scaling of every signed and unsigned 8-bit sample.
 use jpeg2k::{decode_planar, encode_planar, Jpeg2kOptions, Precision};
 use std::{fs, process::Command};

@@ -1,22 +1,26 @@
 //! JPEG-LS Part 2 Annexes A and C. The arithmetic process has no run mode.
 use crate::{
-    arithmetic::{Context, Decoder, Encoder},
+    arithmetic::{Context, Decoder},
     context::ContextModel,
     predictor::predict_med,
     run_mode::*,
     CodecError, Plane,
 };
 
+#[cfg(feature = "encode")]
+use crate::arithmetic::Encoder;
 enum Stream<'a> {
+    #[cfg(feature = "encode")]
     Write(Encoder, &'a [u16], u8),
     Read(Decoder<'a>, crate::decode::ScanOutput<'a>),
 }
 impl Stream<'_> {
-    fn bit(&mut self, ctx: &mut Context, value: bool) -> Result<bool, CodecError> {
+    fn bit(&mut self, ctx: &mut Context, _value: bool) -> Result<bool, CodecError> {
         match self {
+            #[cfg(feature = "encode")]
             Self::Write(coder, ..) => {
-                coder.encode(ctx, value)?;
-                Ok(value)
+                coder.encode(ctx, _value)?;
+                Ok(_value)
             }
             Self::Read(coder, ..) => coder.decode(ctx),
         }
@@ -192,7 +196,7 @@ impl<'a> Model<'a> {
     fn sample(
         &mut self,
         stream: &mut Stream<'_>,
-        position: usize,
+        _position: usize,
         [a, b, c, d, e]: [i32; 5],
     ) -> Result<i32, CodecError> {
         let ctx = self.ctx;
@@ -226,8 +230,9 @@ impl<'a> Model<'a> {
         }
         let direction = if stats.b > 0 { -sign } else { sign };
         let mapped = match stream {
+            #[cfg(feature = "encode")]
             Stream::Write(_, src, pt) => {
-                let delta = (i32::from(src[position] >> *pt) - px) * direction;
+                let delta = (i32::from(src[_position] >> *pt) - px) * direction;
                 map_error(modulo_range(quantize(delta, near), ctx.range), 0) as usize
             }
             Stream::Read(..) => 0,
@@ -292,8 +297,12 @@ impl Line {
     fn end(&mut self, stream: &mut Stream<'_>) {
         let p = self.plane;
         if self.y < p.height {
-            if let Stream::Read(_, dst) = stream {
-                dst.write_row(p.offset + self.y * p.width, &self.current[1..=p.width]);
+            match stream {
+                #[cfg(feature = "encode")]
+                Stream::Write(..) => (),
+                Stream::Read(_, dst) => {
+                    dst.write_row(p.offset + self.y * p.width, &self.current[1..=p.width])
+                }
             }
         }
         std::mem::swap(&mut self.previous, &mut self.current);
@@ -338,11 +347,13 @@ fn process(
         }
     };
     let mut previous = 0;
+    #[cfg(feature = "encode")]
     let mut changes = std::mem::take(&mut ctx.near_changes).into_iter().peekable();
     let mut model = Model::new(&ctx);
     for mcu in 0..planes[0].height.div_ceil(rows(planes[0])) {
         let count = mcu - previous;
         let change = match stream {
+            #[cfg(feature = "encode")]
             Stream::Write(coder, ..) => changes.next_if(|c| c.row as usize == mcu).map(|c| {
                 let mut marker = [0xff, 0xf8, 0, 9, 6, c.near, c.near_run, 0, 0, 0, 0];
                 marker[7..].copy_from_slice(&(count as u32).to_be_bytes());
@@ -387,6 +398,7 @@ fn process(
         if restart != 0 && mcu != 0 && mcu % restart == 0 {
             let marker = [0xff, 0xd0 + ((mcu / restart - 1) % 8) as u8];
             match stream {
+                #[cfg(feature = "encode")]
                 Stream::Write(coder, ..) => coder.restart(&marker),
                 Stream::Read(coder, ..) => coder.restart(marker)?,
             }
@@ -423,6 +435,7 @@ fn process(
     Ok(bound)
 }
 
+#[cfg(feature = "encode")]
 pub(crate) fn encode(
     src: &[u16],
     planes: &[Plane],
@@ -449,8 +462,9 @@ pub(crate) fn decode(
 ) -> Result<(usize, crate::scan::ScanBounds), CodecError> {
     let mut stream = Stream::Read(Decoder::new(data)?, dst);
     let bound = process(&mut stream, planes, ctx, ilv, restart, metadata)?;
-    let Stream::Read(coder, ..) = stream else {
-        unreachable!()
-    };
-    Ok((coder.consumed(), bound))
+    match stream {
+        #[cfg(feature = "encode")]
+        Stream::Write(..) => unreachable!(),
+        Stream::Read(coder, ..) => Ok((coder.consumed(), bound)),
+    }
 }

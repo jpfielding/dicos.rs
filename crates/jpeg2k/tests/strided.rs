@@ -1,3 +1,4 @@
+#![cfg(feature = "encode")]
 use jpeg2k::{strided, DecodeOptions, Jpeg2kOptions};
 
 fn options(precision: u8) -> Jpeg2kOptions {

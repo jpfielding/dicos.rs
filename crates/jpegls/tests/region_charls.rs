@@ -1,3 +1,4 @@
+#![cfg(feature = "encode")]
 //! Reference pixels from CharLS 2.4.5 jpegls_encoder followed by
 //! JpegLsDecodeRect with JlsRect{2,1,3,2} and default output parameters.
 //! CharLS encoded the same 7x5 samples at NEAR=2, feeding RGB in sample

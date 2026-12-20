@@ -241,8 +241,9 @@ default path. CI runs this step before the test suite. See
 
 ### Public DICOM samples
 
-The interop job downloads [pydicom](https://pypi.org/project/pydicom/2.4.4/),
-[pydicom-data](https://pypi.org/project/pydicom-data/1.0.0/) and
+The interop job extracts only DICOM images from checksum-verified archives of
+[pydicom](https://github.com/pydicom/pydicom/tree/v2.4.4/pydicom/data) and
+[pydicom-data](https://github.com/pydicom/pydicom-data/tree/abc42b90985fb6cf385aa4af766d2c9c94a257a4/data_store/data). It also downloads
 [GDCMData](https://github.com/malaterre/GDCMData/tree/9b38ac7a8baee4e943505ab3c56fb7d19d54754f)
 into temporary storage. The tests read and rewrite 17 pydicom character-set
 fixtures, including nested declarations and ISO 2022 code extensions.
@@ -271,7 +272,7 @@ The direct RGB JPEG Baseline test encodes `SC_rgb`, `SC_rgb_small_odd` and
 `SC_rgb_dcmtk_ebcr_dcmd` at quality 100 and checks each channel after writing
 and parsing the dataset. The grayscale JPEG Baseline and Extended tests use `vlut_04` and the ten
 frames of `emri_small` at qualities 35, 90 and 100.
-Two additional [pydicom-data parametric maps](https://github.com/pydicom/pydicom-data/tree/abc42b90985fb6cf385aa4af766d2c9c94a257a4/data_store/data)
+Two [pydicom-data parametric maps](https://github.com/pydicom/pydicom-data/tree/abc42b90985fb6cf385aa4af766d2c9c94a257a4/data_store/data)
 cover 32- and 64-bit floating-point pixels. CT, MR, radiography and ultrasound tests cover native
 little and big endian pixels, conversion to Encapsulated Uncompressed, whole-dataset DEFLATE, RLE, fragmented JPEG Lossless, 12-bit JPEG Extended, JPEG-LS lossless
 and near-lossless, and JPEG 2000 with 10–16 bit examples and multiple quality
@@ -332,10 +333,20 @@ may differ by one level. Run from the workspace root to keep downloads under
 the ignored target directory.
 
 ```sh
-pip install --no-deps --target target/fixtures pydicom==2.4.4 pydicom-data==1.0.0
-for file in parametric_map_float parametric_map_double_float; do
-  curl -fsSL --retry 3 "https://raw.githubusercontent.com/pydicom/pydicom-data/abc42b90985fb6cf385aa4af766d2c9c94a257a4/data_store/data/$file.dcm" -o "target/fixtures/data_store/data/$file.dcm"
-done
+(
+  set -e
+  mkdir -p "target/fixtures"
+  cd "target/fixtures"
+  curl -fsSL --retry 3 https://codeload.github.com/pydicom/pydicom/tar.gz/v2.4.4 -o samples.tar.gz
+  curl -fsSL --retry 3 https://codeload.github.com/pydicom/pydicom-data/tar.gz/abc42b90985fb6cf385aa4af766d2c9c94a257a4 -o extra.tar.gz
+  echo '42c06ed74331174111dd42c89db774a13fc472abe18015f22c5aba80cddb7843  samples.tar.gz' | shasum -a 256 -c -
+  echo 'bac83cfb644b777efbf52ed65f6f8171bf259edf1c01eae1c432226af98ac951  extra.tar.gz' | shasum -a 256 -c -
+  for archive in samples.tar.gz extra.tar.gz; do
+    tar -tzf "$archive" | grep -E '^[^/]+/(pydicom/data/(test_files|charset_files|palettes)|data_store/data)/[^/]+[.]dcm$' > "$archive.list"
+    tar -xzf "$archive" --strip-components=1 -T "$archive.list"
+    rm "$archive" "$archive.list"
+  done
+)
 mkdir -p "target/fixtures/libjpeg"
 curl -fsSL --retry 3 "https://raw.githubusercontent.com/libjpeg-turbo/libjpeg-turbo/3.1.3/testimages/testimgari.jpg" -o "target/fixtures/libjpeg/testimgari.jpg"
 for file in mozilla/jpg-progressive.jpg progressive3.jpg; do

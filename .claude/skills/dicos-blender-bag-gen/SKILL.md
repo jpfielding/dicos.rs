@@ -2,19 +2,19 @@
 name: dicos-blender-bag-gen
 description: >
   Generate 3D CT scan visualizations of bags and personal items in airport
-  screening trays using Blender MCP. Supports varied container types (carry-on
+  screening trays using Blender. Supports varied container types (carry-on
   suitcases, backpacks, purses, laptop bags, duffel bags) and loose tray items
   (watches, phones, laptops, belts, shoes). Creates realistic randomized packing
   with CT density-based materials, and optionally voxelizes to raw volume data
   for DICOS export. Use when the user asks to: create a bag scan, generate a CT
   bag, build a screening scene, make a bag in Blender, simulate an airport
   X-ray/CT scan, add items to a bag, voxelize a Blender scene, or generate
-  screening training data. Requires Blender MCP connection.
+  screening training data.
 ---
 
 # CT Bag Generator
 
-Generate realistic CT scan visualizations of bags and personal items in TSA screening trays via Blender MCP.
+Generate realistic CT scan visualizations of bags and personal items in TSA screening trays in Blender.
 
 ## Defaults
 
@@ -68,9 +68,7 @@ When the user asks for a specific scanner model, use its parameters. When they a
 
 ## Prerequisites
 
-Requires [Blender MCP](https://github.com/ahujasid/blender-mcp) - a Model Context Protocol server that connects Claude to Blender. See [references/blender-mcp-setup.md](references/blender-mcp-setup.md) for full install instructions (download addon.py, install uv, configure `~/.claude.json`, activate in Blender).
-
-All scene creation uses `mcp__blender__execute_blender_code` and `mcp__blender__get_viewport_screenshot`.
+Use Blender for scene authoring. For DICOS conversion, supply the raw voxel grid and optional threat metadata described in [the export guide](references/dicos-export.md) to the bundled Go converter.
 
 ## Workflow
 

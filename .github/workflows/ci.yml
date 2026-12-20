@@ -56,10 +56,15 @@ jobs:
       - name: Format
         run: cargo fmt --all --check
 
-      - name: Reject embedded Python in source, workflows and documentation
+      - name: Reject Python dependencies and embedded scripts
         run: |
-          pattern='(^|[^[:alnum:]_])python[0-9.]*([[:space:]]+-c|["'\'']\))|^`{3}python|^[[:space:]]*(from [[:alnum:]_.]+ import |import (sys|zlib|pydicom)([, ]|$))'
-          if git grep -nIE "$pattern" -- '*.rs' '*.md' '*.yml' '*.yaml' '*.sh'; then
+          git ls-files > "$RUNNER_TEMP/tracked-files"
+          if grep -Ei '(^|/)(.*[.](py|pyi|pyc|ipynb)|pyproject[.]toml|Pipfile([.]lock)?|requirements[^/]*[.]txt|uv[.]lock|poetry[.]lock)$' "$RUNNER_TEMP/tracked-files"; then
+            exit 1
+          fi
+          commands='(^|[^[:alnum:]_])([p]ython[0-9.]*|[p]ip[0-9.]*|[p]ipx|[u]vx|[p]ipenv|[p]oetry)([[:space:]]+[-[:alnum:]_./]|["'\'']|$)|[u]v (run|pip|sync|tool) |[p]yo3|[p]ypi[.]org|actions/setup-[p]ython'
+          embedded='^[[:space:]]*(`{3}python|from [[:alnum:]_.]+ import |import (sys|zlib|pydicom)([, ]|$))'
+          if git grep -nIE "$commands|$embedded" -- .; then
             exit 1
           else
             test "$?" -eq 1
@@ -151,10 +156,20 @@ jobs:
 
       - name: DICOM interop against public images
         run: |
-          pip install --no-deps --target "$RUNNER_TEMP/fixtures" pydicom==2.4.4 pydicom-data==1.0.0
-          for file in parametric_map_float parametric_map_double_float; do
-            curl -fsSL --retry 3 "https://raw.githubusercontent.com/pydicom/pydicom-data/abc42b90985fb6cf385aa4af766d2c9c94a257a4/data_store/data/$file.dcm" -o "$RUNNER_TEMP/fixtures/data_store/data/$file.dcm"
-          done
+          (
+            set -e
+            mkdir -p "$RUNNER_TEMP/fixtures"
+            cd "$RUNNER_TEMP/fixtures"
+            curl -fsSL --retry 3 https://codeload.github.com/pydicom/pydicom/tar.gz/v2.4.4 -o samples.tar.gz
+            curl -fsSL --retry 3 https://codeload.github.com/pydicom/pydicom-data/tar.gz/abc42b90985fb6cf385aa4af766d2c9c94a257a4 -o extra.tar.gz
+            echo '42c06ed74331174111dd42c89db774a13fc472abe18015f22c5aba80cddb7843  samples.tar.gz' | shasum -a 256 -c -
+            echo 'bac83cfb644b777efbf52ed65f6f8171bf259edf1c01eae1c432226af98ac951  extra.tar.gz' | shasum -a 256 -c -
+            for archive in samples.tar.gz extra.tar.gz; do
+              tar -tzf "$archive" | grep -E '^[^/]+/(pydicom/data/(test_files|charset_files|palettes)|data_store/data)/[^/]+[.]dcm$' > "$archive.list"
+              tar -xzf "$archive" --strip-components=1 -T "$archive.list"
+              rm "$archive" "$archive.list"
+            done
+          )
           mkdir -p "$RUNNER_TEMP/fixtures/libjpeg"
           curl -fsSL --retry 3 "https://raw.githubusercontent.com/libjpeg-turbo/libjpeg-turbo/3.1.3/testimages/testimgari.jpg" -o "$RUNNER_TEMP/fixtures/libjpeg/testimgari.jpg"
           for file in mozilla/jpg-progressive.jpg progressive3.jpg; do

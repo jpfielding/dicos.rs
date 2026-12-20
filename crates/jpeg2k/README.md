@@ -964,7 +964,7 @@ Add the package under the plain import name:
 
 ```toml
 [dependencies]
-jpeg2k = { package = "pure_jpeg2k", version = "3.1" }
+jpeg2k = { package = "pure_jpeg2k", version = "4.0" }
 ```
 
 ### Encoding

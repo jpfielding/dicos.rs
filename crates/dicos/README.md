@@ -2178,7 +2178,7 @@ Add `dicos` to your `Cargo.toml`:
 dicos = "1.0"
 
 # Enable compression codecs as needed:
-# dicos = { version = "3.1", features = ["all-codecs"] }
+# dicos = { version = "4.0", features = ["all-codecs"] }
 ```
 
 ### Reading a DICOS File

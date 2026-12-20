@@ -40,7 +40,7 @@ pub(crate) fn study_section(ui: &mut egui::Ui, state: &mut UiState) {
     #[cfg(target_arch = "wasm32")]
     ui.hyperlink_to(
         concat!("Codec support · v", env!("CARGO_PKG_VERSION")),
-        "https://github.com/jpfielding/dicos.rs/blob/main/CODECS.md",
+        concat!("https://github.com/jpfielding/dicos.rs/blob/v", env!("CARGO_PKG_VERSION"), "/CODECS.md"),
     ).on_hover_text("Grayscale volumes encoded with native pixel data, DEFLATE, RLE, JPEG, JPEG-LS, JPEG 2000, HTJ2K or JPEG XL. Open the guide for format limits.");
 }
 

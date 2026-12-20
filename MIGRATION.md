@@ -1,5 +1,16 @@
 # Migration guide
 
+## Upgrading from 3.x to 4.0
+
+Update the workspace crates you use together to version 4. Exhaustive matches
+on `JpegBaselineSampling` must now handle `S441`, `S410` and `S24`. The default
+remains `S422`. Review JPEG Extended color matches for the additional YCbCr
+and YCCK variants. JPEG 2000 callers destructuring `RateResult` should include
+`component_quantization` or use `..` to ignore it. Retain those component
+tables when reproducing a rate-controlled encoding.
+
+See the [codec inventory](CODECS.md) for supported profiles and limitations.
+
 ## Upgrading from 2.x to 3.0
 
 Update all five workspace dependencies together if you depend on the codecs

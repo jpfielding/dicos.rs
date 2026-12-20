@@ -23,7 +23,7 @@ Add the package under the plain import name:
 
 ```toml
 [dependencies]
-jpegrle = { package = "pure_jpegrle", version = "3.1" }
+jpegrle = { package = "pure_jpegrle", version = "4.0" }
 ```
 
 ### Encoding

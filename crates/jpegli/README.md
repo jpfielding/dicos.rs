@@ -168,7 +168,7 @@ Add the package under the plain import name:
 
 ```toml
 [dependencies]
-jpegli = { package = "pure_jpegli", version = "3.1" }
+jpegli = { package = "pure_jpegli", version = "4.0" }
 ```
 
 ### Encoding

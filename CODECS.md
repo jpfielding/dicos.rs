@@ -1,7 +1,7 @@
-# Image codec support on the development branch
+# Image codec support in 4.0.0
 
 See the [3.1.0 inventory](https://github.com/jpfielding/dicos.rs/blob/v3.1.0/CODECS.md)
-for the published APIs. The following additions are unreleased.
+for the previous APIs and the [migration guide](MIGRATION.md) for upgrade notes.
 
 | Reference implementation | Rust API and scope |
 | --- | --- |

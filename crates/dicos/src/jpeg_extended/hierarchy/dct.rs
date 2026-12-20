@@ -1,5 +1,11 @@
 //! T.81 Annex J DCT hierarchies, including interleaved and planar component scans.
-mod arithmetic;
+pub(in crate::jpeg_extended) mod arithmetic;
+mod coefficients;
+pub use coefficients::{read_coefficients, read_coefficients_with_scan_limit, DctPlane};
+pub(crate) use coefficients::{
+    read_coefficients_impl, read_cropped_coefficients, read_skipped_coefficients,
+    visit_sequential_blocks,
+};
 mod huffman;
 use super::super::{backend, dct_options, encode_frame, read_samples, Color, Process, PROCESSES};
 use super::{invalid, next, put, Grid, Level, Result, Segment, Size};
@@ -84,7 +90,7 @@ pub(in crate::jpeg_extended) fn encode(
         bits,
         quality,
         color,
-        (&[size.expansion()], false),
+        (&[size.expansion()], false, false),
     )
 }
 
@@ -95,7 +101,7 @@ pub(super) fn encode_levels(
     bits: u8,
     quality: u8,
     color: Option<Color>,
-    (expansions, correction): (&[u8], bool),
+    (expansions, correction, compact): (&[u8], bool, bool),
 ) -> Result<Vec<u8>> {
     let base = ordinary(p)?;
     let n = if color.is_some() { 3 } else { 1 };
@@ -196,6 +202,15 @@ pub(super) fn encode_levels(
             })
             .collect();
         let (input, mut opts) = dct_options(base, bits, quality, color);
+        if compact {
+            use oxiarc_jpeg::ScanSpec;
+            // Keep successive DC approximation and send AC in one pass.
+            opts.progressive_script = Some(vec![
+                ScanSpec::dc(vec![0], 0, 1),
+                ScanSpec::ac(0, 1, 63, 0, 0),
+                ScanSpec::dc(vec![0], 1, 0),
+            ]);
+        }
         opts.restart_interval = RestartInterval::Mcus(1);
         let second = oxiarc_jpeg::encode_u16_to_vec_with_options(&residual, w, h, input, &opts)
             .map_err(backend(p.name))?;
@@ -340,11 +355,11 @@ fn encode_ybr(
     )
 }
 
-pub(super) fn validate_dqt(data: &[u8]) -> Result<()> {
+pub(in crate::jpeg_extended) fn validate_dqt(data: &[u8]) -> Result<()> {
     quantizers(data, |_, _| Ok(()))
 }
 
-fn quantizers(
+pub(in crate::jpeg_extended) fn quantizers(
     mut data: &[u8],
     mut visit: impl FnMut(usize, [u16; 64]) -> Result<()>,
 ) -> Result<()> {
@@ -392,6 +407,7 @@ struct Channel {
     ac: usize,
 }
 type Block = [i32; 64];
+type Visitor<'v> = dyn FnMut(usize, usize, usize, &Block, &[u16; 64]) -> Result<()> + 'v;
 
 #[derive(Default)]
 struct Tables {
@@ -421,6 +437,29 @@ impl Tables {
     }
 }
 
+// Native sample dimensions and block offset within one component.
+struct Window {
+    left: usize,
+    top: usize,
+    omitted: std::ops::Range<usize>,
+    size: Size,
+}
+
+impl Window {
+    fn index(&self, x: usize, y: usize) -> Option<usize> {
+        let x = x.checked_sub(self.left)?;
+        let mut y = y.checked_sub(self.top)?;
+        if self.omitted.contains(&y) {
+            return None;
+        }
+        if y >= self.omitted.end {
+            y -= self.omitted.len();
+        }
+        let stride = self.size.w.div_ceil(8);
+        (x < stride && y < self.size.h.div_ceil(8)).then_some(y * stride + x)
+    }
+}
+
 struct Frame<'a> {
     header: &'a [u8],
     size: Size,
@@ -434,7 +473,14 @@ struct Frame<'a> {
 }
 
 impl Frame<'_> {
-    fn scan(&mut self, seg: Segment<'_>, tables: &Tables) -> Result<()> {
+    fn scan(
+        &mut self,
+        seg: Segment<'_>,
+        tables: &Tables,
+        windows: Option<&[Window]>,
+        significance: &mut [Vec<u64>],
+        visitor: &mut Option<&mut Visitor<'_>>,
+    ) -> Result<()> {
         let body = seg.body;
         let n = usize::from(self.header[5]);
         if body.len() < 6
@@ -489,6 +535,9 @@ impl Frame<'_> {
                 }
                 self.quant[index] =
                     tables.quant[usize::from(self.header[8 + 3 * index])].ok_or_else(invalid)?;
+            }
+            if visitor.is_some() {
+                coefficients::natural(&mut self.quant[index]);
             }
             for prev in &mut self.approximation[index][band.start..=band.end] {
                 if *prev != if high == 0 { 255 } else { high } {
@@ -570,16 +619,64 @@ impl Frame<'_> {
                     };
                     for y in 0..ny {
                         for x in 0..nx {
-                            let pos = (mcu / width * ny + y) * stride + mcu % width * nx + x;
-                            let block = &mut self.blocks[c.index][pos];
+                            let bx = mcu % width * nx + x;
+                            let by = mcu / width * ny + y;
+                            // Consume every block to preserve DC prediction and
+                            // restart validation. Outside the crop, progressive AC
+                            // refinement depends only on which values are nonzero.
+                            let mut mask = None;
+                            let mut discard;
+                            let block = if visitor.is_some() {
+                                discard = [0; 64];
+                                &mut discard
+                            } else if let Some(windows) = windows {
+                                match windows[c.index].index(bx, by) {
+                                    Some(pos) => &mut self.blocks[c.index][pos],
+                                    None => {
+                                        discard = [0; 64];
+                                        if self.progressive && band.start != 0 {
+                                            let bits = &mut significance[c.index][by * stride + bx];
+                                            if band.refine {
+                                                let mut active = *bits;
+                                                while active != 0 {
+                                                    discard[active.trailing_zeros() as usize] = 1;
+                                                    active &= active - 1;
+                                                }
+                                            }
+                                            mask = Some(bits);
+                                        }
+                                        &mut discard
+                                    }
+                                }
+                            } else {
+                                &mut self.blocks[c.index][by * stride + bx]
+                            };
                             match &mut decoder {
                                 Entropy::Arithmetic(d) => d.block(block, c, band)?,
                                 Entropy::Huffman(d) => d.block(block, c, band)?,
+                            }
+                            if let Some(bits) = mask {
+                                // At bit zero no later scan can refine this band.
+                                if band.low != 0 {
+                                    for (offset, &value) in
+                                        block[band.start..=band.end].iter().enumerate()
+                                    {
+                                        if value != 0 {
+                                            *bits |= 1 << (band.start + offset);
+                                        }
+                                    }
+                                }
                             }
                             if band.start == 0 && !band.refine && !self.differential {
                                 let dc = prev[c.slot].checked_add(block[0]).ok_or_else(invalid)?;
                                 block[0] = dc;
                                 prev[c.slot] = dc;
+                            }
+                            if let Some(visit) = visitor {
+                                if bx * 8 < grid.size.w && by * 8 < grid.size.h {
+                                    coefficients::natural(block);
+                                    visit(c.index, bx, by, block, &self.quant[c.index])?;
+                                }
                             }
                         }
                     }
@@ -602,7 +699,10 @@ enum Entropy<'a> {
 
 // T.81 A.3.3. The two separable passes remain signed until reconstruction.
 // Differential blocks have neither a midpoint bias nor a per-block clamp.
-fn idct(block: &Block, quant: &[u16; 64]) -> [i32; 64] {
+pub(in crate::jpeg_extended) fn idct<const ZIGZAG: bool>(
+    block: &Block,
+    quant: &[u16; 64],
+) -> [i32; 64] {
     use std::sync::OnceLock;
     type Matrix = [[f64; 8]; 8];
     static COS: OnceLock<Matrix> = OnceLock::new();
@@ -622,7 +722,7 @@ fn idct(block: &Block, quant: &[u16; 64]) -> [i32; 64] {
     }
     let mut temp = [[0.; 8]; 8];
     for (i, &v) in block.iter().enumerate().filter(|(_, v)| **v != 0) {
-        let pos = ZIGZAG_TO_NATURAL[i];
+        let pos = if ZIGZAG { ZIGZAG_TO_NATURAL[i] } else { i };
         let coeff = f64::from(v) * f64::from(quant[i]);
         for (x, basis) in cos.iter().enumerate() {
             temp[pos / 8][x] += coeff * basis[pos % 8];
@@ -654,7 +754,8 @@ impl Frame<'_> {
             let mut pixels = vec![0; size.w * size.h];
             for by in (0..size.h).step_by(8) {
                 for bx in (0..size.w).step_by(8) {
-                    let values = idct(&self.blocks[c][by / 8 * stride + bx / 8], &self.quant[c]);
+                    let values =
+                        idct::<true>(&self.blocks[c][by / 8 * stride + bx / 8], &self.quant[c]);
                     for y in 0..8.min(size.h - by) {
                         for x in 0..8.min(size.w - bx) {
                             let index = (by + y) * size.w + bx + x;
@@ -675,6 +776,7 @@ impl Frame<'_> {
 pub(super) struct Decoder {
     tables: Tables,
     scans: usize,
+    max_scans: usize,
     remaining: usize,
 }
 
@@ -683,6 +785,7 @@ impl Default for Decoder {
         Self {
             tables: Tables::default(),
             scans: 0,
+            max_scans: super::super::DEFAULT_COEFFICIENT_SCAN_LIMIT as usize,
             remaining: 1 << 23,
         }
     }
@@ -700,6 +803,19 @@ impl Decoder {
         input: &super::FrameInput,
         predictive: &mut super::PredictiveTables,
     ) -> Result<Vec<Level>> {
+        self.read_blocks(rest, seg, input, Some(predictive), None, None)?
+            .render(input.reference.as_deref(), input.expansion)
+    }
+
+    fn read_blocks<'a>(
+        &mut self,
+        rest: &mut &[u8],
+        seg: Segment<'a>,
+        input: &'a super::FrameInput,
+        mut predictive: Option<&mut super::PredictiveTables>,
+        windows: Option<&[Window]>,
+        mut visitor: Option<&mut Visitor<'_>>,
+    ) -> Result<Frame<'a>> {
         let n = input.grids.len();
         let size = input.size;
         let progressive = matches!(seg.code, 0xc2 | 0xca | 0xc6 | 0xce);
@@ -708,7 +824,7 @@ impl Decoder {
         }
         let max = input.grids[0].max;
         let mcus = size.w.div_ceil(8 * max.w) * size.h.div_ceil(8 * max.h);
-        let counts: Vec<_> = input
+        let mut counts: Vec<_> = input
             .grids
             .iter()
             .map(|g| mcus * g.factor.w * g.factor.h)
@@ -718,8 +834,34 @@ impl Decoder {
             .try_fold(0usize, |sum, &len| sum.checked_add(len))
             .ok_or_else(invalid)?;
         self.remaining = self.remaining.checked_sub(count).ok_or_else(invalid)?;
-        if count > 1 << 21 {
+        if visitor.is_some() {
+            if progressive || windows.is_some() || input.reference.is_some() {
+                return Err(invalid());
+            }
+            counts.fill(0);
+        } else if windows.is_none() && count > 1 << 21 {
             return Err(invalid());
+        }
+        let mut significance = Vec::new();
+        if let Some(windows) = windows {
+            // Charge one u64 significance mask per original progressive
+            // block and one full coefficient block per retained position.
+            let masks = if progressive {
+                count * size_of::<u64>()
+            } else {
+                0
+            };
+            let mut budget = ((512 << 20) - masks) / size_of::<Block>();
+            for window in windows {
+                let retained = window.size.w.div_ceil(8) * window.size.h.div_ceil(8);
+                budget = budget.checked_sub(retained).ok_or_else(invalid)?;
+            }
+            if progressive {
+                significance = counts.iter().map(|&n| vec![0u64; n]).collect();
+            }
+            for (count, window) in counts.iter_mut().zip(windows) {
+                *count = window.size.w.div_ceil(8) * window.size.h.div_ceil(8);
+            }
         }
         let mut frame = Frame {
             header: seg.body,
@@ -738,14 +880,16 @@ impl Decoder {
             match scan.code {
                 0xda => {
                     self.scans += 1;
-                    if self.scans > 1024 {
+                    if self.scans > self.max_scans {
                         return Err(invalid());
                     }
-                    frame.scan(scan, &self.tables)?;
+                    frame.scan(scan, &self.tables, windows, &mut significance, &mut visitor)?;
                 }
                 0xdb | 0xc4 | 0xcc | 0xdd | 0xe0..=0xef | 0xfe => {
                     if matches!(scan.code, 0xc4 | 0xcc | 0xdd) {
-                        predictive.update(&scan)?;
+                        if let Some(tables) = predictive.as_mut() {
+                            tables.update(&scan)?;
+                        }
                     }
                     self.update(scan)?;
                 }
@@ -753,7 +897,7 @@ impl Decoder {
             }
             *rest = following;
         }
-        frame.render(input.reference.as_deref(), input.expansion)
+        Ok(frame)
     }
 }
 
@@ -789,7 +933,7 @@ pub(crate) fn geiis_range_recovery(data: &[u8]) -> Option<crate::GrayImage<u16>>
         approximation: vec![[255; 64]; 1],
         quant: vec![[0; 64]; 1],
     };
-    frame.scan(scan, &tables).ok()?;
+    frame.scan(scan, &tables, None, &mut [], &mut None).ok()?;
     // The dequantized DC coefficient represents eight times the block mean.
     for block in &mut frame.blocks[0] {
         let dc = i64::from(block[0]) * i64::from(frame.quant[0][0]) - 8 * (4 << 12);

@@ -603,7 +603,7 @@ fn standalone_extra_channels() {
         ("cmyk_layers", 512, 512, 5, 0.000976562),
     ] {
         let bytes = std::fs::read(root.join(format!("{name}.jxl"))).unwrap();
-        let decoder = JpegXlDecoder::new(&bytes).unwrap();
+        let mut decoder = JpegXlDecoder::new(&bytes).unwrap();
         assert_eq!(decoder.dimensions(), (w, h));
         assert_eq!(decoder.alpha_associated(), Some(false));
         let types: Vec<_> = decoder.extra_channels().iter().map(|ec| ec.ty).collect();
@@ -649,6 +649,14 @@ fn standalone_extra_channels() {
                 .iter()
                 .map(|p| p[3])
                 .eq(planes[3].data().iter().copied()));
+            let plain = decoder.set_render_spot_colors(false).rgba_frame(0).unwrap();
+            for (i, pixel) in plain.data().iter().enumerate() {
+                for c in 0..4 {
+                    assert_eq!(pixel[c], planes[c].data()[i]);
+                }
+            }
+            let restored = decoder.set_render_spot_colors(true).rgba_frame(0).unwrap();
+            assert_eq!(restored.data(), rgba.data());
         }
         // libjxl's NPY v1 reference contains interleaved little-endian f32 values.
         let reference = std::fs::read(root.join(format!("{name}.npy"))).unwrap();
@@ -1686,10 +1694,74 @@ fn referenced_animation_layers() {
 }
 
 #[test]
-fn checked_renderer_rejects_singleton_subsampling() {
+fn checked_renderer_mirrors_singleton_subsampling() {
     use dicos::{
-        encode_jpeg_xl_planar_with_metadata, CodecError, JpegXlBitDepth, JpegXlDecoder,
-        JpegXlExtraChannel, JpegXlExtraChannelType,
+        encode_jpeg_xl_planar_with_metadata, JpegXlBitDepth, JpegXlDecoder, JpegXlExtraChannel,
+        JpegXlExtraChannelType,
+    };
+    let depth = JpegXlBitDepth::IntegerSample { bits_per_sample: 8 };
+    for shift in 1..=3 {
+        let extras = [JpegXlExtraChannel {
+            ty: JpegXlExtraChannelType::Alpha {
+                alpha_associated: false,
+            },
+            bit_depth: depth,
+            dim_shift: shift,
+            ..Default::default()
+        }];
+        let k = 1u32 << shift;
+        for (w, h) in [(k, 17), (17, k), (1, 1), (k, 2051), (2051, k)] {
+            let make = |width: u32, height: u32| {
+                let (sw, sh) = (width.div_ceil(k), height.div_ceil(k));
+                let planes = [
+                    GrayImage::new(width, height, 42u32),
+                    GrayImage::from_data(
+                        sw,
+                        sh,
+                        (0..sw * sh)
+                            .map(|i| {
+                                let p = if w > k {
+                                    i % sw
+                                } else if h > k {
+                                    i / sw
+                                } else {
+                                    0
+                                };
+                                if p % 2 == 0 {
+                                    192
+                                } else {
+                                    17
+                                }
+                            })
+                            .collect(),
+                    )
+                    .unwrap(),
+                ];
+                let data = encode_jpeg_xl_planar_with_metadata(&planes, depth, &extras).unwrap();
+                JpegXlDecoder::new_checked(&data).unwrap()
+            };
+            // Duplicating the singleton axis gives the same reflected boundary.
+            let expected = make(w.max(k * 2), h.max(k * 2)).planar_frame(0).unwrap();
+            let decoder = make(w, h);
+            let actual = decoder.planar_frame(0).unwrap();
+            let rgba = decoder.rgba_frame(0).unwrap();
+            for i in 0..w * h {
+                let value = expected[1].data()[((i / w) * w.max(k * 2) + i % w) as usize];
+                assert!(
+                    (value - actual[1].data()[i as usize]).abs() < 1e-6,
+                    "{shift} {w} {h} {i}: {value} vs {}",
+                    actual[1].data()[i as usize]
+                );
+                assert_eq!(actual[1].data()[i as usize], rgba.data()[i as usize][3]);
+            }
+        }
+    }
+}
+
+#[test]
+fn singleton_orientation_tracks_canvas() {
+    use dicos::{
+        JpegXlAnimation, JpegXlBitDepth, JpegXlDecoder, JpegXlExtraChannel, JpegXlExtraChannelType,
     };
     let depth = JpegXlBitDepth::IntegerSample { bits_per_sample: 8 };
     let extras = [JpegXlExtraChannel {
@@ -1697,34 +1769,514 @@ fn checked_renderer_rejects_singleton_subsampling() {
             alpha_associated: false,
         },
         bit_depth: depth,
-        dim_shift: 2,
+        dim_shift: 1,
         ..Default::default()
     }];
-    for (w, h) in [(4u32, 17u32), (17, 4), (5, 17), (17, 5)] {
-        let (sw, sh) = (w.div_ceil(4), h.div_ceil(4));
+    let timing = JpegXlAnimation {
+        ticks_per_second_numerator: 1,
+        ticks_per_second_denominator: 1,
+        loop_count: 1,
+    };
+    for (w, h) in [(2u32, 9u32), (9, 2)] {
         let planes = [
-            GrayImage::new(w, h, 42u32),
-            GrayImage::from_data(
-                sw,
-                sh,
-                (0..sw * sh)
-                    .map(|i| if i % 2 == 0 { 0 } else { 255 })
-                    .collect(),
-            )
-            .unwrap(),
+            GrayImage::from_data(w, h, (0..w * h).collect()).unwrap(),
+            GrayImage::from_data(w.div_ceil(2), h.div_ceil(2), vec![3, 150, 33, 92, 245]).unwrap(),
         ];
-        let data = encode_jpeg_xl_planar_with_metadata(&planes, depth, &extras).unwrap();
-        assert_eq!(JpegXlDecoder::new(&data).unwrap().dimensions(), (w, h));
-        if sw == 1 || sh == 1 {
-            assert!(matches!(
-                JpegXlDecoder::new_checked(&data),
-                Err(CodecError::Unsupported(_))
-            ));
-        } else {
-            JpegXlDecoder::new_checked(&data)
+        let mut bytes = timing
+            .encode_planar_with_metadata(&[(&planes, 1)], depth, &extras)
+            .unwrap();
+        // A single timed frame forces extra_fields. Two explicit 9-bit
+        // dimensions put the orientation selector at codestream bit 44.
+        let pos = bytes.windows(4).position(|s| s == b"jxlc").unwrap() + 4 + 5;
+        assert_eq!(bytes[pos] & 0x78, 8);
+        let reference = JpegXlDecoder::new_checked(&bytes)
+            .unwrap()
+            .planar_frame(0)
+            .unwrap();
+        for o in 1..=8 {
+            bytes[pos] = (bytes[pos] & !0x70) | ((o - 1) << 4);
+            let d = JpegXlDecoder::new_checked(&bytes).unwrap();
+            let size = if o <= 4 { (w, h) } else { (h, w) };
+            assert_eq!(d.dimensions(), size);
+            let actual = d.planar_frame(0).unwrap();
+            let rgba = d.rgba_frame(0).unwrap();
+            for i in 0..w * h {
+                let (x, y) = (i % w, i / w);
+                let (u, v) = match o {
+                    1 => (x, y),
+                    2 => (w - 1 - x, y),
+                    3 => (w - 1 - x, h - 1 - y),
+                    4 => (x, h - 1 - y),
+                    5 => (y, x),
+                    6 => (h - 1 - y, x),
+                    7 => (h - 1 - y, w - 1 - x),
+                    8 => (y, w - 1 - x),
+                    _ => unreachable!(),
+                };
+                let j = (v * size.0 + u) as usize;
+                assert_eq!(actual[0].data()[j], reference[0].data()[i as usize]);
+                assert_eq!(actual[1].data()[j], reference[1].data()[i as usize]);
+                assert_eq!(rgba.data()[j][3], reference[1].data()[i as usize]);
+            }
+        }
+    }
+}
+
+#[test]
+fn singleton_float_depth_filters_corrected_samples() {
+    use dicos::{
+        encode_jpeg_xl_planar_with_metadata, JpegXlBitDepth::*, JpegXlDecoder, JpegXlExtraChannel,
+        JpegXlExtraChannelType::Depth,
+    };
+    let color = IntegerSample { bits_per_sample: 8 };
+    let render = |bit_depth, samples: Vec<u32>| {
+        let extra = JpegXlExtraChannel {
+            ty: Depth,
+            bit_depth,
+            dim_shift: 1,
+            ..Default::default()
+        };
+        let planes = [
+            GrayImage::new(2, 8, 42u32),
+            GrayImage::from_data(1, 4, samples).unwrap(),
+        ];
+        let data = encode_jpeg_xl_planar_with_metadata(&planes, color, &[extra]).unwrap();
+        JpegXlDecoder::new_checked(&data)
+            .unwrap()
+            .planar_frame(0)
+            .unwrap()
+            .remove(1)
+    };
+    let expected = render(color, vec![0, 255, 255, 0]);
+    for (bits_per_sample, exp_bits, one, scale) in [
+        (16, 5, 1, 2f32.powi(-24)),
+        (16, 5, 0x3c00, 1.),
+        (32, 8, 1f32.to_bits(), 1.),
+    ] {
+        let actual = render(
+            FloatSample {
+                bits_per_sample,
+                exp_bits,
+            },
+            vec![0, one, one, 0],
+        );
+        for (a, b) in actual.data().iter().zip(expected.data()) {
+            assert!((a / scale - b).abs() < 1e-6);
+        }
+    }
+}
+
+#[test]
+fn singleton_replacement_animation_uses_each_frames_alpha() {
+    use dicos::{
+        JpegXlAnimation, JpegXlBitDepth, JpegXlDecoder, JpegXlExtraChannel, JpegXlExtraChannelType,
+    };
+    let depth = JpegXlBitDepth::IntegerSample { bits_per_sample: 8 };
+    let alpha = JpegXlExtraChannel {
+        ty: JpegXlExtraChannelType::Alpha {
+            alpha_associated: false,
+        },
+        bit_depth: depth,
+        dim_shift: 1,
+        ..Default::default()
+    };
+    let timing = JpegXlAnimation {
+        ticks_per_second_numerator: 10,
+        ticks_per_second_denominator: 1,
+        loop_count: 0,
+    };
+    let make = |width| {
+        let frame = |a, b| {
+            [
+                GrayImage::new(width, 8, 42u32),
+                GrayImage::from_data(
+                    width / 2,
+                    4,
+                    [a, b, a, b]
+                        .into_iter()
+                        .flat_map(|v| vec![v; width as usize / 2])
+                        .collect(),
+                )
+                .unwrap(),
+            ]
+        };
+        let hidden = frame(128, 128);
+        let first = frame(0, 255);
+        let second = frame(255, 0);
+        let layer = |planes, ticks: u32| dicos::JpegXlLayer {
+            planes,
+            origin: (0, 0),
+            blend: dicos::JpegXlBlend::Replace,
+            extra_blends: &[],
+            references: Default::default(),
+            info: ticks.into(),
+        };
+        if width == 2 {
+            let dependent = dicos::JpegXlLayer {
+                blend: dicos::JpegXlBlend::Add,
+                extra_blends: &[dicos::JpegXlBlend::Add],
+                ..layer(&first, 1)
+            };
+            let over = dicos::JpegXlBlend::Over {
+                alpha: 0,
+                clamp: true,
+            };
+            let encode_pair = |blend, extra| {
+                timing
+                    .encode_layers(
+                        (width, 8),
+                        &[
+                            layer(&hidden, 0),
+                            dicos::JpegXlLayer {
+                                blend,
+                                extra_blends: &[extra],
+                                ..dependent
+                            },
+                        ],
+                        depth,
+                        std::slice::from_ref(&alpha),
+                    )
+                    .unwrap()
+            };
+            let blended = JpegXlDecoder::new_checked(&encode_pair(over, over))
                 .unwrap()
                 .rgba_frame(0)
                 .unwrap();
+            for px in blended.data() {
+                assert!((px[0] - 42. / 255.).abs() < 1e-5);
+            }
+            let foreground = timing
+                .encode_layers(
+                    (width, 8),
+                    &[layer(&first, 1)],
+                    depth,
+                    std::slice::from_ref(&alpha),
+                )
+                .unwrap();
+            let source = JpegXlDecoder::new_checked(&foreground)
+                .unwrap()
+                .rgba_frame(0)
+                .unwrap();
+            // Self Over composites alpha, while self MulAdd retains the base.
+            let mul_add = dicos::JpegXlBlend::MulAdd {
+                alpha: 0,
+                clamp: true,
+            };
+            for extra in [over, mul_add] {
+                let self_alpha = encode_pair(dependent.blend, extra);
+                let output = JpegXlDecoder::new_checked(&self_alpha)
+                    .unwrap()
+                    .rgba_frame(0)
+                    .unwrap();
+                let background = 128. / 255.;
+                for (px, fg) in output.data().iter().zip(source.data()) {
+                    let expected = if extra == over {
+                        background + (1. - background) * fg[3]
+                    } else {
+                        background
+                    };
+                    assert!((px[3] - expected).abs() < 1e-5);
+                }
+                #[cfg(feature = "jpeg-xl-reference")]
+                {
+                    let reference = dicos::decode_jpeg_xl_rgba(&self_alpha, 0).unwrap();
+                    for (px, expected) in output.data().iter().zip(reference.data()) {
+                        assert!((px[3] - expected[3]).abs() < 1e-5);
+                    }
+                }
+            }
+            // Hidden frames may save to slot zero. Displayed frames with
+            // save_as zero must leave this background intact.
+            let slot_zero = dicos::JpegXlReferences {
+                source: 0,
+                save_as: 0,
+                extra_sources: &[],
+            };
+            let saved = dicos::JpegXlLayer {
+                references: slot_zero,
+                ..layer(&hidden, 0)
+            };
+            let discarded = dicos::JpegXlLayer {
+                references: slot_zero,
+                ..dependent
+            };
+            let additive_data = timing
+                .encode_layers(
+                    (width, 8),
+                    &[saved, discarded, discarded],
+                    depth,
+                    std::slice::from_ref(&alpha),
+                )
+                .unwrap();
+            let checked = JpegXlDecoder::new_checked(&additive_data).unwrap();
+            let repaired = checked.planar_frame(0).unwrap();
+            let rgba = checked.rgba_frame(0).unwrap();
+            assert_eq!(checked.rgba_frame(1).unwrap(), rgba);
+            assert!(repaired[1].data().iter().any(|&a| a > 1.));
+            for (pixel, &a) in rgba.data().iter().zip(repaired[1].data()) {
+                assert_eq!(pixel[3], a);
+            }
+            #[cfg(feature = "jpeg-xl-reference")]
+            {
+                let frame = dicos::decode_jpeg_xl_frame(&additive_data, 0).unwrap();
+                let alpha = frame.extras[0].data();
+                for (&a, &b) in alpha.iter().zip(repaired[1].data()) {
+                    assert!((a - b).abs() < 1e-5);
+                }
+                for (pixel, &a) in frame.rgba.data().iter().zip(alpha) {
+                    assert_eq!(pixel[3], a);
+                }
+            }
+        }
+        let data = timing
+            .encode_layers(
+                (width, 8),
+                &[layer(&hidden, 0), layer(&first, 1), layer(&second, 2)],
+                depth,
+                std::slice::from_ref(&alpha),
+            )
+            .unwrap();
+        JpegXlDecoder::new_checked(&data).unwrap()
+    };
+    let actual = make(2);
+    assert_eq!(actual.frame_count(), 2);
+    let reference = make(4);
+    for i in [1, 0, 1] {
+        let expected = reference.planar_frame(i).unwrap();
+        let planes = actual.planar_frame(i).unwrap();
+        let rgba = actual.rgba_frame(i).unwrap();
+        for (p, &v) in planes[1].data().iter().enumerate() {
+            assert!((v - expected[1].data()[4 * (p / 2) + p % 2]).abs() < 1e-5);
+            assert_eq!(rgba.data()[p][3], v);
+        }
+    }
+}
+
+#[test]
+fn singleton_checked_uses_each_raw_frame_size_and_factor() {
+    use dicos::{
+        JpegXlAnimation, JpegXlBitDepth, JpegXlBlend, JpegXlDecoder, JpegXlExtraChannel,
+        JpegXlExtraChannelType, JpegXlLayer,
+    };
+    let timing = JpegXlAnimation {
+        ticks_per_second_numerator: 10,
+        ticks_per_second_denominator: 1,
+        loop_count: 0,
+    };
+    let make = |width, shift| {
+        let alpha = JpegXlExtraChannel {
+            ty: JpegXlExtraChannelType::Alpha {
+                alpha_associated: false,
+            },
+            dim_shift: shift,
+            ..Default::default()
+        };
+        let frame = |w, a| {
+            [
+                GrayImage::new(w, 8, 42u32),
+                GrayImage::new(w >> shift, 8 >> shift, a),
+            ]
+        };
+        let first = frame(width, 255);
+        let mut second = frame(4, 0);
+        if shift == 2 {
+            second[1] = GrayImage::from_data(1, 2, vec![0, 255]).unwrap();
+        }
+        let layer = |planes, ticks: u32| JpegXlLayer {
+            planes,
+            origin: (0, 0),
+            blend: JpegXlBlend::Replace,
+            extra_blends: &[],
+            references: Default::default(),
+            info: ticks.into(),
+        };
+        let data = timing
+            .encode_layers(
+                (4, 8),
+                &[layer(&first, 0), layer(&second, 1)],
+                JpegXlBitDepth::IntegerSample { bits_per_sample: 8 },
+                &[alpha],
+            )
+            .unwrap();
+        let raw = &data[49..];
+        let image = jxl_oxide::JxlImage::builder().read(raw).unwrap();
+        (
+            raw.to_vec(),
+            image.frame_offset(0).unwrap(),
+            image.frame_offset(1).unwrap(),
+        )
+    };
+    for width in [2, 4] {
+        let (normal, start, end) = make(width, 0);
+        let (sampled, a, b) = make(width, 1);
+        // Move the first layer's 2x sampling from global dim_shift to its
+        // frame header. Its Modular grids have exactly the same dimensions.
+        let mut data = [&normal[..start], &sampled[a..b], &normal[end..]].concat();
+        data[start + 1] |= 2;
+        let image = jxl_oxide::JxlImage::builder()
+            .read(data.as_slice())
+            .unwrap();
+        assert_eq!(image.frame(0).unwrap().header().ec_upsampling, [2]);
+        assert_eq!(image.frame(1).unwrap().header().ec_upsampling, [1]);
+        assert_eq!(image.num_loaded_keyframes(), 1);
+        // Full replacement discards even a cropped, subsampled hidden layer.
+        let decoder = JpegXlDecoder::new_checked(&data).unwrap();
+        assert_eq!(decoder.planar_frame(0).unwrap()[1].data(), &[0.; 32]);
+    }
+
+    // Only the displayed layer has a singleton axis. Its frame-level
+    // upsampling must match the equivalent global dim_shift layout.
+    let (normal, _, end) = make(4, 0);
+    let (sampled, _, b) = make(4, 2);
+    let mut data = [&normal[..end], &sampled[b..]].concat();
+    data[end + 1] |= 4;
+    let render = |bytes: &[u8]| {
+        JpegXlDecoder::new_checked(bytes)
+            .unwrap()
+            .planar_frame(0)
+            .unwrap()
+            .remove(1)
+    };
+    let reference = render(&sampled);
+    assert_ne!(reference.data()[0], reference.data()[31]);
+    assert_eq!(render(&data), reference);
+}
+
+#[test]
+fn strided_stills_ignore_padding_and_match_packed_bytes() {
+    use dicos::{encode_jpeg_xl_strided as encode, img::Image};
+    for channels in 1..=4 {
+        let row = 7 * channels;
+        let packed: Vec<u32> = (0..3 * row as u32).map(|i| i * 100_001).collect();
+        let mut padded = packed
+            .chunks_exact(row)
+            .flat_map(|r| r.iter().copied().chain([u32::MAX; 3]))
+            .collect::<Vec<_>>();
+        padded.truncate(padded.len() - 3);
+        let expected = match channels {
+            1 => dicos::encode_jpeg_xl_gray(&Image::from_data(7, 3, packed).unwrap(), 24),
+            2 => dicos::encode_jpeg_xl_gray_alpha(
+                &Image::from_data(7, 3, packed.as_chunks::<2>().0.to_vec()).unwrap(),
+                24,
+            ),
+            3 => dicos::encode_jpeg_xl_rgb(
+                &Image::from_data(7, 3, packed.as_chunks::<3>().0.to_vec()).unwrap(),
+                24,
+            ),
+            _ => dicos::encode_jpeg_xl_rgba(
+                &Image::from_data(7, 3, packed.as_chunks::<4>().0.to_vec()).unwrap(),
+                24,
+            ),
+        }
+        .unwrap();
+        assert_eq!(
+            encode(&padded, 7, 3, channels, row + 3, 24).unwrap(),
+            expected
+        );
+        padded.pop();
+        assert!(encode(&padded, 7, 3, channels, row + 3, 24).is_err());
+    }
+    for (w, h, c, s) in [
+        (0, 1, 1, 1),
+        (1, 0, 1, 1),
+        (1, 1, 0, 1),
+        (1, 1, 5, 5),
+        (2, 2, 3, 5),
+        (1, 2, 1, usize::MAX),
+        (1, 3, 1, usize::MAX),
+    ] {
+        assert!(encode(&[0u8; 16], w, h, c, s, 8).is_err());
+    }
+    assert!(encode(&[256u16], 1, 1, 1, 1, 8).is_err());
+}
+
+#[test]
+fn singleton_crop_uses_oriented_per_channel_backgrounds() {
+    use dicos::{
+        JpegXlAnimation, JpegXlBitDepth, JpegXlBlend::*, JpegXlDecoder, JpegXlExtraChannel,
+        JpegXlExtraChannelType, JpegXlLayer, JpegXlReferences,
+    };
+    let timing = JpegXlAnimation {
+        ticks_per_second_numerator: 10,
+        ticks_per_second_denominator: 1,
+        loop_count: 0,
+    };
+    let depth = JpegXlBitDepth::IntegerSample { bits_per_sample: 8 };
+    let alpha = JpegXlExtraChannel {
+        ty: JpegXlExtraChannelType::Alpha {
+            alpha_associated: false,
+        },
+        bit_depth: depth,
+        dim_shift: 1,
+        ..Default::default()
+    };
+    let background = [GrayImage::new(8, 6, 11u32), GrayImage::new(4, 3, 22)];
+    let mask = [GrayImage::new(8, 6, 33u32), GrayImage::new(4, 3, 44)];
+    let strip = [
+        GrayImage::from_data(2, 4, (100..108u32).collect()).unwrap(),
+        GrayImage::new(1, 2, 50),
+    ];
+    let base = JpegXlLayer {
+        planes: &background,
+        origin: (0, 0),
+        blend: Replace,
+        extra_blends: &[],
+        references: Default::default(),
+        info: 0u32.into(),
+    };
+    let second = JpegXlLayer {
+        planes: &mask,
+        references: JpegXlReferences {
+            save_as: 2,
+            ..Default::default()
+        },
+        ..base
+    };
+    let crop = JpegXlLayer {
+        planes: &strip,
+        origin: (3, -1),
+        extra_blends: &[Add],
+        references: JpegXlReferences {
+            source: 1,
+            extra_sources: &[2],
+            save_as: 0,
+        },
+        info: 1u32.into(),
+        ..base
+    };
+    let mut data = timing
+        .encode_layers((8, 6), &[base, second, crop], depth, &[alpha])
+        .unwrap();
+    // The writer places orientation at bit 44 after two explicit dimensions.
+    let pos = data.windows(4).position(|s| s == b"jxlc").unwrap() + 9;
+    assert_eq!(data[pos] & 0x78, 8);
+    for o in 1..=8 {
+        data[pos] = (data[pos] & !0x70) | ((o - 1) << 4);
+        let decoder = JpegXlDecoder::new_checked(&data).unwrap();
+        let rgba = decoder.rgba_frame(0).unwrap();
+        for y in 0..6 {
+            for x in 0..8 {
+                let (u, v) = match o {
+                    1 => (x, y),
+                    2 => (7 - x, y),
+                    3 => (7 - x, 5 - y),
+                    4 => (x, 5 - y),
+                    5 => (y, x),
+                    6 => (5 - y, x),
+                    7 => (5 - y, 7 - x),
+                    8 => (y, 7 - x),
+                    _ => unreachable!(),
+                };
+                let px = rgba.data()[(v * rgba.width() + u) as usize];
+                let inside = (3..5).contains(&x) && y < 3;
+                let gray = if inside { 102 + 2 * y + x - 3 } else { 11 };
+                let opacity = if inside { 94. } else { 44. };
+                assert!(
+                    (px[0] * 255. - gray as f32).abs() < 1e-4,
+                    "{o} {x} {y} {px:?}"
+                );
+                assert!((px[3] * 255. - opacity).abs() < 1e-4, "{o} {x} {y} {px:?}");
+            }
         }
     }
 }

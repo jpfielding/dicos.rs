@@ -23,10 +23,17 @@ Add the package under the plain import name:
 
 ```toml
 [dependencies]
-jpegrle = { package = "pure_jpegrle", version = "3.1" }
+jpegrle = { package = "pure_jpegrle", version = "4.0" }
 ```
 
 ### Encoding
+
+All encoders make two passes over the input. The first measures segment
+offsets for the header. The second writes compressed rows directly to any
+`Write` sink, including non-seekable streams. Scratch memory scales with row
+width. Raw planes use one compressed row buffer. Typed grayscale and RGB
+inputs also use one byte row for sample extraction. Wrap a file in
+`BufWriter` to combine small writes.
 
 ```rust
 use jpegrle::encode;
@@ -141,3 +148,83 @@ jpegrle/src/
 - DICOM Part 5, Section 8.2.2 / Annex G (RLE Compression)
 - DICOM Transfer Syntax: `1.2.840.10008.1.2.5` (RLE Lossless)
 - Apple PackBits compression format
+
+For nonstandard least-significant-byte-first streams (DCMTK `dcmdrle +br`),
+use `SegmentOrder::LsbFirst.decode_gray(data, width, height, bits)` or the
+corresponding `decode_rgb`, `decode_gray32`, or `decode_rgb32` method.
+Free functions retain standard MSB-first decoding. Raw planes stay in wire order.
+
+### Strided region reads
+
+`decode_region_into` checks the entire frame with strict segment and row
+validation. It copies only the selected bytes directly into caller buffers,
+without allocating a decoded row or frame. Supply one buffer per segment in
+wire order. The final row needs no trailing padding. The decoder validates all
+segments before a second pass writes the crop. Errors leave every output
+buffer unchanged, including row padding.
+
+```rust
+let mut frame = Vec::new();
+jpegrle::encode_byte_planes(&[[1, 2, 3, 4, 5, 6]], 3, 2, &mut frame)?;
+let mut plane = [0; 5];
+jpegrle::decode_region_into(&frame, 3, 2, 1..3, 0..2, 3, &mut [&mut plane])?;
+assert_eq!(plane, [2, 3, 0, 5, 6]);
+Ok::<(), jpegrle::error::CodecError>(())
+```
+
+For typed output, use `SegmentOrder::MsbFirst` with `decode_gray_region_into`,
+`decode_rgb_region_into`, `decode_gray32_region_into` or
+`decode_rgb32_region_into`. The stride counts pixels, including for RGB.
+The same validation and output guarantees apply. For example,
+the following crop preserves the padding between rows.
+
+```rust
+use jpegrle::{encode_gray_strided, SegmentOrder};
+let mut frame = Vec::new();
+encode_gray_strided(&[1, 2, 3, 999, 4, 5, 6], 3, 2, 8, 4, &mut frame)?;
+let mut pixels = [99; 5];
+SegmentOrder::MsbFirst.decode_gray_region_into(
+    &frame, (3, 2), 1..3, 0..2, 8, 3, &mut pixels,
+)?;
+assert_eq!(pixels, [2, 3, 99, 5, 6]);
+Ok::<(), jpegrle::error::CodecError>(())
+```
+
+### Strided region writes
+
+Use `encode_gray_strided`, `encode_rgb_strided`, `encode_gray32_strided`
+or `encode_rgb32_strided` for typed input. Pass the stride in pixels before
+the writer. Only active samples are checked and encoded.
+
+Use `encode_byte_planes_strided(&planes, width, height, stride, &mut out)`
+for positive-sized planes in segment order. Each input slice begins at the
+first selected byte. The encoder skips padding between rows and ignores
+trailing bytes. It compresses each row twice to calculate segment offsets
+before writing, with a single reusable row buffer.
+
+### Streaming a single segment
+
+When you already have validated frame offsets, `decode_segment_into`
+accepts a `Read` source positioned at the first control byte of a segment.
+It reads through fragmented literal and repeat runs without buffering the
+compressed plane. Pass the byte distance to the next offset or frame end,
+including any zero pad. The output length determines the number of rows.
+On failure some output bytes may already have changed.
+
+```rust
+let mut input = &[255, 7, 255, 8, 255, 9][..];
+let mut plane = [0; 4];
+jpegrle::decode_segment_into(&mut input, 4, 2, &mut plane)?;
+assert_eq!(plane, [7, 7, 8, 8]);
+assert_eq!(input, [255, 9]);
+Ok::<(), jpegrle::error::CodecError>(())
+```
+
+### Independent 32-bit checks
+
+With Python 3 and pydicom 2.4.4 installed, run
+`cargo test -p pure_jpegrle --test pydicom32 -- --ignored`.
+The tests compare both frames of the bundled `SC_rgb_rle_32bit_2frame.dcm`
+with pydicom's decoder and check synthetic grayscale and RGB in both
+directions. They use only local files. These checks cover the 32-bit
+compatibility extension and do not establish vendor interoperability.

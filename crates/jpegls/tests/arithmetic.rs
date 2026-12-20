@@ -1,3 +1,4 @@
+mod annex_i;
 use jpegls::{decode_image, encode_image, EncodeOptions};
 
 #[test]
@@ -23,6 +24,7 @@ fn itu_arithmetic() {
         }
         let mut out = vec![];
         encode_image(&samples, 256, 256, 1, &opts, &mut out).unwrap();
+        annex_i::check_incremental(&samples, &opts, &out);
         assert!(out == data);
         let decoded = decode_image(&data).unwrap();
         assert_eq!(decoded.samples.len(), samples.len());
@@ -204,6 +206,7 @@ fn scan_coding_annex_i_payloads() {
     opts.scan_coding = vec![Arithmetic, ExtendedGolomb];
     let mut encoded = vec![];
     encode_image(&samples, 256, 256, 2, &opts, &mut encoded).unwrap();
+    annex_i::check_incremental(&samples, &opts, &encoded);
     assert!(encoded == expected);
 }
 

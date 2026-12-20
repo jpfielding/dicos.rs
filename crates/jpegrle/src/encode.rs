@@ -36,17 +36,34 @@ pub fn encode_gray(
     bits: u16,
     w: &mut dyn Write,
 ) -> Result<(), CodecError> {
-    if !matches!(bits, 1 | 8 | 16) || (bits < 16 && pixels.iter().any(|&p| p >= (1 << bits))) {
-        return Err(CodecError::InvalidData(
-            "invalid grayscale sample precision".into(),
-        ));
-    }
     encode_planes(
         pixels,
-        width,
-        height,
+        (width, height),
+        None,
         1,
-        bits.div_ceil(8),
+        checked_bits(bits, 1)?,
+        |&v, _| u32::from(v),
+        w,
+    )
+}
+
+/// As [encode_gray], with a stride in pixels between row starts.
+/// Dimensions must be positive and stride at least width. Padding and
+/// trailing samples are ignored. The last row needs no padding.
+pub fn encode_gray_strided(
+    pixels: &[u16],
+    width: u32,
+    height: u32,
+    bits: u16,
+    stride: usize,
+    w: &mut dyn Write,
+) -> Result<(), CodecError> {
+    encode_planes(
+        pixels,
+        (width, height),
+        Some(stride),
+        1,
+        checked_bits(bits, 1)?,
         |&v, _| u32::from(v),
         w,
     )
@@ -59,7 +76,18 @@ pub fn encode_gray32(
     height: u32,
     w: &mut dyn Write,
 ) -> Result<(), CodecError> {
-    encode_planes(pixels, width, height, 1, 4, |&v, _| v, w)
+    encode_planes(pixels, (width, height), None, 1, 32, |&v, _| v, w)
+}
+
+/// As [encode_gray_strided], for 32-bit grayscale samples.
+pub fn encode_gray32_strided(
+    pixels: &[u32],
+    width: u32,
+    height: u32,
+    stride: usize,
+    w: &mut dyn Write,
+) -> Result<(), CodecError> {
+    encode_planes(pixels, (width, height), Some(stride), 1, 32, |&v, _| v, w)
 }
 
 /// Encode row-major RGB triplets as three or six DICOM RLE segments.
@@ -70,17 +98,32 @@ pub fn encode_rgb(
     bits: u16,
     w: &mut dyn Write,
 ) -> Result<(), CodecError> {
-    if !matches!(bits, 8 | 16) || (bits == 8 && pixels.iter().flatten().any(|&v| v > 255)) {
-        return Err(CodecError::InvalidData(
-            "invalid RGB sample precision".into(),
-        ));
-    }
     encode_planes(
         pixels,
-        width,
-        height,
+        (width, height),
+        None,
         3,
-        bits / 8,
+        checked_bits(bits, 3)?,
+        |p, c| u32::from(p[c]),
+        w,
+    )
+}
+
+/// As [encode_gray_strided], for 8- or 16-bit RGB. Stride counts triplets.
+pub fn encode_rgb_strided(
+    pixels: &[[u16; 3]],
+    width: u32,
+    height: u32,
+    bits: u16,
+    stride: usize,
+    w: &mut dyn Write,
+) -> Result<(), CodecError> {
+    encode_planes(
+        pixels,
+        (width, height),
+        Some(stride),
+        3,
+        checked_bits(bits, 3)?,
         |p, c| u32::from(p[c]),
         w,
     )
@@ -93,7 +136,18 @@ pub fn encode_rgb32(
     height: u32,
     w: &mut dyn Write,
 ) -> Result<(), CodecError> {
-    encode_planes(pixels, width, height, 3, 4, |p, c| p[c], w)
+    encode_planes(pixels, (width, height), None, 3, 32, |p, c| p[c], w)
+}
+
+/// As [encode_rgb_strided], for 32-bit RGB triplets.
+pub fn encode_rgb32_strided(
+    pixels: &[[u32; 3]],
+    width: u32,
+    height: u32,
+    stride: usize,
+    w: &mut dyn Write,
+) -> Result<(), CodecError> {
+    encode_planes(pixels, (width, height), Some(stride), 3, 32, |p, c| p[c], w)
 }
 
 /// Encode 1–15 raw byte planes in DICOM RLE segment order (PS3.5 G.2).
@@ -113,22 +167,110 @@ pub fn encode_byte_planes(
         ));
     }
     let expected = pixel_count(width, height)?;
-    let mut segments = Vec::with_capacity(planes.len());
-    for plane in planes {
-        let plane = plane.as_ref();
-        if plane.len() != expected {
+    let mut sources = [&[][..]; 15];
+    for (source, plane) in sources.iter_mut().zip(planes) {
+        *source = plane.as_ref();
+        if source.len() != expected {
             return Err(CodecError::DimensionMismatch {
                 expected,
-                actual: plane.len(),
+                actual: source.len(),
             });
         }
-        let mut segment = Vec::new();
-        for row in plane.chunks_exact(width.max(1) as usize) {
-            encode_row(row, &mut segment);
-        }
-        segments.push(segment);
     }
-    write_segments(segments, w)
+    let width = width as usize;
+    write_planes(&sources[..planes.len()], width, height, width, w)
+}
+
+/// Encode positive-sized raw byte planes with a shared byte stride.
+/// The final row needs no trailing padding. As in [`encode_byte_planes`],
+/// planes follow wire order. Padding and extra trailing bytes are ignored.
+/// Two passes over the input allow a non-seekable writer and one row of scratch.
+pub fn encode_byte_planes_strided(
+    planes: &[impl AsRef<[u8]>],
+    width: u32,
+    height: u32,
+    stride: usize,
+    w: &mut dyn Write,
+) -> Result<(), CodecError> {
+    let width = width as usize;
+    if !(1..=15).contains(&planes.len()) {
+        return Err(CodecError::InvalidData("invalid RLE plane layout".into()));
+    }
+    let needed = strided_len(width, height, stride)?;
+    let mut sources = [&[][..]; 15];
+    for (source, plane) in sources.iter_mut().zip(planes) {
+        let bytes = plane.as_ref();
+        *source = bytes.get(..needed).ok_or(CodecError::DimensionMismatch {
+            expected: needed,
+            actual: bytes.len(),
+        })?;
+    }
+    write_planes(&sources[..planes.len()], width, height, stride, w)
+}
+
+fn write_planes(
+    planes: &[&[u8]],
+    width: usize,
+    height: u32,
+    stride: usize,
+    w: &mut dyn Write,
+) -> Result<(), CodecError> {
+    let rows = if width == 0 { 0 } else { height as usize };
+    write_rows(planes.len(), rows, w, |plane, y, out| {
+        let start = y * stride;
+        encode_row(&planes[plane][start..start + width], out);
+    })
+}
+
+// Measure all segments before writing the header so the sink need not seek.
+// PackBits starts afresh on every row, but only complete segments are padded.
+fn write_rows(
+    count: usize,
+    rows: usize,
+    w: &mut dyn Write,
+    mut pack: impl FnMut(usize, usize, &mut Vec<u8>),
+) -> Result<(), CodecError> {
+    let mut scratch = Vec::new();
+    let mut offsets = [0; 15];
+    let mut offset = HEADER_SIZE;
+    for (plane, slot) in offsets[..count].iter_mut().enumerate() {
+        *slot = offset;
+        for y in 0..rows {
+            scratch.clear();
+            pack(plane, y, &mut scratch);
+            offset = advance(offset, scratch.len())?;
+        }
+        offset = advance(offset, (offset % 2) as usize)?;
+    }
+    write_header(w, count, &offsets)?;
+    for plane in 0..count {
+        let mut odd = false;
+        for y in 0..rows {
+            scratch.clear();
+            pack(plane, y, &mut scratch);
+            odd ^= scratch.len() % 2 != 0;
+            w.write_all(&scratch)?;
+        }
+        if odd {
+            w.write_all(&[0])?;
+        }
+    }
+    Ok(())
+}
+
+fn advance(offset: u32, len: usize) -> Result<u32, CodecError> {
+    u32::try_from(len)
+        .ok()
+        .and_then(|n| offset.checked_add(n))
+        .ok_or_else(|| CodecError::InvalidData("RLE offset overflow".into()))
+}
+
+fn write_header(w: &mut dyn Write, count: usize, offsets: &[u32; 15]) -> Result<(), CodecError> {
+    w.write_all(&(count as u32).to_le_bytes())?;
+    for offset in offsets {
+        w.write_all(&offset.to_le_bytes())?;
+    }
+    Ok(())
 }
 
 fn pixel_count(width: u32, height: u32) -> Result<usize, CodecError> {
@@ -137,72 +279,70 @@ fn pixel_count(width: u32, height: u32) -> Result<usize, CodecError> {
         .ok_or_else(|| CodecError::InvalidData("RLE dimensions overflow".into()))
 }
 
+fn checked_bits(bits: u16, channels: usize) -> Result<u16, CodecError> {
+    if matches!(bits, 8 | 16) || (bits == 1 && channels == 1) {
+        Ok(bits)
+    } else {
+        Err(CodecError::InvalidData(
+            "invalid RLE sample precision".into(),
+        ))
+    }
+}
+
+fn strided_len(width: usize, height: u32, stride: usize) -> Result<usize, CodecError> {
+    if width == 0 || height == 0 || stride < width {
+        return Err(CodecError::InvalidData("invalid RLE plane layout".into()));
+    }
+    (height as usize - 1)
+        .checked_mul(stride)
+        .and_then(|n| n.checked_add(width))
+        .ok_or_else(|| CodecError::InvalidData("RLE stride overflow".into()))
+}
+
 fn encode_planes<T>(
     pixels: &[T],
-    width: u32,
-    height: u32,
+    (width, height): (u32, u32),
+    stride: Option<usize>,
     channels: usize,
-    bytes: u16,
+    bits: u16,
     sample: impl Fn(&T, usize) -> u32,
     w: &mut dyn Write,
 ) -> Result<(), CodecError> {
-    let expected = pixel_count(width, height)?;
-    if expected != pixels.len() {
+    let expected = match stride {
+        Some(s) => strided_len(width as usize, height, s)?,
+        None => pixel_count(width, height)?,
+    };
+    if pixels.len() < expected || (stride.is_none() && pixels.len() != expected) {
         return Err(CodecError::DimensionMismatch {
             expected,
             actual: pixels.len(),
         });
     }
-    let mut segments = Vec::with_capacity(channels * usize::from(bytes));
+    let width = width as usize;
+    let stride = stride.unwrap_or(width);
+    let rows = if width == 0 { 0 } else { height as usize };
+    let row = |y: usize| &pixels[y * stride..y * stride + width];
+    if bits < 16
+        && (0..rows).any(|y| {
+            row(y)
+                .iter()
+                .any(|p| (0..channels).any(|c| sample(p, c) >= (1 << bits)))
+        })
+    {
+        return Err(CodecError::InvalidData(
+            "RLE sample exceeds precision".into(),
+        ));
+    }
+    let bytes = usize::from(bits.div_ceil(8));
     let mut row_bytes = Vec::new();
-    for c in 0..channels {
-        for byte in (0..bytes).rev() {
-            let mut segment = Vec::new();
-            // Each row is an independent PackBits stream. Pad only the segment.
-            for row in pixels.chunks_exact(width.max(1) as usize) {
-                row_bytes.clear();
-                row_bytes.extend(row.iter().map(|p| (sample(p, c) >> (byte * 8)) as u8));
-                encode_row(&row_bytes, &mut segment);
-            }
-            segments.push(segment);
-        }
-    }
-    write_segments(segments, w)
-}
-
-fn write_segments(mut segments: Vec<Vec<u8>>, w: &mut dyn Write) -> Result<(), CodecError> {
-    // Pad each segment to even length (DICOM RLE requirement)
-    for seg in &mut segments {
-        if seg.len() % 2 != 0 {
-            seg.push(0x00);
-        }
-    }
-
-    // Build the 64-byte header
-    let num_segments = segments.len() as u32;
-    let mut offsets = [0u32; 15];
-    let mut current_offset = HEADER_SIZE;
-    for (i, seg) in segments.iter().enumerate() {
-        offsets[i] = current_offset;
-        current_offset = u32::try_from(seg.len())
-            .ok()
-            .and_then(|n| current_offset.checked_add(n))
-            .ok_or_else(|| CodecError::InvalidData("RLE offset overflow".into()))?;
-    }
-
-    // Write header: segment count
-    w.write_all(&num_segments.to_le_bytes())?;
-    // Write header: 15 offset slots
-    for offset in &offsets {
-        w.write_all(&offset.to_le_bytes())?;
-    }
-
-    // Write segment data
-    for seg in &segments {
-        w.write_all(seg)?;
-    }
-
-    Ok(())
+    write_rows(channels * bytes, rows, w, |plane, y, out| {
+        let c = plane / bytes;
+        let shift = (bytes - 1 - plane % bytes) * 8;
+        let row = row(y);
+        row_bytes.clear();
+        row_bytes.extend(row.iter().map(|p| (sample(p, c) >> shift) as u8));
+        encode_row(&row_bytes, out);
+    })
 }
 
 #[cfg(test)]

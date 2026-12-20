@@ -734,7 +734,10 @@ inversion is applied.
 For 8- and 16-bit allocations, JPEG Lossless, JPEG-LS and JPEG 2000
 use the frame's precision for sample values and YBR chroma centering
 when Bits Stored or High Bit disagree. Precision must fit Bits Allocated.
-For signed grayscale, the sign bit comes from the encoded precision, even
+For right-aligned signed JPEG Lossless and lossless JPEG-LS, a frame
+that encodes all allocated bits uses Bits Stored for sign extension.
+This handles DCMTK true-lossless streams with 12-bit samples in 16-bit
+words. Otherwise the sign bit comes from the encoded precision, even
 when an older file marks the JPEG 2000 component unsigned. For the reverse
 mismatch, only full 16-bit monochrome JPEG 2000 Part 1 words are accepted.
 The decoder preserves their bit patterns. Wider JPEG 2000 allocations require
@@ -803,6 +806,15 @@ an extra pass. The encoder considers every way to share tables among
 the components in a scan. The default uses a fixed table.
 The same options control restarts, deferred height and separate color scans
 in `set_jpeg_lossless_rgb_frames` and `set_jpeg_lossless_ybr_frames`.
+The default `color_marker` writes JFIF for grayscale and omits color markers
+for RGB and YBR. Use `JpegLosslessColorMarker::None` to omit both APP0 and
+APP14. For direct RGB use `JpegLosslessColorMarker::Adobe(Default::default())`.
+YBR accepts JFIF or Adobe transform 1. Frame and native plane setters reject
+markers that conflict with the selected color model.
+Use `opts.add_marker(0xfe, b"sensor 2")?` for a comment or
+`opts.add_icc_profile(&profile)?` for an embedded profile in every frame.
+These options leave the dataset ICC Profile attribute unchanged.
+Read embedded bytes with `ds.jpeg_icc_profile(frame_index)?`.
 Set `scans` to a list of `JpegLosslessScanSpec` entries to mix single-channel
 and interleaved scans with independent settings. Each channel must appear
 once. Component indices start at zero and increase within each scan.
@@ -816,6 +828,24 @@ Use `jpeg_lossless_frame(index)?` for native Process 14 planes in frame
 order. It checks the frame header against the dataset and preserves component
 identifiers, sampling factors, precision and scan settings. Signed samples
 remain two’s-complement codes. No palette or color conversion is applied.
+For a truncated entropy scan, `ds.jpeg_lossless_preview(index)?` returns
+native planes and a validity mask for each plane. Check `incomplete` and
+`valid` before using the samples. The decoder leaves missing samples at
+zero and never continues into the next frame. A damaged interval can
+resume at the next correctly numbered JPEG restart marker. Invalid
+headers and out-of-order restart markers still fail.
+
+Use `ds.rgb_frame_dcmtk_planar(index)?` only for multiframe color JPEGs
+affected by DCMTK's legacy color-by-plane bug (`dcmdjpeg +wp`). It reads
+up to three source frames to reconstruct the requested frame. Applying it
+to ordinary images mixes unrelated frames.
+
+For known faulty 16-bit encoders, set `predictor_overflow` or `cornell`
+on `JpegLosslessDecodeOptions::default()` and pass it to
+`ds.jpeg_lossless_frame_with_options(index, &options)?`. These correspond
+to DCMTK `+w6` and `+wc` and can change valid samples. SV1 header checks
+still apply. Ordinary frame reads leave both options disabled.
+
 For abbreviated Process 14 data, install the matching standalone table
 stream with `JpegLosslessHuffmanTables::install` and call
 `ds.jpeg_lossless_frame_with_tables(index, &tables)?`. This recovers one
@@ -944,6 +974,372 @@ Profile conversion uses normalized floating-point samples before rounding
 the result to 16 bits.
 
 Use `ds.icc_profile()?` to borrow the dataset bytes, including any OB padding.
+Use `jpeg_markers::read_header` for dimensions, precision and component
+sampling through the first SOF or DHP marker. Zero height indicates a
+deferred line count. The scan data need not be available.
+Use `jpeg_markers::read_quantization_tables` to inspect the last definition
+of each slot before the first scan. Use `visit_quantization_tables` to
+follow each definition through EOI, including its precision, destination
+slot and the number of preceding scans. Tables use natural row-major order.
+`jpeg_markers::read_huffman_tables` returns the DC and AC slots before
+the first scan or in a tables-only stream. Use `visit_huffman_tables`
+to follow redefinitions by the number of preceding scans.
+`jpeg_markers::read_arithmetic_tables` and `visit_arithmetic_tables`
+report explicit DAC definitions. Missing slots remain absent even if
+the decoder would supply default values.
+`jpeg_markers::visit_scans` exposes each scan's component selectors, spectral
+range, successive approximation, active restart interval and borrowed entropy
+bytes. These readers work without enabling a pixel codec.
+
+With `jpeg-extended`, set `jpeg_extended::DctDecodeOptions::method` to
+`DctMethod::Integer` (default), `Fast` or `Float` for full-size reconstruction.
+Fast uses a lower-precision integer transform and can noticeably change
+samples. Full-size Fast and Float use the streaming and progressive strip
+paths described below, with at most 2²³ padded source blocks.
+Other scales use their size-specific inverse transform for all three settings.
+
+`jpeg_extended::DctDecodeOptions` accepts a scale in
+eighths from 1 to 16. Supply the original dimensions. Each output dimension
+rounds up after scaling. Choose `Upsampling::Box` for sample replication
+or keep the default `Fancy` filter. All 16 scales matched `djpeg -dct int` exactly
+on the 8- and 12-bit grayscale and color interoperability fixtures.
+Scales 3, 5–7 and 9–16 use fixed-point transforms on quantized blocks.
+Sequential JPEGs transform each decoded block directly into the output
+planes. Progressive JPEGs above 2²¹ padded blocks replay scans in horizontal
+strips. Coefficients and significance masks share a 512 MiB budget, separate
+from output pixels and other allocations. Above 2²³ padded blocks the
+backend’s own limits and floating-point rounding apply.
+
+Set `max_pixels` and `max_blocks` on `DctDecodeOptions` or `DctTransformOptions`
+to limit the full source before scaling or cropping. The block count includes
+all components and padding to complete MCUs. Zero keeps the existing decoder
+limits. Neither option caps total memory usage.
+
+For a progressive Huffman or arithmetic preview, call
+`jpeg_extended::progressive_preview(data, scans)` with a positive scan
+count. The returned JPEG contains the original bytes through that scan
+and a new EOI. The input must include the marker code following the
+scan and any required DNL segment. Every component needs its first DC
+scan. The extractor checks scan order without decoding entropy data.
+Use the regular pixel or coefficient readers to decode the result.
+
+Progressive pixel decoding defaults to 64 scans. Set
+`DctDecodeOptions::max_scans` to change this for full images and crops.
+The limit counts scans in the source before a crop rewrites its coefficients.
+The coefficient and native-plane readers and coefficient transforms default
+to 1,024 scans. To override that limit use `read_coefficients_with_scan_limit`,
+`decode_native_planes_with_scan_limit` or `DctTransformOptions::apply_with_scan_limit`.
+Zero accepts any structurally valid schedule. A four-component frame can
+use up to 3,584 scans when each of its 64 coefficients per component is
+sent separately with 13 refinement passes. Longer schedules cost additional
+decoding work. Sequential and hierarchical limits are unchanged.
+
+Use `decode_luma` for grayscale output from 8-bit or 12-bit frames. It
+preserves grayscale samples, takes Y directly from YCbCr and uses full-range
+BT.601 weights for RGB. `decode_gray` still requires a single component.
+
+For 12-bit output from an 8-bit frame, use `decode_gray12`, `decode_luma12` or
+`decode_rgb12`. Append `_region` to select a scaled rectangle.
+These methods scale quantizers by 16 before the inverse DCT to preserve
+fractional detail. An 8-bit source with a quantizer above 4095 cannot be
+promoted this way. Native 12-bit input needs no conversion.
+
+For an exact crop, pass a `jpeg_extended::DctRegion` to `decode_luma_region`, `decode_gray_region`,
+`decode_pair_region`, `decode_rgb_region` or `decode_cmyk_region`. Coordinates
+refer to the scaled output. Sequential and progressive JPEGs with Huffman
+or arithmetic coding can retain just the requested blocks plus neighbors
+for chroma interpolation. Progressive decoding also keeps one 64-bit mask
+per coded block, including padding, to track nonzero coefficients for later
+refinement scans. The same storage strategy applies to coefficient crops
+without rotation, reflection or grayscale conversion.
+
+The decoder still reads all entropy data and rewrites the cropped stream
+in memory. Unsupported crops fall back to full reconstruction. The region
+API therefore provides no hard limit on memory or decoding time.
+
+Use `decode_gray_skip_rows`, `decode_luma_skip_rows`, `decode_rgb_skip_rows`,
+`decode_pair_skip_rows` or `decode_cmyk_skip_rows`
+to omit a half-open range of scaled rows. For example, `3..8` removes rows
+3 through 7. At least one row must remain. Edge skips use region decoding.
+For interior skips the decoder reads the entropy stream once and omits
+complete iMCU rows inside the gap before the inverse DCT. It retains a
+neighboring iMCU row on each side for chroma interpolation, then removes
+the remaining skipped pixels. Short gaps and unsupported coefficient
+rewrites use full reconstruction. Progressive input still requires the
+per-block significance masks described above.
+
+For native component samples, use `jpeg_extended::decode_native_planes`.
+It returns unpadded planes in frame order before chroma interpolation,
+color conversion or Adobe inversion. Its floating-point inverse DCT can
+round differently from integer implementations. Use
+`decode_native_planes_with_method(data, method, max_scans)` for explicit
+transform selection and a progressive scan budget.
+
+For scaled planes, call `DctDecodeOptions::decode_native_planes(data)`.
+The decoder derives dimensions from the frame header, applies the source
+pixel, block and scan limits, and returns up to 2²⁸ samples across all
+planes from at most 2²³ padded source blocks. It skips color conversion and
+the upsampling filter. Where both sampling axes allow it, a larger IDCT
+reconstructs chroma directly. At half scale a 35 × 19 4:2:0 image gives
+three 18 × 10 planes. With 4:2:2 the chroma planes are 9 × 10.
+The transform preference applies to components reconstructed with 8 × 8
+blocks. Other block sizes use fixed-point transforms.
+
+Use `DctOptions::encode_ycbcr_planes` with full-range Y, Cb and Cr samples.
+For 4:2:0, a 35 × 19 luma plane needs two 18 × 10 chroma planes. Each
+dimension rounds up independently. All eight YCbCr sampling modes accept
+8- or 12-bit samples where the process permits them. Disable smoothing.
+The encoder transforms borrowed planes at their native resolutions.
+
+`DctOptions::sampling_factors` overrides the sampling preset while retaining
+the selected color conversion. Specify one horizontal and vertical pair per
+component, each factor from 1 to 4. Packed input requires integer ratios.
+Native YCbCr accepts fractional ratios with full-resolution luma. For
+example, `Some(vec![(3, 1), (2, 1), (1, 1)])` uses widths 29, 20 and 10
+for a 29-pixel row. Custom sampling uses the coefficient writer.
+
+Use `DctOptions::encode_packed_rgb` and `DctDecodeOptions::decode_packed_rgb_into`
+with a `PackedRgb` layout for RGB, BGR, RGBA, BGRA, ARGB or ABGR buffers.
+Set `stride` in samples (zero for tight rows) and `bottom_up` for reversed
+row order. Pass straight color values. The encoder ignores the fourth
+channel and the decoder sets it to 255 or 4095. Use `u16` for 12-bit images.
+Decoding accepts a scaled crop and leaves row padding untouched. Both
+paths use temporary sample storage. Use `decode_packed_rgb12_into` for
+12-bit output from either source precision, including opaque alpha at 4095.
+
+For 8-bit grayscale, RGB or YCbCr input, `decode_rgb565` returns packed
+16-bit words with red in the high five bits. Choose `Rgb565Dither::None`
+or `Rgb565Dither::Ordered`. `decode_rgb565_region` anchors the pattern to
+the scaled image origin so tiles join without changing dither phase.
+
+Use `decode_indexed_luma` or `decode_indexed_luma_region` for a grayscale
+palette from a color JPEG. Dithering starts at the selected region's origin.
+
+For indexed output, call `DctDecodeOptions::decode_indexed`. The returned
+`IndexedRgb` contains a row-major image of zero-based `u16` indices and
+an RGB palette at the original precision. The decoder reconstructs the
+scaled image before quantization. To quantize just a rectangle, use
+`decode_indexed_region`. It selects colors and starts dithering within the
+region, so separate crops can have different palettes. Palette limits are 256 entries for
+8-bit JPEG and 4096 for 12-bit JPEG.
+
+- `PaletteMode::OnePass(n)` builds a uniform grid of at most `n` colors.
+- `PaletteMode::TwoPass(n)` adapts the palette to the image's RGB histogram.
+  Both modes use uniform levels for grayscale. Request at least two levels
+  for grayscale or eight colors for RGB.
+- `PaletteMode::External(&entries)` preserves the supplied RGB order.
+
+Choose `PaletteDither::None` to disable dithering or `FloydSteinberg` for
+error diffusion. Like djpeg, `Ordered` uses a 16×16 pattern for uniform
+levels and Floyd–Steinberg for adaptive and external palettes.
+
+Use `jpeg_extended::read_coefficients` for quantized blocks and quantization
+tables in natural order before color conversion. Pair the planes with the
+original `jpeg_markers::Header` to edit blocks and call `write_coefficients`.
+By default the writer emits sequential Huffman JPEG with frequency-based tables.
+It selects Baseline for 8-bit samples with 8-bit quantizers and Extended
+otherwise. A bare coefficient write omits application metadata.
+
+Use `CoefficientCoding::ProgressiveArithmetic.write(&header, &planes)` to
+change the coding process without changing quantized samples. The six
+choices are sequential, spectral selection and full progression, each
+with Huffman or arithmetic coding. Set `DctTransformOptions::coding` to
+choose the output process when transforming a complete file. By default the writers choose
+their own scan order and disable restarts. Set `scans` and `restart_interval`
+on `DctTransformOptions` or use `CoefficientCoding::write_with_options`
+to specify both. Restart intervals count MCUs within each scan. A single
+component scan counts one block per MCU. A coefficient rewrite requires
+all components and all 64 coefficients through the least significant bit.
+Sequential scans use bands 0–63. Progressive schedules use separate DC and
+AC scans and may split or combine bands during refinement.
+`CoefficientCoding::write_with_conditioning` takes an additional
+`ArithmeticConditioning` for arithmetic streams. This sets one shared
+definition. The default DC exponents are 0 and 1 and the AC threshold is 5.
+
+For Huffman output, set `huffman_tables` on `DctOptions` or
+`DctTransformOptions`, or call `CoefficientCoding::write_with_huffman_tables`.
+`ComponentHuffman::selectors` specifies a DC and AC slot per output plane.
+Baseline permits slots 0 and 1. A sequential coefficient rewrite with
+higher slots emits Extended JPEG. Empty selectors use zero for both
+classes. By default the writer optimizes
+unspecified slots using length-limited codes across all scans. Set
+`ComponentHuffman::optimize_per_scan` to rebuild those tables for each
+scan. Progressive AC scans combine end-of-block runs across up to 32,767
+blocks and flush pending refinement bits before each restart. Fixed
+definitions remain in effect throughout the frame. Standard sequential
+tables can be reused with single-block end-of-block codes. To reuse a fixed definition,
+convert a table from `jpeg_markers::read_huffman_tables` with
+`HuffmanDefinition::from`. The writer rejects a selected table that
+cannot represent every required symbol.
+
+For independent arithmetic DC and AC statistics, use `CoefficientCoding::write_with_tables`
+or set `arithmetic_tables` on `DctOptions` or `DctTransformOptions`.
+`ComponentConditioning::selectors` takes a pair of DC and AC slot indices
+per output plane, each from 0 through 3. For example, `[(0, 0), (1, 1), (1, 1)]`
+shares chroma statistics in a YCbCr frame. An empty list uses slot zero
+for every plane. The assignments apply across scans. Custom conditioning
+works independently of quantization slots.
+
+For a complete JPEG, call `transform_jpeg(&bytes, DctTransform::Rotate90)`
+to rotate clockwise without a pixel round trip. Other choices include
+identity, horizontal and vertical flips, 180° and 270° rotations, transpose
+and transverse. Like jpegtran, reflections leave partial MCU strips along
+the reflected axis in place. Use `transform_coefficients` to operate on
+the header and planes directly. When geometry changes, the complete-file API
+updates existing inline Exif PixelXDimension and PixelYDimension values.
+Callers remain responsible for orientation, thumbnails and other metadata
+that depends on the original geometry.
+
+Use `DctTransformOptions::apply` for additional control. Set `edge` to
+`DctEdge::Perfect` to reject incomplete edges on reflected axes, or
+`DctEdge::Trim` to drop them when a complete MCU remains. Cropping runs
+after the transform and edge policy. A `DctCrop` must fit the resulting
+image. Its origin rounds down to an MCU boundary while the right and
+bottom edges stay fixed. For example, a 4:2:0 crop of 16 × 16 at (17, 17)
+returns 17 × 17 at (16, 16).
+
+Use `DctTransformOptions::apply_many(&jpeg, &outputs)?` for several
+transforms of the same source. The results follow request order. Multiple
+outputs share a full coefficient grid and use at most one additional working
+copy at a time. Each output starts from the original coefficients. A failed
+transform returns an error for the entire batch.
+
+Set `grayscale` to discard chroma before transforming a YCbCr image with
+full-resolution luminance. This also drops color ICC and Adobe markers.
+`MarkerCopy` selects all optional metadata, all except ICC, comments, ICC or none. JFIF
+and Adobe color markers are retained for color output.
+
+Use `extend_jpeg` to enlarge a JPEG canvas without requantizing the
+retained blocks. Choose `DctFill::Zero`, `Flat` or `Reflect` for
+neutral, constant-edge or mirrored padding. Set `trim` to discard
+partial source iMCUs on enlarged axes. Otherwise the extension retains
+the encoded padding blocks that become visible along subsampled edges.
+Output uses sequential Huffman coding and copies application markers
+and comments without updating embedded dimensions or thumbnails.
+
+For editable planes, `extend_coefficients` uses the same geometry.
+`read_coefficients` omits dummy blocks, so this path fills missing
+blocks with zeros.
+
+Use `DctTransformOptions::apply_with` to edit blocks after the selected
+transform and crop. The callback receives the resulting header and mutable
+planes. Its output is validated before writing.
+
+- `roll_coefficients` shifts blocks with wraparound. Negative offsets wrap
+  before rounding down to MCU boundaries.
+- `DctCrop::with_forced_dimensions` aligns the origin to the preceding
+  MCU boundary and preserves the requested width or height on selected axes.
+- `wipe_coefficients` expands a rectangle to the surrounding MCU boundaries
+  and sets those blocks to neutral gray. Use `DctFill::Flat.wipe` for
+  neighboring DC averages or `DctFill::Reflect.wipe` to mirror full-height
+  edge strips. Other reflected rectangles use neutral gray.
+  Metadata may still contain a
+  thumbnail of the original image.
+- `insert_coefficients` places the top-left blocks of a second image at the
+  next MCU boundary inside the requested region. Supply the source header
+  and planes at matching precision and relative sampling. Components match
+  by position, so check the color representation before insertion.
+  `InsertMode::Exact` uses common quantizers to preserve dequantized values.
+  The resulting coefficients can exceed JPEG coding limits. Choose
+  `InsertMode::Requantize` to round inserted values to the destination tables.
+
+To share coding tables
+between compatible images, `split_jpeg_tables` returns a tables-only stream
+and an abbreviated image. Supply both to `join_jpeg_tables` before decoding.
+Definitions between scans remain with the image. Joining skips APP and
+COM segments in the table stream and preserves the image’s own metadata.
+
+Use `jpeg_markers::read_jfif_density` and `write_jfif_density` on existing
+images or `options.metadata.set_density(density)?` when encoding grayscale
+or YCbCr. `JfifDensity` stores nonzero horizontal and vertical values and a
+`DensityUnit` of `AspectRatio`, `DotsPerInch` or `DotsPerCentimeter`.
+Editing an existing JFIF marker preserves the thumbnail and version.
+Rotation keeps the density fields in their original order, as in jpegtran.
+Exif resolution fields are independent.
+
+To embed metadata while encoding JPEG DCT frames, use
+`options.metadata.add_marker(0xfe, b"sensor 2")?` for a comment and
+`options.metadata.add_icc_profile(&profile)?` for one ICC profile. Both
+encoding paths emit these segments in call order after any JFIF or Adobe
+marker. Profiles are split into numbered APP2 segments. The encoder copies
+the supplied bytes without applying the profile to the samples.
+Use `options.metadata.clear()` before reusing the options for another image
+that needs different metadata. For grayscale datasets, pass the options to
+`set_jpeg_dct_frames_with_options(frames, uid, &options)` for .51–.56
+or .50 with `color-jpeg`.
+
+For arithmetic lossless JPEG (.58), borrow a `jpeg_markers::Metadata` with
+`LosslessOptions::with_metadata(&markers)` and call `encode_gray`,
+`encode_pair`, `encode_rgb` or `encode_cmyk` on the returned encoder.
+For hierarchical JPEG (.59–.66), use
+`jpeg_extended::encode_hierarchical_planes_with_metadata` or
+`jpeg_extended::encode_hierarchical_ybr_with_metadata`. Pass the same
+arguments as the corresponding `_with_expansions` function followed by
+`&markers`. These writers emit the markers once before the DHP segment.
+
+With `jpeg-extended`, use `jpeg_extended::DctOptions::new(bits, quality)`
+for standalone processes .50–.56. Choose `DctMethod::Integer` (default),
+`Fast` or `Float` via `DctOptions::method`. Fast, Float, native YCbCr planes,
+custom component tables and scripted sequential scans use the coefficient
+writer. It optimizes unspecified Huffman tables and accepts
+up to 2^21 blocks including MCU padding. Set `quant_tables` to supply luma and chroma
+tables in natural order or leave it unset for quality scaling. For both `DctOptions` and `DctTransformOptions`, use
+`restart_interval` for a fixed MCU count or `restart_rows` for MCU rows.
+Each scan uses its own row width, capped at 65,535 MCUs per interval.
+Leave both zero to disable restarts. Huffman optimization is unavailable for arithmetic coding.
+Baseline requires 8-bit samples and quantizers in 1–255.
+Use `DctOptions::set_qualities(luma, chroma, baseline)` to set independent
+qualities. Pass `true` to clamp quantizers to 255. The corresponding
+`JpegBaselineOptions::set_qualities(luma, chroma)` always clamps.
+Both methods install explicit tables that take precedence over `quality`.
+Both option types accept `smoothing` from 0 (off) through 100. As in
+cjpeg, smoothing applies to full-resolution and 2×2 downsampled components.
+
+To assign up to four tables independently, set
+`DctOptions::component_quantization` to a `ComponentQuantization` with
+natural-order `tables` and a zero-based `slots` entry per encoded component.
+For example, `vec![2, 0, 1]` assigns Y to table 2, Cb to 0 and Cr to 1.
+Use `layout.scaled_for_qualities(&[70, 90], true)?` to scale table 0 at
+quality 70 and all subsequent tables at 90, clamping entries to 255.
+The method returns a new layout with unchanged slot assignments.
+Leave `quant_tables` unset. All three methods quantize each block once
+and preserve slot numbers. When encoding pixels, custom quantization,
+Huffman and arithmetic tables also work with omitted AC bands.
+Coefficient rewrites require complete schedules to preserve all coefficients.
+
+For sequential processes .50–.52, `DctOptions::scans` can group components
+into separate scans. Each component appears once with coefficients 0–63
+and zero approximation bits. Custom schedules preserve APP and COM markers.
+
+For spectral selection and full progression, set `DctOptions::scans` to
+a sequence of up to 3,584 `ScanSpec` values. Component indices start at zero.
+For example, send the grayscale DC term first, then two AC bands, then
+refine the low frequencies.
+
+```rust
+use dicos::{jpeg_extended::{DctOptions, ScanSpec}, transfer::JPEG_FULL_PROGRESSION, GrayImage};
+
+let mut options = DctOptions::new(12, 90);
+options.scans = Some(vec![
+    ScanSpec::dc(vec![0], 0, 0),
+    ScanSpec::ac(0, 1, 9, 0, 1),
+    ScanSpec::ac(0, 10, 63, 0, 0),
+    ScanSpec::ac(0, 1, 9, 1, 0),
+]);
+let bytes = options.encode_gray(&GrayImage::new(8, 8, 1024), JPEG_FULL_PROGRESSION)?;
+# Ok::<(), dicos::CodecError>(())
+```
+
+
+For standalone classic JPEG frames, `jpeg_markers::visit_markers` passes
+borrowed APP and COM payloads to a callback in file order, including
+between scans. `jpeg_markers::read_icc_profile` reassembles ICC APP2 chunks
+in sequence order and borrows single-chunk profiles. Use `write_marker`
+and `write_icc_profile` in the same module to add metadata.
+Use `replace_icc_profile(frame, Some(profile))` to replace existing chunks
+or `replace_icc_profile(frame, None)` to remove them. Both preserve compressed
+scans and other metadata. Changing a profile does not convert sample values.
+
 Use `ds.jpeg_icc_profile(index)?` to read a JPEG frame's APP2 profile in sequence
 order. A single segment borrows the frame bytes. Neither reader needs the
 `icc` feature. Checked JPEG file I/O rejects incomplete or duplicate segments
@@ -1126,6 +1522,10 @@ to select grid origins, precincts and progression order. Set entries in
 sizes in RGB order. Use `opts.default_coding()` to copy the frame settings.
 Set `opts.packet_headers` to `Jpeg2kPacketHeaders::Main` or
 `Jpeg2kPacketHeaders::TilePart` for packed headers. The default is inline.
+Set `opts.tile_parts` to `Jpeg2kTileParts::Position` to split through the
+precinct position in packet order. With PCRL this groups all packets at
+each position. With LRCP each packet gets its own part. The writer accepts
+up to 255 parts per tile.
 
 The JPEG 2000 RGB reader requires matching unsigned component grids. The standalone codec exposes unequal grids through `decode_planar`. The writer sets the pixel layout and transfer
 syntax. Callers supply the remaining study and instance metadata.
@@ -1547,13 +1947,27 @@ Both DEFLATE syntaxes use the Rust backend of `flate2` without optional features
   before writing. The reader uses the File Meta Information Group Length to
   locate the stream and applies the per-element limit to inflated values.
   Permissive `parse` also accepts the verified CRC and size footer in pydicom's
-  `image_dfl.dcm`. Checked `parse_dicos` rejects this nonstandard footer.
+  `image_dfl.dcm` and complete odd-length streams missing the final zero pad
+  (observed with DCMTK 3.7.1). Checked `parse_dicos` rejects both deviations.
+  Both readers require a complete final DEFLATE block.
 - [Deflated Image Frame Compression](https://dicom.nema.org/medical/dicom/current/output/chtml/part05/sect_A.4.13.html)
   uses `transfer::DEFLATED_IMAGE_FRAME` with one fragment per frame.
   The `deflate` registry codec writes 16-bit grayscale and reads 8 or 16 bits
   based on expanded size. Use `deflate::encode_frame(bytes, writer)` and
   `deflate::decode_frame(data, expected_bytes)` for other native layouts,
   including bit-packed masks. Exclude item padding from both byte counts.
+  To reuse a native buffer, call `deflate::decode_frame_into(data, &mut bytes)`.
+  For repeated frames, reuse `deflate::FrameEncoder::new(level)?` and
+  `deflate::FrameDecoder::default()`. The encoder's `encode_into` returns
+  the number of compressed bytes written before padding. On `WriteZero`,
+  retry with a larger buffer. Pass the compressed slice and an exact-sized
+  native buffer to `decode_into`. Each call resets codec state, even after errors.
+  To stream one frame, use `deflate::encode_frame_from(reader, level, writer)`
+  or `deflate::decode_frame_to(reader, expected_bytes, writer)`. Limit the
+  reader to one frame including any item padding on decode. Discard output
+  on error, since length and padding checks can fail after writing.
+  The buffer must fit the decoded frame exactly. Discard its contents on error
+  because the final stream and padding checks follow the pixel writes.
 
 For native one-bit images the API exposes one 0 or 1 per sample. The writer
 packs frames consecutively, padding only the complete Pixel Data element.
@@ -1634,7 +2048,8 @@ be a multiple of that size. Both use lossless quantization.
 For scalar quantization, `IrreversibleDependency` accepts fractional weights
 and `IrreversibleMatrix` accepts separate analysis and synthesis arrays.
 Rectangular matrices can reduce or expand the number of coded planes.
-The writer applies its collection size limit to both counts. The dataset
+Fixed transforms permit up to 16,384 components and 2²⁴ samples per collection
+for both counts. Automatic grouping keeps the 256-component limit. The dataset
 frame count always describes the reconstructed images.
 
 Use `options.part2_tile_transforms` to select transforms by zero-based tile
@@ -1763,7 +2178,7 @@ Add `dicos` to your `Cargo.toml`:
 dicos = "1.0"
 
 # Enable compression codecs as needed:
-# dicos = { version = "3.1", features = ["all-codecs"] }
+# dicos = { version = "4.0", features = ["all-codecs"] }
 ```
 
 ### Reading a DICOS File
@@ -2138,18 +2553,25 @@ Use `set_jpeg_baseline_rgb_frames` for RGB input.
 
 For restart markers or per-frame Huffman tables, create
 `JpegBaselineOptions::new(quality)`. Set `restart_interval` in minimum
-coded units and `optimize_huffman` to generate tables from the frame.
+coded units or `restart_rows` in MCU rows. Set `optimize_huffman` to
+generate tables from the frame.
 For YCbCr, `JpegBaselineOptions::sampling` selects `S444`, `S422` (default),
-`S420`, `S440` or `S411`. Direct RGB stays full-resolution.
+`S420`, `S440`, `S411`, `S441`, `S410` or `S24`. Direct RGB stays full-resolution.
 The defaults use no restart markers and standard tables. Pass the options
 by reference to `set_jpeg_baseline_frames_with_options`,
 `set_jpeg_baseline_rgb_frames_with_options` (after the color argument)
 or `set_jpeg_baseline_ybr_frames_with_options`.
 
+To include metadata, replace the `_with_options` suffix with `_with_metadata`
+and pass a reference to `jpeg_markers::Metadata` after the options.
+For example, `set_jpeg_baseline_frames_with_metadata(frames, &options, &metadata)`
+embeds the same markers in every grayscale frame. The dataset ICC Profile
+attribute is unchanged.
+
 For standalone images, `jpeg_extended::encode_pair` and `decode_pair`
 preserve two independent planes. Use `encode_cmyk` and `decode_cmyk` for
 four ink channels with zero meaning no ink. `CmykColor` selects CMYK
-or YCCK with 4:4:4, 4:2:2, 4:2:0, 4:4:0 or 4:1:1 sampling.
+or YCCK with 4:4:4, 4:2:2, 4:2:0, 4:4:0, 4:1:1 or 4:4:1 sampling.
 The DCT writers support processes .50–.56. For arithmetic lossless
 JPEG at 2–16 bits, use `LosslessOptions::encode_pair` or
 `LosslessOptions::encode_cmyk`.
@@ -2167,7 +2589,7 @@ interpretation and checks the JPEG precision against Bits Stored.
 For standalone JPEG streams, `jpeg_extended::encode_rgb` accepts an
 `RgbImage`, precision, quality and component encoding. Choose `Color::Rgb`
 for independent channels or `Color::Ycbcr444`, `Ycbcr422`, `Ycbcr420`,
-`Ycbcr440` or `Ycbcr411` for YCbCr. The standalone decoder uses JPEG
+`Ycbcr440`, `Ycbcr411`, `Ycbcr441`, `Ycbcr410` or `Ycbcr24` for YCbCr. The standalone decoder uses JPEG
 markers and component identifiers to return RGB at the stored precision.
 
 ```rust
@@ -2248,7 +2670,8 @@ in [T.81 H.1.2.1](https://www.w3.org/Graphics/JPEG/itu-t81.pdf).
 The encoder writes a half-resolution DCT image and a differential DCT
 frame. It restarts each MCU in the differential frame to code absolute DC
 coefficients. The decoder also accepts longer restart intervals and streams
-without restart markers. It reconstructs up to 32 levels, including an
+without restart markers. It reconstructs up to 255 levels within the scan
+and block limits described below, including an
 optional final predictive correction as described in
 [T.81 Annex J](https://www.w3.org/Graphics/JPEG/itu-t81.pdf).
 The correction is encoded losslessly, but the reconstructed image depends
@@ -2265,7 +2688,7 @@ predictive components and 1–4 progressive components.
 `jpeg_extended::encode_hierarchical_ybr` takes already sampled YCbCr planes
 for all eight hierarchical transfer syntaxes. Both encoders default to
 two levels. For a shared schedule, use `encode_hierarchical_planes_with_levels` or
-`encode_hierarchical_ybr_with_levels` with a final level count of 2–32.
+`encode_hierarchical_ybr_with_levels` with a final level count of 2–255.
 Each reduction rounds up. Additional levels at 1×1 refine the same grid.
 
 For explicit expansion on each axis, use
@@ -2280,7 +2703,7 @@ For independent component depths, pass a frame schedule to
 `encode_hierarchical_ybr_with_schedule`. Each frame lists zero-based plane
 indices in scan order. For example, `&[&[0], &[1, 2], &[0], &[0, 1, 2]]`
 encodes three levels for plane 0 and two each for planes 1 and 2.
-Each plane must appear 1–32 times. A frame can introduce planes or refine
+Each plane must appear 1–255 times. A frame can introduce planes or refine
 previously introduced planes. All planes in that frame must have the same
 number of levels remaining.
 For compatibility with JPEG XT 1.70, use the shared schedule. Its decoder
@@ -2288,7 +2711,8 @@ rejects frames that contain only a subset of the hierarchy's components.
 
 For DICOM color images, use
 `Dataset::set_legacy_jpeg_rgb_frames_with_color` for RGB or full-range
-YCbCr at 4:4:4, 4:2:2, 4:2:0, 4:4:0 or 4:1:1. The latter four use
+YCbCr at 4:4:4, 4:2:2, 4:2:0, 4:4:0, 4:1:1, 4:4:1, 4:1:0 or 2:4.
+Subsampled modes use
 `YBR_FULL_422` for encapsulated pixels. The JPEG frame header specifies
 the actual sampling factors. The encoder box-filters chroma and replicates
 the edge for incomplete groups. The RGB reader replicates samples after
@@ -2297,10 +2721,17 @@ native planes in header order before replication and color conversion.
 
 The decoder limits DCT blocks
 to 2²¹ per level and 2²³ overall, with at most 1,024 DCT scans.
+Full progression normally uses six scans per component per level. When
+that would exceed the budget, differential frames use three scans with
+DC refinement, allowing 255 grayscale levels.
 The JPEG XT tests compare 8- and 12-bit grayscale and RGB images in
 both directions, including sequential, spectral and successive
 approximation scans. On these test images the two decoders differed by
 at most two sample units at 8 bits and three at 12 bits.
+A separate grayscale test uses JPEG XT 1.70 to decode all eight processes
+at 4 and 255 levels with both 8-bit and 12-bit input. Predictive samples
+match exactly. The DCT comparison allows four sample units, or five for
+the 255-level 12-bit case.
 
 ### Hierarchical JPEG Lossless
 
@@ -2311,7 +2742,7 @@ Pass `transfer::JPEG_LOSSLESS_HIERARCHICAL` (Huffman) or
 The encoder writes a half-resolution predictive image followed by a
 full-resolution differential frame. Both levels belong to one DICOM frame.
 
-The decoder supports up to 32 predictive levels per component. It accepts explicit heights
+The decoder supports up to 255 predictive levels per component. It accepts explicit heights
 and DNL after the first scan of each frame.
 For already sampled data, `jpeg_extended::encode_hierarchical_lossless_ybr`
 accepts three native planes and preserves their samples without RGB conversion.
@@ -2462,14 +2893,112 @@ Use `ds.jpeg_xl_icc_profile(index)?` for the original embedded ICC bytes
 of a JPEG XL frame. The standalone decoder borrows the same bytes through
 `original_icc()`. Both return `None` when the codestream uses a predefined
 color encoding. The original profile can differ from `rendered_icc()`,
-which describes the decoder's output.
+which describes the decoder's output. Inspect `original_color_encoding()`
+for the original declaration. When the transfer function is unknown,
+`rendered_icc()` returns an empty vector and native samples remain available.
 
 For standalone JPEG XL files, `JpegXlDecoder::new(&bytes)?` exposes
 `bit_depth()` and `extra_channels()`. Use `planar_frame(index)?` to read
 the oriented grayscale, RGB or CMY planes followed by extra channels in
 declaration order. This keeps spot colors separate and preserves the black
 plane of a CMYK image. With `icc`, `rgba_frame` converts CMYK to sRGB using the embedded profile.
+Use `decoder.rgba_frame_with_icc(index, &target_profile)?` to convert the
+composited frame to an RGB or grayscale ICC profile while retaining alpha association.
+Use `decoder.rgba_region_with_icc(index, region, &target_profile)?` for a crop.
+Grayscale output repeats the converted value across the three RGB channels.
+CMYK converts directly unless spot colors need compositing in sRGB.
 Use `planar_frame` for the original separations.
+
+Use `orientation()`, `encoded_dimensions()`, `intrinsic_dimensions()` and
+`preview_dimensions()` to inspect geometry before orientation. For HDR,
+inspect `tone_mapping()`, `hdr_type()` and `rendered_cicp()`.
+With `jpeg-xl-reference`, `decode_jpeg_xl_preview(&bytes)?` returns an
+optional oriented RGBA preview without validating the main image.
+
+For random access with `jpeg-xl-reference`, build a
+`JpegXlFrameIndex::new(&bytes)?` and call `rgba_frame(index)?` in any order.
+Use `frame(index)?` for RGBA plus separate extra channels, including spot inks.
+Use `frame_with_selected_extra_channels(index, &[0, 2])?` to return only
+the listed extra planes alongside RGBA. Indices must be strictly increasing.
+An empty list keeps spot inks out of RGBA. Call `extra_channel_info(source)`
+to inspect an original channel descriptor before rendering. Switching
+output selections resets the decoder’s cached frame references.
+Use `rgba_frame_with_alpha` or `frame_with_alpha` to select straight or
+premultiplied RGB without changing the separate extra planes.
+
+Both indexed and progressive decoders expose `basic_info()` for encoded
+dimensions, orientation, preview size, source precision, extra channel count,
+alpha association, original profile usage and tone mapping. Progressive
+decoding returns `None` until the header arrives. Use `original_icc()` for
+embedded bytes and `rendered_icc()` for the output profile when available.
+The index borrows the input and scans visible frame headers without rendering
+pixels. A successful scan does not guarantee that every frame will decode.
+Use `duration_ticks`, `frame_name`, `file_offset` and `is_keyframe` to inspect
+each entry. The decoder can reuse saved references across seeks. Dependent
+frames and Modular corrections may still require decoding earlier layers.
+
+For incremental decoding with the same feature, use `JpegXlProgressiveDecoder`.
+Pass each available slice to `feed` and retain the unconsumed suffix. A call
+stops at a visible frame boundary or when the decoder needs more bytes.
+When `frame_complete()` is true, read `image()`, `frame_name()` and
+`frame_duration()` before feeding again. Call `feed(&[])` to drain buffered
+frames when no more input remains. Zero bytes consumed without a completed
+frame means more input is needed. Call `finish()` to detect a truncated image.
+Call `reset()` to discard the current stream and reuse the decoder with the
+same settings, including after a decode error.
+
+Between completed frames, `flush()` returns true when a partial rendering
+is available through `image()`. Some streams only yield complete frames.
+The decoder reuses one oriented RGBA float buffer. By default it skips
+embedded previews. Use `JpegXlProgressiveDecoder::with_preview()` to retain
+the embedded image separately through `preview()` until reset. Trailing
+container metadata remains unchecked. Use
+`JpegXlProgressiveDecoder::with_output(alpha, render_spot_colors)` to control
+alpha association and spot rendering for previews and completed frames.
+
+For animations that need Modular blend corrections, use
+`JpegXlProgressiveDecoder::with_modular_replay()`. It preserves the encoded
+alpha association and renders spot inks. To override those defaults, call
+`with_replay_output(alpha, render_spot_colors)`. Replay retains up to 512 MiB of input
+and reparses the accumulated bytes at each visible frame, which can be
+expensive for long animations. Corrections apply to recognized frames only.
+Previews and unsupported prefixes use jxl-rs output.
+
+Use `JpegXlProgressiveDecoder::with_extra_channels()` to read all extra
+planes in codestream order through `extra_channels()`. This includes
+alpha, depth and spot coverage. Spot inks remain separate from RGBA.
+The planes follow the same orientation and lifetime as `image()` and
+share its 512 MiB limit. This mode enables Modular replay and preserves
+encoded alpha association. To allocate output for a subset, use
+`JpegXlProgressiveDecoder::with_selected_extra_channels(&[0, 2])?`.
+Indices must be strictly increasing. Only selected planes count toward the
+output limit alongside RGBA. The decoder may still need other channels
+internally for blending. An empty selection returns RGBA without spot inks.
+
+In either extra-channel mode or Modular replay mode, use
+`extra_channel_info(index)` after the header to inspect a source channel
+by its original index, including unselected channels. Descriptors include
+the name, type, depth and sampling shift when the header parser recognizes
+the stream. Reset discards descriptors and keeps the output selection.
+
+On a mutable decoder, pass a nonempty `JpegXlRegion` in display coordinates
+to `planar_region(index, region)?` or `rgba_region(index, region)?`.
+CMYK and some sample corrections require rendering the full frame first.
+Use `region.destination_len(stride)?` to size a caller buffer without final
+row padding. `rgba_region_into` writes floating-point RGBA pixels and
+`extra_channel_region_into` writes a single extra plane in declaration
+order. Both preserve floating-point range and leave row padding untouched.
+Use `rgba8_region_into` or `rgba16_region_into` for integer RGBA and
+`extra_channel8_region_into` or `extra_channel16_region_into` for one
+integer extra channel. These methods render a float region first, then
+clip and round to the full integer range. NaNs become zero.
+For binary16, use `rgba_f16_region_into` or `extra_channel_f16_region_into`
+with `half::f16` samples. Values outside 0–1 are preserved within binary16
+precision. Strides count pixels for RGBA or samples for a single channel.
+Use `set_render_spot_colors(false)` to omit spot inks from RGB output.
+For straight or premultiplied output, pass a `JpegXlAlphaMode` to
+`rgba_frame_with_alpha` or `rgba_region_with_alpha`. By default, RGBA
+retains the alpha association declared by the image.
 
 For grayscale and RGB use `frame_count()` and `rgba_frame(index)?` to
 read displayed frames in any order, including animation. Each output is an
@@ -2512,17 +3041,346 @@ by 1, 2, 4 or 8 respectively, rounding up. For example, a 257 × 259
 canvas with `dim_shift = 2` takes a 65 × 65 plane. Supply the sampled
 values directly. The writer does not resample the input.
 
+For a still with an embedded ICC profile, call
+`encode_jpeg_xl_planar_with_icc(&planes, depth, &extras, profile)?`.
+Use one color plane for gray or three for RGB. For CMYK, pass three color
+planes and declare a fourth plane as a `Black` extra channel. Maximum
+sample values represent zero ink. Supply samples in the profile’s color
+space. The encoder embeds the profile without converting the samples.
+
+Use `JpegXlModularOptions` for stills, full-canvas animation frames or
+cropped layers. Its `encode`, `encode_animation` and `encode_layers` methods
+accept the same planar sample words. All frames share a color declaration,
+EXIF orientation (1–8), intrinsic display size and tone mapping.
+Specify dimensions and crop origins before orientation. Tone mapping
+uses binary16 fields and does not change the stored samples.
+
+Use `JpegXlModularOptions::encode_nearest` to repeat each supplied sample
+over a 1×, 2×, 4× or 8× cell, clipping the final cells at the canvas edges.
+Extra channels repeat over cells sized for their own sampling grids.
+Use `encode_animation_nearest` or `encode_layers_nearest` for sequences
+with the same frame and layer arguments as the resampled APIs below.
+Each frame may choose a different factor. The writer stores the required
+filters once in the image header, including those for coarser extra channels.
+With `jpeg-xl-encode`, `encode_jpeg_xl_with_upsampling` detects constant
+cells in full-size 8-, 10-, 12- or 16-bit artwork. It accepts gray, gray
+with alpha, RGB and RGBA. Gray and neutral RGB use the native Modular writer
+to avoid a backend panic. The color backend can add opaque alpha when
+representing a repeated region.
+
+For pre-downsampled input, use `encode_resampled` for stills,
+`encode_animation_resampled` for full frames or `encode_layers_resampled`
+for cropped updates. Each frame can use a factor of 1, 2, 4 or 8. Pass
+`(planes, info, factor)` for each full frame and
+`(layer, displayed_size, factor)` for each crop. Specify the canvas,
+crop sizes and origins in full-resolution pixels before clipping. Round
+each plane dimension up after division. A 13 × 11 crop at 4× takes
+4 × 3 color samples. Divide extra channel dimensions by the larger of
+the frame factor and `1 << dim_shift`. Previews keep their own grid.
+
+Set `color_encoding` to an `EnumColourEncoding` from `dicos::jpeg_xl_color`
+for gray or RGB data. The fields describe the input samples, including
+custom white points, RGB primaries and transfer functions. Gamma is stored
+as a reciprocal scaled by ten million. Use either `color_encoding` or
+`icc`. Leaving both unset selects sRGB or its grayscale equivalent.
+
+```rust
+use dicos::{img::Image, JpegXlBitDepth, JpegXlModularOptions};
+use dicos::jpeg_xl_color::{EnumColourEncoding, RenderingIntent, TransferFunction};
+
+let planes = [Image::new(640, 480, 100u32)];
+let thumbnail = [Image::new(80, 60, 100u32)];
+let color = EnumColourEncoding {
+    tf: TransferFunction::Hlg,
+    ..EnumColourEncoding::gray_srgb(RenderingIntent::Relative)
+};
+let mut tone = JpegXlModularOptions::default_tone_mapping();
+tone.intensity_target = 1000.;
+let options = JpegXlModularOptions {
+    color_encoding: Some(&color),
+    orientation: 6,
+    tone_mapping: Some(&tone),
+    preview: Some(&thumbnail),
+    ..Default::default()
+};
+let depth = JpegXlBitDepth::IntegerSample { bits_per_sample: 8 };
+let bytes = options.encode(&planes, depth, &[])?;
+# Ok::<(), dicos::CodecError>(())
+```
+
+Supply preview planes with the same channel order, depths and sampling
+as the main image. Each preview dimension can range from 1 to 5,440.
+The writer does not generate or resample the thumbnail. With
+`jpeg-xl-reference`, `decode_jpeg_xl_preview` reads the preview pixels.
+When preview and canvas group counts differ, the default decoder adapts
+the preview table in a private copy so jxl-oxide skips the right bytes.
+
 Use `JpegXlDecoder::new_checked` to reject known risky subsampling and
 mixed-blend layouts, including those in hidden frames. This conservative
 check can also reject constant planes that would have rendered correctly.
+Use `jpeg_xl_boxes` to inspect borrowed container payloads in file order.
+It checks box framing and leaves compressed payloads in their raw form.
+Raw codestreams yield no boxes. Use `with_jpeg_xl_boxes` to insert
+application metadata or `with_jpeg_xl_compressed_boxes` with the
+`jpeg-xl-compression` feature. Repeated application box types are allowed.
+With that feature, `item.decoded(limit)` returns the original box type and
+payload. It borrows plain bytes and expands a compressed box up to the
+smaller of the caller's byte limit and 512 MiB. The limit applies per box.
+
+Use `with_jpeg_xl_parts(&data, 65536)` to split the codestream into numbered
+`jxlp` boxes containing up to 64 KiB of image data each. Existing parts
+are subdivided in place. Use `with_jpeg_xl_codestream_box(&data)` to
+replace the parts with a single `jxlc` at the last part's position.
+Other boxes keep their bytes and relative order. Both functions wrap raw
+input in a Level 10 container and check framing and codestream magic
+without decoding pixels. Input and output are each limited to 512 MiB.
+
+Use `jpeg_xl_gain_map(&bytes)?` to borrow a version-zero HDR gain map
+(`jhgm`). Decode its independent image with
+`JpegXlDecoder::new(bundle.codestream)?`. Read the alternate rendition's
+color declaration and ICC profile with `alternate_color()` and
+`alternate_icc()`. To write these fields with the `jpeg-xl` feature alone,
+use `JpegXlGainMapBundle::encode_alternate_color` or
+`JpegXlGainMapBundle::encode_alternate_icc`. Borrow the returned bytes
+in `color_encoding` or `compressed_icc`, respectively.
+For a Brotli-wrapped box, call `item.decoded(limit)?`
+and pass the resulting `jhgm` payload to `JpegXlGainMapBundle::parse`.
+`with_jpeg_xl_gain_map` attaches a bundle without re-encoding the base.
+Ordinary frame decoding returns the base rendition. With `jpeg-xl-encode`,
+call `decode_jpeg_xl_gain_map(&bytes, 2.0)?` for two stops of headroom.
+This resamples the map bilinearly and returns straight linear RGBA in the
+application primaries selected by the metadata. SDR white is 1.0 and
+highlights can exceed it. For PQ and HLG stills, SDR white corresponds to 203 nits.
+The renderer accepts RGB and gray ICC profiles that resolve to JPEG XL
+color fields. It also recognizes sampled D65 PQ and HLG profiles generated
+by jxl-color for grayscale, sRGB, P3 and BT.2100 primaries by matching
+the entire profile. Device LUT profiles remain unsupported. Enable
+`jpeg-xl-compression` for Brotli-wrapped gain maps.
+
+With `jpeg-xl-encode`, use `JpegXlGainMapMetadata::from_floats` to build
+ISO 21496-1 metadata or `bundle.iso_metadata()?` to parse it. Pass an
+independently sized `JpegXlGainMap` to `JpegXlPerceptual::with_gain_map`.
+The map can be grayscale or RGB at 8, 10, 12 or 16 bits. Use
+`map.with_lossless(true)` to preserve the map samples exactly.
+
+Use `with_jpeg_xl_metadata` to add Exif and XML boxes to a standalone image.
+With `jpeg-xl-compression`, `with_jpeg_xl_compressed_metadata` writes the same
+payloads in Brotli-compressed boxes. Supply Exif starting at the TIFF header.
+Both forms are readable with `JpegXlDecoder::exif` and `JpegXlDecoder::xml`.
+
 With `jpeg-xl-encode`, `JpegXlPerceptual` adds standalone integer and
 floating-point input with optional alpha and a CMYK path with ICC.
+Use `with_coding_transform(JpegXlCodingTransform::YCbCr)?` to select YCbCr
+for lossy RGB input. The other choices are `Xyb` (the usual default) and
+`Rgb` (direct coding). Input channels keep their original order. Progressive
+DC requires XYB. CMYK and extended linear input require direct coding, which
+the encoder selects automatically unless you override it.
+
+Use `with_icc_profile(&profile)?` when the source samples already use
+an RGB or gray ICC profile. The encoder checks the header and channel layout
+and preserves the profile bytes. The caller is responsible for ICC tag
+validity. Gray input uses direct coding. RGB also supports explicit YCbCr.
+The profile conflicts with XYB, progressive DC, HLG, PQ, extended linear
+input and CMYK. Use `encode_cmyk` with its own profile for CMYK.
+For direct VarDCT gray frames, the decoder uses
+the first rendered color plane, matching libjxl, and retains separate alpha.
+
+For normalized gray with straight alpha, pass `Image<[f32; 2]>` to
+`encode_float` with precision 16 or 32. The file declares one gray channel
+and one 16-bit opacity channel. This path always uses VarDCT, even when
+lossy Modular is requested. The writer temporarily expands the samples
+to four lanes, subject to the same 512 MiB sample budget as RGBA.
+
+Use `encode_linear_float` for linear sRGB samples in −0.5 through 7.5.
+It uses direct RGB VarDCT, replicates gray and gray-alpha into RGB and RGBA, and accepts
+straight alpha in 0–1. It preserves quantized 16-bit alpha unless you set
+a positive `with_alpha_distance`. Colors behind zero opacity may change.
+HLG, PQ and lossy Modular settings are incompatible.
+The backend documents normalized inputs, so rerun `jxl_extended_float`
+when upgrading it.
+Use `with_distance` to replace quality with a Butteraugli distance from
+0.05 to 25. Lower values favor fidelity. Set `with_alpha_distance(0.)?`
+to preserve integer alpha exactly. Floating alpha is quantized to 16 bits.
+`with_speed` selects the compression effort and `with_orientation` declares
+the display transform while keeping the stored pixel grid unchanged.
+
+Use `with_exif` for a raw TIFF packet and `with_xmp` for XML. Each
+replaces the previous packet of that kind. The combined limit is 512 MiB.
+Enable `jpeg-xl-compression` and call `with_brotli_effort(4)?` to compress
+both packets. The default leaves them uncompressed. For JPEG reconstruction
+data, use `recompress_jpeg_to_jpeg_xl_with_effort(&jpeg, 4)?`. Both APIs
+accept 0 (fastest) through 11 (slowest). The recompressor checks exact
+recovery of the source JPEG at every effort setting.
+
+Use `with_tone_mapping` to specify peak luminance, black level and linear
+threshold. A later `with_hlg` or `with_pq` replaces the peak. The writer
+restores the full tone fields in the still header because jixel 0.5.16
+can drop fields other than the peak.
+
+`with_quality_metric(JpegXlQualityMetric::Cvvdp)` tunes perceptual
+decisions for ColorVideoVDP. The default is SSIMULACRA2. The two can
+produce identical output, especially at faster speeds. At
+`JpegXlSpeed::MediumSlow` and slower, `with_learned_rate(false)` uses
+a fixed rate model for VarDCT transform selection instead of collecting
+coefficient statistics from the image.
+
+`with_decoding_speed` selects a coding preference that can affect Modular
+channels such as alpha. It provides no timing guarantee.
+`with_fill_invisible(false)` disables smoothing under zero alpha.
+Perceptual color can still change. Use `with_grain` for VarDCT photon
+noise, measured grain, automatic grain or an explicit lookup table.
+Automatic grain requires `with_progressive_passes(1)?` and no progressive
+DC. Clean inputs may produce no grain.
+
+Use `with_threads` with a nonzero budget including the caller. The default
+is one thread. Native builds cap the budget at available parallelism and
+WebAssembly uses one thread. Set `with_speed` before overriding patch
+search with `with_patches` or filter fitting with `with_patch_epf`.
+At Slow or ExtraSlow effort, `with_splines`, `with_edge_splines` and
+`with_dots` enable experimental searches for lines, edges and isolated
+spots. The encoder decides which candidates to keep. For edge pairs use
+a single AC pass, no DC preview, no grain and a distance above one.
+
+For progressive VarDCT, `with_progressive_passes` selects one to four AC
+passes. A single pass disables progressive AC. Alternatively, pass
+nonincreasing shifts ending in zero to `with_progressive_shifts`, for
+example `&[3, 1, 0]`. Use `with_group_order(JpegXlGroupOrder::CenterFirst)`
+to prioritize the center within each pass. `with_progressive_dc(None)?`
+requests a low-frequency preview for eligible lossy gray or RGB images
+without alpha. Small images can lack enough levels for a separate preview.
+
+`with_lossy_modular(JpegXlLossyModular::Force)` requests lossy Modular
+coding where supported. The backend falls back to VarDCT for ineligible
+images. `Auto` compares both encodings at Slow speed or higher.
+In forced XYB Modular mode, `with_modular_vertical_first(true)` starts
+the Squeeze transform vertically. The default starts along the longer
+axis. The choice can change reconstructed pixels.
+Use `Off` (the default) for progressive DC previews.
+
+For a maximum error in integer sample values, use
+`encode_jpeg_xl_near_lossless(&image, bits, max_error)?` with gray,
+gray-alpha, RGB or RGBA input at 8, 10, 12 or 16 bits. Zero preserves
+every sample. The color bound also applies under transparent pixels.
+Alpha stays exact for every bound.
+
+For HDR gray or BT.2020 RGB input, use
+`JpegXlPerceptual::new(98)?.with_hlg(1000.)?` or `with_pq(4000.)?`.
+Supply already encoded samples. Alpha remains straight and linear.
+The peak in nits is rounded to binary16 and controls HLG system gamma.
+PQ code 1.0 represents 10,000 nits regardless of the peak. Choose a peak
+that covers the content. For independent XYB stills and Modular
+replay, the decoder converts directly to D65 gray or BT.2020 PQ, preserving
+highlights above the declared peak. CMYK excludes these HDR options.
 
 **Decoder limitation.** The Rust renderer (`malmal-jxl-render` 0.12.4)
 can interpolate incorrect values when a subsampled extra plane is only
-one sample wide or tall. This affects full-size presentation in
+one sample wide or tall. The decoder corrects integer and floating-point extra planes at
+2×, 4× and 8× subsampling in full-canvas Modular stills and independent animation frames
+with any of the eight orientations, replacement blending, full-resolution color
+and no patches or inter-frame dependencies. For full-canvas Modular animations
+the decoder also follows each extra channel’s reference slots through hidden
+and visible layers. Each frame can replace all channels or combine addition
+and multiplication independently per channel. In the latter case an alpha
+channel can also use itself for Over or MulAdd. Over combines both opacities
+and MulAdd retains the background opacity. This requires normal frames with unchanged sampling,
+full-resolution color, no patches or low-frequency dependencies and references
+saved after color conversion.
+
+Low-frequency frames supply coefficients to VarDCT decoding. Modular
+replay skips them without replacing the display canvas or saved references.
+A Modular frame may signal a previously initialized low-frequency level.
+
+For normal full-canvas or cropped Modular layers, the decoder
+can also reconstruct the entire canvas when alpha feeds color or another
+extra channel through Over or MulAdd. When a layer replaces an opacity
+plane across the full canvas, Over still reads the original opacity from
+reference slot zero. This also applies when an extra channel uses depth
+as its opacity selector. With no declared alpha, Over replaces
+the background color and MulAdd adds the foreground color to it.
+The decoder applies Gabor and edge-preserving
+restoration to the stored color grid before upsampling, including when
+color planes are one sample wide or tall. Both color and extra channels
+support 2×, 4× and 8× sampling. Sampling may vary between frames.
+Modular reference-only frames saved after color conversion must cover
+the canvas. Replay stores their converted color and extra planes directly
+in the selected slot for later blends, without displaying a frame.
+Replay applies all eight patch modes after restoration and before splines.
+Patch sources are Modular layers saved before color conversion, including
+reference-only frames. They retain their own dimensions and share the
+512 MiB budget with display canvases. The decoder reads each patch’s
+original background channels together, so replacing alpha does not alter
+the opacity used by another channel in that patch. At full color resolution
+it expands subsampled extra channels before applying patches. Otherwise,
+color and extra channels must use the same effective upsampling factor.
+Patch work is limited to 2²⁷ channel samples per layer, counting overlaps.
+
+Replay draws splines on the restored layer before frame upsampling.
+It samples each curve at unit distance and reconstructs color and width
+along the path. Each layer allows up to 2²² path samples and 2²⁷ pixel
+visits across the clipped stroke bounds. Larger workloads return an error.
+For grayscale and three-channel layers, replay synthesizes noise
+after upsampling and before color conversion and blending. The noise seed
+depends on the original visible and hidden layer counts. The noise grids
+and scratch plane use up to 512 MiB in addition to the reference canvases.
+Grayscale replay uses the first noise lane, matching native gray output
+from jxl-rs 0.8.0. The optional reference decoder’s RGBA output can
+instead return different values for red, green and blue on these images.
+For YCbCr layers the decoder reads the native component grids, including
+odd-sized and multigroup images. It expands JPEG chroma before restoration
+and converts to RGB after frame upsampling, before blending.
+For XYB, the decoder reconstructs the blue residual and applies the
+frame’s dequantization weights before restoration. It converts to the
+declared RGB or grayscale encoding before blending, using the image’s
+opsin matrix and tone mapping. For D65 grayscale with sRGB transfer,
+the decoder computes linear luminance before applying the transfer curve.
+This preserves contributions from saturated colors outside the RGB gamut.
+Modular replay supports grayscale HLG and
+embedded ICC profiles that jxl-color can express as an enumerated target.
+For other valid ICC profiles, replacement frames use linear RGB or gray
+and retain the original profile bytes. Color blending requires the original
+color space. Unknown transfer functions remain outside replay support.
+For D65 grayscale HLG or PQ, the standalone decoder also handles an independent
+single-frame VarDCT image by converting its raw XYB planes. The registry
+and dataset reader share this conversion for eligible integer stills.
+With `jpeg-xl-reference`, animations outside Modular replay use jxl-rs for
+enumerated D65 grayscale HLG or PQ and BT.2020 RGB PQ. The decoder checks
+the output profile before returning planar samples, retains a copy of
+the input (up to 512 MiB) and decodes from the beginning for each requested
+frame. Without this path, grayscale HLG animations outside Modular replay
+return an unsupported error and PQ uses the backend's gamut mapping,
+which can suppress highlights.
+The decoder interpolates relative to the layer origin before clipping.
+Outside a crop, each channel retains its selected background, even for
+replacement. Inside a crop, replacement can mix with other blend modes.
+It reads each channel’s background from its own reference slot, then
+applies color Over’s opacity to the selected alpha plane, even when that
+plane specifies full-canvas Replace. The current
+canvas and live reference planes share a 512 MiB limit. Full-canvas
+layers can mix replacement with other operations. The decoder adapts
+the frame headers for jxl-frame 0.13 and preserves the original reference
+slots separately. The compressed groups and caller's input stay unchanged.
+
+Outside these cases the issue affects full-size presentation in
 `planar_frame` and can affect alpha or spot colors in `rgba_frame`.
-The encoded files decode correctly with libjxl 0.13.0. For round trips
+For clamped multiplication, the main decoder follows
+[libjxl](https://github.com/libjxl/libjxl/blob/main/lib/jxl/alpha.cc#L77-L87)
+and clamps the foreground before multiplication. The optional jxl-rs 0.8.0
+decoder clamps the background in the floating-point depth test.
+Without an alpha channel, both Blend Above and Blend Below copy the patch
+color, even when a depth plane is present. The reference APIs also parse
+stills with the primary decoder because hidden frames can supply patches.
+They track Blend Below corrections and clamped multiplication through
+saved layers. Affected Modular
+planes are replayed together, including background alpha consumed by Over.
+This preserves source alpha association and handles integer sums above one,
+linear RGB, spot inks, non-XYB CMYK and XYB with RGB or grayscale profiles.
+For CMYK, the reference frame exposes CMY in the three color lanes and K
+as a separate extra plane. Replay uses the main decoder’s memory budget
+in addition to reference output buffers. If the animation cannot be parsed
+in full, the reference output is retained. For ICC-tagged XYB animations,
+reference replay uses the backend’s linear sRGB output space before blending.
+The primary decoder still honors representable embedded profiles.
+Unsupported blends can still differ outside 0–1. For round trips
 through this renderer, use a smaller shift or supply a full-resolution
 plane so each subsampled axis retains at least two samples.
 
@@ -2532,7 +3390,11 @@ data. Spot metadata uses binary16. With `jpeg-xl-encode`, use
 `encode_jpeg_xl_cmyk` for lossless standalone CMYK with a matching ICC
 profile and 8, 10, 12 or 16 bits per sample. Input zero means no ink.
 The planar reader returns the inverted values stored in the codestream,
-with black in the extra plane.
+with black in the extra plane. To reuse inverted samples directly, pass
+`JpegXlInkConvention::Inverted` as the final argument to
+`encode_jpeg_xl_cmyk_with_convention` or
+`JpegXlPerceptual::encode_cmyk_with_convention`. In this convention
+the maximum sample value means no ink.
 
 For lossless standalone animation, call `JpegXlAnimation::encode_gray`,
 `encode_gray_alpha`, `encode_rgb` or `encode_rgba` on a timing value.
@@ -2563,8 +3425,28 @@ Set `extra_blends: &[]` to apply the color operation to all extra channels,
 or supply one operation per entry in `extras`. For example, a grayscale
 layer with one alpha channel can use `blend: JpegXlBlend::Add` and
 `extra_blends: &[JpegXlBlend::Replace]` to add intensity while replacing
-opacity. `Over` and `MulAdd` select alpha by its zero-based position in
-`extras`.
+opacity. `Over` and `MulAdd` select a channel by its zero-based position in
+`extras` (0–10). Auxiliary planes such as depth can weight extra-channel
+blends even when color uses the no-alpha rules. With empty `extras`, use
+`alpha: 0` and `clamp: false`. Both fields are omitted from the stream.
+
+Use `JpegXlModularOptions::encode_layers_with_references` to emit
+`ReferenceOnly` headers for hidden layers at the origin that cover the canvas
+and replace every channel. The writer saves these after color conversion
+for use as blend backgrounds. Partial updates, offsets, blends and the last
+layer keep regular headers. Use `encode_layers_resampled_with_references`
+or `encode_layers_nearest_with_references` for per-layer upsampling.
+If jxl-rs 0.8.0 rejects a canvas-sized buffer because a hidden reference
+is larger, the standalone frame, range, RGBA and extra-channel functions
+(including strided output) use checked Modular replay when available.
+The frame index can also recover. If the backend scan fails, the index
+tracks reference dependencies from Modular headers and retains the most
+recent requested frame’s uncomposited planes. Switching to another frame
+replays its dependencies from the parsed stream. Progressive
+recovery requires `with_modular_replay` or `with_replay_output`. It retains
+a supplemental frame parser and returns completed frames only after
+switching to replay. Drain any buffered frames with empty input. The existing
+`encode_layers` method keeps its original output.
 
 Use `references: JpegXlReferences::default()` to read and update slot 1.
 All four slots start at zero. Set `source` to choose a background and
@@ -2573,21 +3455,86 @@ to retain the result for later layers. With `save_as: 0`, a displayed
 overlay leaves the saved canvases unchanged, while a hidden layer updates
 slot 0. The last layer is never saved.
 
-The Rust decoder can misread full-canvas layers from other encoders when
+The underlying jxl-frame 0.13 parser can misread full-canvas layers when
 color uses replacement and an extra channel uses another operation, or
-vice versa. For these layers the writer expresses replacement as addition
+vice versa. For compatibility with older readers the writer expresses replacement as addition
 to a zero-filled reference when possible. If all four slots have been
 written, the writer can clear a slot whose contents are no longer needed.
-It can also borrow a slot and restore its image by replaying the saved
-layer if its sources are unchanged. These hidden updates can increase
+It can also borrow a slot and restore its image by replaying saved layers
+whose external sources are unchanged. Across the animation, replay is
+limited to one additional pass by both layer count and full-resolution
+sample count. Only the first replayed layer
+can require a blank replacement source. If no slot can be borrowed, the
+writer can add to a known integer zero plane or multiply by a known
+integer or floating-point unit plane in a live slot. Each extra channel
+can choose its own operation and reference slot. RGB channels share one
+operation and one slot. The writer can clear unused planes while preserving
+live channels and their alpha dependencies, including subsampled extra
+channels. For floating-point input, the writer tracks a magnitude bound
+through saved layers and skips selective clearing when multiplying a
+potentially infinite value by zero could produce NaN. If a replacement
+contains negative zero, the writer can fill cleared planes with one and
+use multiplication to preserve the sign. When later frames need the
+cleared planes, the writer can restore the slot by replaying its saved
+layers. For supported Modular animations, the checked decoder corrects
+narrow-exponent zeros and subnormals before blending.
+Hidden updates can increase
 file size without changing display timing. When no slot can be reused
-safely, the writer preserves the original operations. In that case the
-Rust decoder can return incorrect pixels even without reporting an error.
+safely, the writer preserves the original operations. The decoder supports
+these directly for the Modular layouts above.
+
+For other mixed-blend animations, enable `jpeg-xl-reference` and call
+`decode_jpeg_xl_rgba(&bytes, index)` directly on the original file.
+Use `decode_jpeg_xl_frame(&bytes, index)` to return RGBA and all extra
+planes together. Spot colors stay separate in this output.
+Use `decode_jpeg_xl_frames(&bytes, 2..5)` for visible frames 2, 3 and 4.
+For the same frames with only extra planes 0 and 2, call
+`decode_jpeg_xl_frames_with_selected_extra_channels(&bytes, 2..5, &[0, 2])`.
+Indices must be strictly increasing. Passing `&[]` keeps RGBA alpha
+and omits separate planes without compositing spot inks.
+The reference decoder retains only requested outputs. Supplemental
+corrections replay each contributing layer once across the requested range.
+The range must be nonempty and fit within the animation and the 512 MiB
+combined output limit.
+To read a depth plane, alpha or another extra channel separately, call
+`decode_jpeg_xl_extra_channel(&bytes, index, channel)` with the zero-based
+extra-channel index in codestream order.
+Use `encode_jpeg_xl_strided` to encode interleaved gray, gray with alpha,
+RGB or RGBA rows without repacking. The stride counts individual samples,
+so an RGBA row of 100 pixels with eight padding samples has stride 408.
+
+For caller-owned buffers, use `decode_jpeg_xl_rgba_into` with a row stride
+in RGBA pixels or `decode_jpeg_xl_extra_channel_into` with a stride in
+`f32` samples. Both return the oriented dimensions and preserve padding.
+A decoding error may leave earlier frames in the output buffer.
+This uses the JPEG XL project's Rust decoder independently of
+`JpegXlDecoder`. The zero-based index counts visible frames. The result
+uses the decoder's default color profile and source alpha association.
+The call stops at the requested frame and does not validate later data.
 
 The tick rate is an exact fraction with numerator 1–2³⁰ and denominator
 1–1024. A loop count of zero repeats indefinitely. The encoder writes a
 Level 10 container and limits the encoded animation to 512 MiB.
 Use the dataset setters above for DICOM multi-frame images.
+
+For standalone files, `reconstruct_jpeg_from_jpeg_xl(&bytes)?` restores
+the original JPEG bytes from a JPEG XL container with reconstruction data.
+It accepts both a single codestream box and numbered parts. Ordinary JPEG XL
+images without reconstruction data return an error.
+
+With `jpeg-xl-encode`, `transcode_jpeg_to_jpeg_xl(&jpeg)?` transfers
+quantized coefficients from 8-bit grayscale or three-component DCT JPEG,
+including arithmetic sequential and progressive streams. It resolves a
+deferred height even for progressive images. The output omits JPEG
+reconstruction data. Arbitrary markers and trailing bytes may be lost.
+
+With `jpeg-xl-encode`, `recompress_jpeg_to_jpeg_xl(&jpeg)?` accepts
+8-bit grayscale and three-component sequential or progressive JPEGs.
+It uses the JPEG markers for color interpretation and verifies byte-for-byte
+recovery before returning. A standalone progressive JPEG retains its scans.
+Sequential images can defer the height to a Define Number of Lines (DNL)
+marker. Progressive images must have the final height in SOF2. A DNL
+marker that changes it would prevent byte-exact reconstruction.
 
 With `jpeg-xl-encode`, use `ds.recompress_jpeg_baseline()?` to transcode
 an existing JPEG Baseline dataset to JPEG XL JPEG Recompression. The
@@ -2739,6 +3686,8 @@ The base crate requires Rust 1.85.
 | `jpeg-extended` | JPEG Extended, progressive and arithmetic coding via pure Rust `oxiarc-jpeg` (Rust 1.85 or newer) |
 | `icc` | ICC color conversion via `rusty_icc` (Rust 1.87 or newer) |
 | `all-codecs` | Enable all of the above (Rust 1.88 or newer) |
+| `jpeg-xl-compression` | Brotli writing for Exif, XML and custom boxes, bounded box decoding via `JpegXlBox::decoded` |
+| `jpeg-xl-reference` | Independent RGBA and extra-channel decoding via pure Rust `jxl` (Rust 1.89 or newer) |
 | `cli` | Build the `dicosctl` binary (includes `all-codecs` + clap + serde_json) |
 | `jpeg-xl-encode` | Additional VarDCT and reversible JPEG encoders via pure Rust `jixel` (Rust 1.94 or newer) |
 

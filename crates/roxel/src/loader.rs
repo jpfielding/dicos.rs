@@ -3,10 +3,10 @@
 //! Loading a DICOS file or directory is CPU-heavy: parse + codec decode, threat
 //! sidecar merging, GPU packing ([`Volume::pack_for_gpu`](crate::volume::Volume::pack_for_gpu)),
 //! and center-of-mass computation. Running that on the render thread freezes the
-//! window. [`VolumeLoader`] moves the *entire* CPU pipeline onto a worker thread
+//! window. `VolumeLoader` moves the *entire* CPU pipeline onto a worker thread
 //! so the render thread only performs wgpu resource operations on the result.
 //!
-//! Each [`LoadedLayer`] arrives GPU-ready: it already carries the packed
+//! Each `LoadedLayer` arrives GPU-ready: it already carries the packed
 //! `RGBA16Unorm` buffer and the density-weighted center of mass, so installing
 //! it costs nothing beyond `queue.write_texture`.
 

@@ -182,7 +182,7 @@ fn configurable_depth_includes_coarse_and_final_frames() {
     for uid in SEQUENTIAL.into_iter().chain(PROGRESSIVE).chain(LOSSLESS) {
         let bits = if LOSSLESS.contains(&uid) { 16 } else { 12 };
         let input = planes(1, 23, 13, bits);
-        for levels in [2, 3, 5, 32] {
+        for levels in [2, 3, 5, 32, 33, 255] {
             let encoded =
                 encode_hierarchical_planes_with_levels(&input, bits, 100, uid, levels).unwrap();
             assert_depth(&encoded, levels, uid);
@@ -195,7 +195,7 @@ fn configurable_depth_includes_coarse_and_final_frames() {
                 );
             }
         }
-        for levels in [0, 1, 33, 255] {
+        for levels in [0, 1] {
             assert!(
                 encode_hierarchical_planes_with_levels(&input, bits, 100, uid, levels).is_err()
             );
@@ -228,33 +228,50 @@ fn jpeg_xt_reads_multilevel_streams() {
     };
     let dir = std::env::temp_dir().join(format!("dicos-depth-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
-    let input = planes(1, 65, 37, 8);
-    for uid in SEQUENTIAL.into_iter().chain(PROGRESSIVE).chain(LOSSLESS) {
-        let encoded = encode_hierarchical_planes_with_levels(&input, 8, 91, uid, 4).unwrap();
-        let expected = decode_hierarchical_planes(&encoded, 65, 37).unwrap();
-        fs::write(dir.join("frame.jpg"), encoded).unwrap();
-        let result = Command::new(&jpeg)
-            .current_dir(&dir)
-            .args(["-c", "frame.jpg", "out.pgm"])
-            .output()
-            .unwrap();
-        assert!(
-            result.status.success() && result.stderr.is_empty(),
-            "{uid} {result:?}"
-        );
-        let pnm = fs::read(dir.join("out.pgm")).unwrap();
-        fs::remove_file(dir.join("out.pgm")).unwrap();
-        let pixels = pnm.strip_prefix(b"P5\n65 37\n255\n").unwrap();
-        let limit = if LOSSLESS.contains(&uid) { 0 } else { 4 };
-        assert_eq!(pixels.len(), 65 * 37);
-        let delta = expected[0]
-            .data()
-            .iter()
-            .zip(pixels)
-            .map(|(a, b)| a.abs_diff(u16::from(*b)))
-            .max()
-            .unwrap();
-        assert!(delta <= limit, "{uid}: {delta}");
+    for (bits, levels) in [(8, 4), (8, 255), (12, 4), (12, 255)] {
+        let input = planes(1, 65, 37, bits);
+        let header = format!("P5\n65 37\n{}\n", (1 << bits) - 1);
+        let bytes = if bits == 8 { 1 } else { 2 };
+        for uid in SEQUENTIAL.into_iter().chain(PROGRESSIVE).chain(LOSSLESS) {
+            let encoded =
+                encode_hierarchical_planes_with_levels(&input, bits, 91, uid, levels).unwrap();
+            let expected = decode_hierarchical_planes(&encoded, 65, 37).unwrap();
+            fs::write(dir.join("frame.jpg"), encoded).unwrap();
+            let result = Command::new(&jpeg)
+                .current_dir(&dir)
+                .args(["-c", "frame.jpg", "out.pgm"])
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success() && result.stderr.is_empty(),
+                "{uid} bits={bits} levels={levels} {result:?}"
+            );
+            let pnm = fs::read(dir.join("out.pgm")).unwrap();
+            fs::remove_file(dir.join("out.pgm")).unwrap();
+            let pixels = pnm.strip_prefix(header.as_bytes()).unwrap();
+            // JPEG XT and the Rust IDCT round differently. All six DCT processes
+            // reach a five-code difference on the deep 12-bit fixture.
+            let limit = match (LOSSLESS.contains(&uid), bits, levels) {
+                (true, _, _) => 0,
+                (false, 12, 255) => 5,
+                _ => 4,
+            };
+            assert_eq!(pixels.len(), 65 * 37 * bytes);
+            let delta = expected[0]
+                .data()
+                .iter()
+                .zip(pixels.chunks_exact(bytes))
+                .map(|(a, b)| {
+                    a.abs_diff(if bits == 8 {
+                        u16::from(b[0])
+                    } else {
+                        u16::from_be_bytes([b[0], b[1]])
+                    })
+                })
+                .max()
+                .unwrap();
+            assert!(delta <= limit, "{uid} bits={bits} levels={levels}: {delta}");
+        }
     }
     fs::remove_dir_all(dir).unwrap();
 }
@@ -329,5 +346,31 @@ fn scheduled_frames_reject_missing_duplicate_and_incompatible_members() {
     assert!(encode(&[&[0, 1], &[1, 1]]).is_err());
     assert!(encode(&[&[0], &[0, 1]]).is_err());
     assert!(encode(&[&[0, 1], &[0]]).is_err());
-    assert!(encode(&[&[0, 1][..]; 33]).is_err());
+    assert!(encode(&[&[0, 1][..]; 256]).is_err());
+}
+
+#[test]
+fn same_grid_predictive_refinements_reach_maximum_depth() {
+    let input = planes(1, 3, 2, 8);
+    for uid in LOSSLESS {
+        let bytes = dicos::jpeg_extended::encode_hierarchical_planes_with_expansions(
+            &input, 8, 90, uid, &[0; 254], false,
+        )
+        .unwrap();
+        let output = decode_hierarchical_planes(&bytes, 3, 2).unwrap();
+        assert_eq!(output[0].data(), input[0].data());
+    }
+}
+
+#[test]
+fn full_progression_compacts_only_above_scan_limit() {
+    let input = planes(1, 3, 2, 8);
+    for &uid in &PROGRESSIVE[2..] {
+        for (levels, scans) in [(170, 1020), (171, 6 + 170 * 3)] {
+            let bytes = encode_hierarchical_planes_with_levels(&input, 8, 95, uid, levels).unwrap();
+            assert_eq!(bytes.windows(2).filter(|w| *w == [255, 218]).count(), scans);
+            assert_depth(&bytes, levels, uid);
+            decode_hierarchical_planes(&bytes, 3, 2).unwrap();
+        }
+    }
 }

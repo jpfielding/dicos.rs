@@ -316,7 +316,20 @@ impl Dataset {
                 #[cfg(any(feature = "jpegli", feature = "jpegls", feature = "jpeg-extended"))]
                 uid if syntax.is_jpeg_lossless() || syntax.is_jpeg_ls() => {
                     let samples = codec_registry::decode_frame(frame, w, h, uid)?;
-                    return layout.jpeg_image(samples, codec_registry::jpeg_precision(frame)?);
+                    let precision = codec_registry::jpeg_precision(frame)?;
+                    // DCMTK true lossless can compress the entire allocated word,
+                    // including unused upper bits. For a right-aligned signed
+                    // field the sign then belongs to Bits Stored.
+                    let sign_bits = if layout.signed
+                        && precision == layout.allocated
+                        && layout.high + 1 == layout.stored
+                        && syntax.uid() != transfer::JPEG_LS_NEAR_LOSSLESS
+                    {
+                        layout.stored
+                    } else {
+                        precision
+                    };
+                    return layout.jpeg_image(samples, sign_bits);
                 }
                 #[cfg(feature = "jpeg2k")]
                 transfer::JPEG_2000_LOSSLESS | transfer::JPEG_2000 => {

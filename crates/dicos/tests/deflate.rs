@@ -38,7 +38,8 @@ fn stored_block_and_padding() {
     assert_eq!(ds.rows(), Some(2));
     assert!(!ds.is_encapsulated());
     assert_eq!(ds.get_string(tag::IMPLEMENTATION_CLASS_UID), Some("1.2.3"));
-    for n in start..file.len() {
+    assert_eq!(parse(&file[..file.len() - 1]).unwrap().rows(), Some(2));
+    for n in start..file.len() - 1 {
         assert!(parse(&file[..n]).is_err(), "truncated at {n}");
     }
     *file.last_mut().unwrap() = 1;
@@ -217,6 +218,32 @@ fn padded_uid_selects_dataset_compression() {
 }
 
 #[test]
+fn checked_dataset_requires_odd_stream_padding() {
+    let mut ds = dataset();
+    ds.set_dicos_identity(dicos::DicosStorage::Ct, "2.25.123", "2.25.456")
+        .unwrap();
+    let mut file = Vec::new();
+    dicos::write_dicos(&mut file, &ds).unwrap();
+    let start = body_start(&file);
+    let mut bytes = Vec::new();
+    flate2::read::DeflateDecoder::new(&file[start..])
+        .read_to_end(&mut bytes)
+        .unwrap();
+    // A single final stored block adds five bytes to the even-length dataset.
+    let len = u16::try_from(bytes.len()).unwrap();
+    assert_eq!(len % 2, 0);
+    file.truncate(start);
+    file.push(1);
+    file.extend(len.to_le_bytes());
+    file.extend((!len).to_le_bytes());
+    file.extend(bytes);
+    parse(file.as_slice()).unwrap();
+    assert!(dicos::parse_dicos(file.as_slice()).is_err());
+    file.push(0);
+    dicos::parse_dicos(file.as_slice()).unwrap();
+}
+
+#[test]
 fn checked_dataset_rejects_legacy_gzip_footer() {
     let mut ds = dataset();
     ds.set_dicos_identity(dicos::DicosStorage::Ct, "2.25.123", "2.25.456")
@@ -246,7 +273,16 @@ fn checked_dataset_rejects_legacy_gzip_footer() {
 
 #[test]
 fn independent_frame_block_types_and_padding() {
-    use dicos::deflate::decode_frame;
+    fn decode_frame(stream: &[u8], len: usize) -> Result<Vec<u8>, dicos::CodecError> {
+        let result = dicos::deflate::decode_frame(stream, len);
+        let mut output = vec![0xa5; len];
+        let direct = dicos::deflate::decode_frame_into(stream, &mut output);
+        assert_eq!(direct.is_ok(), result.is_ok());
+        if let Ok(expected) = &result {
+            assert_eq!(&output, expected);
+        }
+        result
+    }
     // Reproduce with Python 3 (zlib 1.2.12). The last stream keeps the
     // dictionary across a sync flush, so the final block can refer back.
     // import zlib as z
@@ -289,7 +325,19 @@ fn independent_frame_block_types_and_padding() {
         padded.pop();
         *padded.last_mut().unwrap() = 1;
         assert!(decode_frame(&padded, expected.len()).is_err());
-        assert!(decode_frame(&stream.repeat(2), expected.len()).is_err());
+        let pair = stream.repeat(2);
+        assert!(decode_frame(&pair, expected.len()).is_err());
+        let mut decoder = dicos::deflate::FrameDecoder::default();
+        let mut source = pair.as_slice();
+        for remaining in [stream, &[]] {
+            let mut output = Vec::new();
+            let used = decoder
+                .decode_prefix(&mut source, expected.len() as u64, &mut output)
+                .unwrap();
+            assert_eq!(used, stream.len() as u64);
+            assert_eq!(output, expected);
+            assert_eq!(source, remaining);
+        }
     }
 }
 
@@ -301,16 +349,29 @@ fn zlib_decodes_rust_frame() {
 
     let mut encoded = Vec::new();
     dicos::deflate::encode_frame(&[0, 1, 2, 3, 4].repeat(1000), &mut encoded).unwrap();
+    let mut encoder = dicos::deflate::FrameEncoder::new(6).unwrap();
+    let mut buf = vec![0; 8192];
+    for count in [0, 1000, 17] {
+        let size = encoder
+            .encode_into(&[0, 1, 2, 3, 4].repeat(count), &mut buf)
+            .unwrap();
+        encoded.extend_from_slice(&buf[..size]);
+    }
     let mut child = Command::new("python3")
         .args([
             "-I",
             "-c",
             r#"
 import sys, zlib
-decoder = zlib.decompressobj(wbits=-15)
-pixels = decoder.decompress(sys.stdin.buffer.read())
-if not decoder.eof or decoder.unused_data or pixels != bytes(range(5)) * 1000:
-    sys.exit("expected exactly one complete raw DEFLATE frame")
+remaining = sys.stdin.buffer.read()
+for count in [1000, 0, 1000, 17]:
+    decoder = zlib.decompressobj(wbits=-15)
+    pixels = decoder.decompress(remaining)
+    if not decoder.eof or pixels != bytes(range(5)) * count:
+        sys.exit("expected an independent raw DEFLATE frame")
+    remaining = decoder.unused_data
+if remaining:
+    sys.exit("unexpected trailing bytes")
 "#,
         ])
         .stdin(Stdio::piped())
@@ -318,4 +379,58 @@ if not decoder.eof or decoder.unused_data or pixels != bytes(range(5)) * 1000:
         .unwrap();
     child.stdin.take().unwrap().write_all(&encoded).unwrap();
     assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn frame_compression_levels() {
+    use std::io::Write;
+
+    let pixels = b"repeated pixel pattern".repeat(512);
+    let mut default = Vec::new();
+    dicos::deflate::encode_frame(&pixels, &mut default).unwrap();
+    for level in 0..=9 {
+        let mut encoded = Vec::new();
+        dicos::deflate::encode_frame_with_level(&pixels, level, &mut encoded).unwrap();
+        let mut reference =
+            flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::new(level));
+        reference.write_all(&pixels).unwrap();
+        assert_eq!(encoded, reference.finish().unwrap(), "level {level}");
+        assert_eq!(
+            dicos::deflate::decode_frame(&encoded, pixels.len()).unwrap(),
+            pixels
+        );
+        if level == flate2::Compression::default().level() {
+            assert_eq!(encoded, default);
+        }
+    }
+}
+
+#[test]
+fn invalid_frame_level_leaves_writer_untouched() {
+    for level in [10, u32::MAX] {
+        let mut output = vec![42];
+        let error =
+            dicos::deflate::encode_frame_with_level(b"pixels", level, &mut output).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(output, [42]);
+    }
+}
+
+#[test]
+fn direct_frame_requires_exact_buffer() {
+    use dicos::deflate::{decode_frame_into, encode_frame_with_level};
+    for size in [0, 1, 131_073] {
+        let pixels: Vec<_> = (0..size).map(|i| i as u8).collect();
+        let mut encoded = Vec::new();
+        encode_frame_with_level(&pixels, 0, &mut encoded).unwrap();
+        let mut output = vec![0xa5; size + 2];
+        decode_frame_into(&encoded, &mut output[1..size + 1]).unwrap();
+        assert_eq!(&output[1..size + 1], pixels);
+        assert_eq!((output[0], output[size + 1]), (0xa5, 0xa5));
+        assert!(decode_frame_into(&encoded, &mut output[..size + 1]).is_err());
+        if size > 0 {
+            assert!(decode_frame_into(&encoded, &mut output[..size - 1]).is_err());
+        }
+    }
+    assert!(decode_frame_into(&[], &mut []).is_err());
 }

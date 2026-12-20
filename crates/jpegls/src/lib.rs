@@ -41,24 +41,38 @@ mod decode;
 mod encode;
 // Frozen 1.0.0 coder. Retains verbatim helpers (write_byte/write_u16be/...)
 // that the public path no longer calls; see legacy.rs. DO NOT MODIFY.
+mod join;
 #[allow(dead_code)]
 mod legacy;
 mod mapping;
-pub use mapping::{encode_mapping_tables, MappedImage, MappingTable};
+pub use join::{join_mapping_tables, split_mapping_tables};
+pub use mapping::{
+    encode_mapping_tables, encode_mapping_tables_with_metadata, MappedImage, MappingTable,
+};
 mod packing;
 mod predictor;
 mod run_mode;
 mod sampling;
 mod scan;
+mod spiff;
+mod spiff_write;
 pub use sampling::Plane;
+pub use spiff::{read_spiff, visit_spiff_entries, Spiff, SpiffEntry, SpiffHeader};
+pub use spiff_write::write_spiff;
 
 pub use decode::{
-    decode, decode_image, decode_image_with_options, decode_lossless,
+    decode, decode_image, decode_image_with_metadata, decode_image_with_options, decode_indices,
+    decode_indices_with_options, decode_into, decode_into_u8, decode_lossless,
     decode_lossless_image_with_options, decode_mapped_image, decode_mapped_image_with_options,
-    decode_mapping_tables, decode_sampled_image, decode_sampled_image_with_options,
-    decode_standalone, decode_with_options, DecodeImageOptions, DecodedImage, SampledImage,
+    decode_mapping_tables, decode_region_into, decode_region_into_u8, decode_sampled_image,
+    decode_sampled_image_with_options, decode_standalone, decode_with_options, read_header,
+    read_stream_info, visit_mapping_tables, visit_metadata, DecodeImageOptions, DecodedImage,
+    ImageHeader, IndexedImage, Region, SampledImage, ScanInfo, StreamFormat, StreamInfo,
 };
-pub use encode::{encode, encode_image, encode_sampled_image, encode_with_options};
+pub use encode::{
+    encode, encode_from, encode_from_u8, encode_image, encode_sampled_image, encode_with_options,
+    PlanarEncoder,
+};
 pub use error::CodecError;
 
 /// DICOM Transfer Syntax UID for JPEG-LS Lossless.
@@ -175,6 +189,15 @@ pub struct ScanExtensions {
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct EncodeOptions {
+    metadata: Vec<u8>,
+    scan_metadata: Vec<Vec<u8>>,
+    spiff: Option<(SpiffHeader, Vec<u8>)>,
+    /// Insert a fill byte before EOI when needed for an even codestream length.
+    pub even_destination_size: bool,
+    /// Write the encoder name and crate version as a COM segment after SOI.
+    pub include_version: bool,
+    /// Emit explicit preset parameters above 12 bits for Java Advanced Imaging.
+    pub jai_presets: bool,
     /// Unique wire identifiers in frame order. Empty assigns 1 through N.
     /// Scan component indices and mapping table positions remain zero-based.
     pub component_ids: Vec<u8>,
@@ -240,12 +263,23 @@ pub struct EncodeOptions {
     /// Embedded IDs may be redefined between scans. Within one scan, all
     /// components selecting an ID must agree on its definition.
     pub mapping_tables: Vec<Option<MappingTable>>,
+    /// Write each embedded definition immediately before the first scan
+    /// that selects it. By default initial definitions precede all scans.
+    /// Unselected extra tables stay in the header, external IDs stay external.
+    pub mapping_tables_at_scan: bool,
     /// Emit selectors only, for tables supplied separately (T.87 C.3).
     pub external_mapping_tables: bool,
     /// Supply only these IDs externally and embed the remaining definitions.
     /// Leave empty when using `external_mapping_tables` for all IDs. Each
     /// listed ID must be selected and have one definition across all scans.
     pub external_mapping_table_ids: Vec<u8>,
+    /// External selector IDs in frame order when table bytes are unavailable.
+    /// Leave empty or use zero for components without an external override.
+    /// Callers must ensure external tables cover the reconstructed indices.
+    pub external_mapping_selectors: Vec<u8>,
+    /// Additional embedded tables that no component selects. Their IDs must
+    /// be distinct from every selected ID, including external selectors.
+    pub extra_mapping_tables: Vec<MappingTable>,
     /// Optional APP8 extension. Disabled by default.
     pub color_transform: ColorTransform,
     /// JPEG-LS Part 2 Annex F component transform, applied before entropy coding.
@@ -253,6 +287,141 @@ pub struct EncodeOptions {
 }
 
 impl EncodeOptions {
+    /// Estimate output bytes for a full-resolution frame before encoding.
+    ///
+    /// Uses the CharLS allowance of 6.25% plus at least 1024 header bytes and 34 SPIFF
+    /// bytes. Automatic precision assumes 16 bits. Adds configured metadata,
+    /// SPIFF bytes and embedded table definitions, including continuation markers.
+    /// This is a reservation hint, not a bound. Use a growable writer.
+    pub fn estimated_destination_size(
+        &self,
+        width: u32,
+        height: u32,
+        components: u8,
+    ) -> Result<usize, CodecError> {
+        let area = image_area(width as usize, height as usize)?;
+        let precision = self.precision.unwrap_or(16);
+        if components == 0 || !(2..=16).contains(&precision) {
+            return Err(CodecError::InvalidData(
+                "invalid JPEG-LS component count or precision".into(),
+            ));
+        }
+        let overflow =
+            || CodecError::Unsupported("JPEG-LS destination exceeds addressable memory".into());
+        let raw = area
+            .checked_mul(usize::from(components) * usize::from(precision.div_ceil(8)))
+            .ok_or_else(overflow)?;
+        // SOI + EOI + fixed SOF fields, then three SOF bytes and up to
+        // one ten-byte single-component SOS per plane.
+        let headers = 1024.max(14 + 13 * usize::from(components));
+        let mut size = raw
+            .checked_add(raw / 16 + headers + 34)
+            .and_then(|n| n.checked_add(self.metadata.len()))
+            .and_then(|n| n.checked_add(self.spiff.as_ref().map_or(0, |(_, bytes)| bytes.len())))
+            .ok_or_else(overflow)?;
+        for markers in &self.scan_metadata {
+            size = size.checked_add(markers.len()).ok_or_else(overflow)?;
+        }
+        let mut active = [const { None }; 256];
+        let mut count = |table: &MappingTable| -> Result<(), CodecError> {
+            let slot = &mut active[usize::from(table.id())];
+            if slot.as_ref() != Some(table) {
+                size = size.checked_add(table.encoded_len()).ok_or_else(overflow)?;
+                *slot = Some(table.clone());
+            }
+            Ok(())
+        };
+        for table in &self.extra_mapping_tables {
+            count(table)?;
+        }
+        if !self.external_mapping_tables {
+            let mut select = |component: usize| -> Result<(), CodecError> {
+                if let Some(Some(table)) = self.mapping_tables.get(component) {
+                    if !self.external_mapping_table_ids.contains(&table.id()) {
+                        count(table)?;
+                    }
+                }
+                Ok(())
+            };
+            if self.scans.is_empty() {
+                for component in 0..self.mapping_tables.len() {
+                    select(component)?;
+                }
+            } else {
+                for scan in &self.scans {
+                    for &component in &scan.components {
+                        select(component)?;
+                    }
+                }
+            }
+        }
+        if size > isize::MAX as usize {
+            return Err(overflow());
+        }
+        Ok(size)
+    }
+
+    /// Write a SPIFF 2.0 directory before each encoded image. Entry bytes are
+    /// copied immediately. An invalid directory leaves the previous one intact.
+    /// The image dimensions, component count and encoded precision must match
+    /// the header. Even-length padding counts the entire SPIFF file.
+    pub fn set_spiff(
+        &mut self,
+        header: SpiffHeader,
+        entries: &[SpiffEntry<'_>],
+    ) -> Result<(), CodecError> {
+        header.validate(
+            header.width,
+            header.height,
+            header.bits_per_sample,
+            usize::from(header.component_count),
+        )?;
+        let mut prefix = Vec::new();
+        spiff_write::write_prefix(&header, entries, &mut prefix)?;
+        self.spiff = Some((header, prefix));
+        Ok(())
+    }
+
+    /// Return to bare JPEG-LS output, keeping image metadata unchanged.
+    pub fn clear_spiff(&mut self) {
+        self.spiff = None;
+    }
+
+    /// Append a COM or APP segment to the frame header. The payload is copied
+    /// immediately. Segments precede the optional version comment and count
+    /// towards even destination size. Use the color transform and SPIFF APIs
+    /// for reserved APP8 headers.
+    pub fn add_metadata(&mut self, segment: MetadataSegment<'_>) -> Result<(), CodecError> {
+        segment.append_to(&mut self.metadata)
+    }
+
+    /// Copy an APP or COM marker before a zero-based scan in transmission
+    /// order. The encoder checks the final scan count before writing SOI.
+    pub fn add_scan_metadata(
+        &mut self,
+        index: usize,
+        segment: MetadataSegment<'_>,
+    ) -> Result<(), CodecError> {
+        if index >= 255 {
+            return Err(CodecError::InvalidData(
+                "JPEG-LS scan index exceeds component limit".into(),
+            ));
+        }
+        let (header, bytes) = segment.encoder_parts()?;
+        if self.scan_metadata.len() <= index {
+            self.scan_metadata.resize_with(index + 1, Vec::new);
+        }
+        self.scan_metadata[index].extend_from_slice(&header);
+        self.scan_metadata[index].extend_from_slice(bytes);
+        Ok(())
+    }
+
+    /// Remove frame and scan metadata, preserving SPIFF and version settings.
+    pub fn clear_metadata(&mut self) {
+        self.metadata.clear();
+        self.scan_metadata.clear();
+    }
+
     /// Whether encoding requires a Part 2 (SOF57) frame.
     pub fn uses_extensions(&self) -> bool {
         self.arithmetic
@@ -359,4 +528,85 @@ fn image_area(width: usize, height: usize) -> Result<usize, CodecError> {
         ));
     }
     Ok(area)
+}
+
+/// Borrowed JPEG-LS marker payload, excluding marker code and length.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MetadataSegment<'a> {
+    /// COM bytes, with no assumed encoding or terminator.
+    Comment(&'a [u8]),
+    /// APP0 through APP15. APP8 "mrfx" controls color decoding.
+    Application(u8, &'a [u8]),
+}
+
+/// Insert metadata after SOI without recompressing the image. Existing markers
+/// are retained. For SPIFF, insert after the embedded SOI so the directory
+/// stays intact. Only the SOI, SPIFF framing and new segments are validated.
+/// Avoid duplicating transform markers already emitted by the encoder.
+pub fn write_with_metadata(
+    encoded: &[u8],
+    segments: &[MetadataSegment<'_>],
+    out: &mut dyn std::io::Write,
+) -> Result<(), CodecError> {
+    if !encoded.starts_with(&[0xff, 0xd8]) {
+        return Err(CodecError::InvalidData("missing JPEG-LS SOI".into()));
+    }
+    let offset = spiff::inspect(encoded)?.map_or(0, |(_, image)| encoded.len() - image.len());
+    let (prefix, body) = encoded.split_at(offset + 2);
+    // Reject invalid metadata before writing any of the frame.
+    for &segment in segments {
+        segment.parts()?;
+    }
+    out.write_all(prefix)?;
+    for &segment in segments {
+        let (header, bytes) = segment.parts()?;
+        out.write_all(&header)?;
+        out.write_all(bytes)?;
+    }
+    out.write_all(body)?;
+    Ok(())
+}
+
+impl<'a> MetadataSegment<'a> {
+    fn append_to(self, output: &mut Vec<u8>) -> Result<(), CodecError> {
+        let (header, bytes) = self.encoder_parts()?;
+        output.extend_from_slice(&header);
+        output.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    fn encoder_parts(self) -> Result<([u8; 4], &'a [u8]), CodecError> {
+        if let MetadataSegment::Application(8, data) = self {
+            if data.starts_with(b"mrfx") || data.starts_with(b"SPIFF\0") {
+                return Err(CodecError::InvalidData(
+                    "reserved JPEG-LS APP8 header".into(),
+                ));
+            }
+        }
+        self.parts()
+    }
+
+    fn parts(self) -> Result<([u8; 4], &'a [u8]), CodecError> {
+        let (code, bytes) = match self {
+            MetadataSegment::Comment(bytes) => (0xfe, bytes),
+            MetadataSegment::Application(id @ 0..=15, bytes) => (0xe0 + id, bytes),
+            MetadataSegment::Application(id, _) => {
+                return Err(CodecError::InvalidParameter {
+                    name: "application id",
+                    value: id.into(),
+                    allowed: "0..=15",
+                })
+            }
+        };
+        let length = u16::try_from(bytes.len())
+            .ok()
+            .and_then(|n| n.checked_add(2))
+            .ok_or(CodecError::InvalidParameter {
+                name: "metadata length",
+                value: bytes.len() as i64,
+                allowed: "0..=65533",
+            })?;
+        let [hi, lo] = length.to_be_bytes();
+        Ok(([0xff, code, hi, lo], bytes))
+    }
 }

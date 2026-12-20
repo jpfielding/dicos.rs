@@ -197,6 +197,49 @@ impl Dataset {
     pub fn rgb_frame(&self, index: usize) -> Result<RgbImage, DicosError> {
         self.rgb_frame_reduced(index, 0)
     }
+
+    /// Recover one zero-based RGB frame affected by the legacy DCMTK
+    /// multiframe color-by-plane encoder bug (`dcmdjpeg +wp`).
+    /// Use only for known affected files. Applying this to ordinary JPEG
+    /// frames mixes unrelated channels and frames.
+    pub fn rgb_frame_dcmtk_planar(&self, index: usize) -> Result<RgbImage, DicosError> {
+        let syntax = self.transfer_syntax();
+        let frames = self.number_of_frames() as usize;
+        if frames < 2
+            || index >= frames
+            || self.get_u16(tag::SAMPLES_PER_PIXEL) != Some(3)
+            || !(syntax.is_jpeg_dct()
+                || matches!(
+                    syntax.uid(),
+                    transfer::JPEG_LOSSLESS | transfer::JPEG_LOSSLESS_FIRST_ORDER
+                ))
+        {
+            return Err(invalid("expected a multiframe color JPEG frame in range"));
+        }
+        // DCMTK treated the entire sequence as three planes. Each recovered
+        // frame needs three consecutive planes in that channel-major order.
+        let first = index as u64 * 3;
+        let count = frames as u64;
+        let mut image = self.rgb_frame((first % count) as usize)?;
+        for pixel in image.data_mut() {
+            let original = *pixel;
+            pixel[0] = original[(first / count) as usize];
+            // With two frames the third plane comes from the first source too.
+            if frames == 2 {
+                pixel[2] = original[((first + 2) / count) as usize];
+            }
+        }
+        for channel in 1..frames.min(3) {
+            let plane = first + channel as u64;
+            let source = self.rgb_frame((plane % count) as usize)?;
+            let component = (plane / count) as usize;
+            for (pixel, input) in image.data_mut().iter_mut().zip(source.data()) {
+                pixel[channel] = input[component];
+            }
+        }
+        Ok(image)
+    }
+
     /// Decode RGB with the reduction semantics of [`Self::gray_frame_reduced`].
     /// Palette images use exact [`Self::palette_indices_reduced`] samples before lookup.
     pub fn rgb_frame_reduced(&self, index: usize, reduce: u8) -> Result<RgbImage, DicosError> {
@@ -459,7 +502,18 @@ impl Dataset {
         &self,
         index: usize,
     ) -> Result<crate::JpegLosslessFrame, DicosError> {
-        self.jpeg_lossless_native(index, None)
+        self.jpeg_lossless_frame_with_options(index, &Default::default())
+    }
+
+    /// Decode native Process 14 planes with explicit legacy producer settings.
+    /// Header checks, including SV1 predictor validation, still apply.
+    #[cfg(feature = "jpegli")]
+    pub fn jpeg_lossless_frame_with_options(
+        &self,
+        index: usize,
+        options: &crate::JpegLosslessDecodeOptions,
+    ) -> Result<crate::JpegLosslessFrame, DicosError> {
+        self.jpeg_lossless_native(index, None, options)
     }
 
     /// Recover an abbreviated Process 14 frame with matching external DC
@@ -471,7 +525,7 @@ impl Dataset {
         index: usize,
         tables: &crate::JpegLosslessHuffmanTables,
     ) -> Result<crate::JpegLosslessFrame, DicosError> {
-        self.jpeg_lossless_native(index, Some(tables))
+        self.jpeg_lossless_native(index, Some(tables), &Default::default())
     }
 
     #[cfg(feature = "jpegli")]
@@ -479,7 +533,45 @@ impl Dataset {
         &self,
         index: usize,
         tables: Option<&crate::JpegLosslessHuffmanTables>,
+        options: &crate::JpegLosslessDecodeOptions,
     ) -> Result<crate::JpegLosslessFrame, DicosError> {
+        let (data, w, h, channels, bits) = self.jpeg_lossless_input(index)?;
+        let syntax = self.transfer_syntax();
+        crate::jpeg_header::check(data, syntax.uid(), w, h, channels, bits, tables.is_some())
+            .ok_or_else(|| invalid("invalid JPEG Lossless header or dataset mismatch"))?;
+        match tables {
+            Some(tables) => tables.clone().decode_image(data, w.into(), h.into()),
+            None => options.decode_image(data, w.into(), h.into()),
+        }
+        .map_err(backend("JPEG Lossless"))
+    }
+
+    /// Recover native sample planes up to the end of an incomplete Process 14
+    /// frame. Inspect the validity masks before use. Missing samples are zero.
+    /// Recovery can resume at the next expected restart marker. It never
+    /// borrows entropy data from the next frame.
+    #[cfg(feature = "jpegli")]
+    pub fn jpeg_lossless_preview(
+        &self,
+        index: usize,
+    ) -> Result<crate::JpegLosslessPreview, DicosError> {
+        let (data, w, h, channels, bits) = self.jpeg_lossless_input(index)?;
+        let preview = jpegli::DecodeOptions::default()
+            .decode_preview(data, w.into(), h.into())
+            .map_err(backend("JPEG Lossless"))?;
+        let image = &preview.image;
+        if image.planes.len() != usize::from(channels)
+            || u16::from(image.precision) != bits
+            || (self.transfer_syntax().uid() == transfer::JPEG_LOSSLESS_FIRST_ORDER
+                && image.scans.iter().any(|s| s.predictor != 1))
+        {
+            return Err(invalid("JPEG Lossless preview disagrees with dataset"));
+        }
+        Ok(preview)
+    }
+
+    #[cfg(feature = "jpegli")]
+    fn jpeg_lossless_input(&self, index: usize) -> Result<(&[u8], u16, u16, u16, u16), DicosError> {
         let syntax = self.transfer_syntax();
         if !matches!(
             syntax.uid(),
@@ -502,13 +594,7 @@ impl Dataset {
             .pixel_data()
             .and_then(|p| p.encapsulated_frame(index))
             .ok_or_else(|| invalid("missing JPEG Lossless frame"))?;
-        crate::jpeg_header::check(data, syntax.uid(), w, h, channels, bits, tables.is_some())
-            .ok_or_else(|| invalid("invalid JPEG Lossless header or dataset mismatch"))?;
-        match tables {
-            Some(tables) => tables.clone().decode_image(data, w.into(), h.into()),
-            None => jpegli::decode_image(data, w.into(), h.into()),
-        }
-        .map_err(backend("JPEG Lossless"))
+        Ok((data, w, h, channels, bits))
     }
 
     /// Store native red, green and blue planes without resampling. Width and
@@ -516,6 +602,18 @@ impl Dataset {
     /// identifier, sampling factors and row-major samples.
     #[cfg(feature = "jpegli")]
     pub fn set_jpeg_lossless_rgb_planes(
+        &mut self,
+        frames: &[[crate::JpegLosslessComponent; 3]],
+        width: u16,
+        height: u16,
+        opts: &jpegli::EncodeOptions,
+    ) -> Result<(), DicosError> {
+        check_lossless_marker(opts.color_marker, false)?;
+        self.encode_lossless_planes(frames, width, height, opts)
+    }
+
+    #[cfg(feature = "jpegli")]
+    fn encode_lossless_planes(
         &mut self,
         frames: &[[crate::JpegLosslessComponent; 3]],
         width: u16,
@@ -559,7 +657,8 @@ impl Dataset {
         height: u16,
         opts: &jpegli::EncodeOptions,
     ) -> Result<(), DicosError> {
-        self.set_jpeg_lossless_rgb_planes(frames, width, height, opts)?;
+        check_lossless_marker(opts.color_marker, true)?;
+        self.encode_lossless_planes(frames, width, height, opts)?;
         self.put_string(tag::PHOTOMETRIC_INTERPRETATION, Vr::CS, "YBR_FULL");
         Ok(())
     }
@@ -571,6 +670,7 @@ impl Dataset {
         frames: &[RgbImage],
         opts: &jpegli::EncodeOptions,
     ) -> Result<(), DicosError> {
+        check_lossless_marker(opts.color_marker, false)?;
         self.encode_lossless_rgb(frames, crate::gray::lossless_uid(opts), opts)
     }
 
@@ -581,7 +681,8 @@ impl Dataset {
         frames: &[crate::YbrImage],
         opts: &jpegli::EncodeOptions,
     ) -> Result<(), DicosError> {
-        self.set_jpeg_lossless_rgb_frames(frames, opts)?;
+        check_lossless_marker(opts.color_marker, true)?;
+        self.encode_lossless_rgb(frames, crate::gray::lossless_uid(opts), opts)?;
         self.put_string(tag::PHOTOMETRIC_INTERPRETATION, Vr::CS, "YBR_FULL");
         Ok(())
     }
@@ -780,7 +881,25 @@ impl Dataset {
         color: crate::JpegBaselineColor,
         options: &crate::JpegBaselineOptions,
     ) -> Result<(), DicosError> {
-        self.encode_baseline_color(frames, options, oxiarc_jpeg::InputColor::Rgb, color)
+        self.set_jpeg_baseline_rgb_frames_with_metadata(frames, color, options, &Default::default())
+    }
+
+    /// Encode RGB frames with application markers and comments in each image.
+    #[cfg(feature = "color-jpeg")]
+    pub fn set_jpeg_baseline_rgb_frames_with_metadata(
+        &mut self,
+        frames: &[RgbImage],
+        color: crate::JpegBaselineColor,
+        options: &crate::JpegBaselineOptions,
+        metadata: &crate::jpeg_markers::Metadata,
+    ) -> Result<(), DicosError> {
+        self.encode_baseline_color(
+            frames,
+            options,
+            metadata,
+            oxiarc_jpeg::InputColor::Rgb,
+            color,
+        )
     }
 
     /// Encode full-range 8-bit Y, Cb, Cr triplets directly as JPEG Baseline
@@ -805,9 +924,21 @@ impl Dataset {
         frames: &[crate::YbrImage],
         options: &crate::JpegBaselineOptions,
     ) -> Result<(), DicosError> {
+        self.set_jpeg_baseline_ybr_frames_with_metadata(frames, options, &Default::default())
+    }
+
+    /// Encode YBR frames with application markers and comments in each image.
+    #[cfg(feature = "color-jpeg")]
+    pub fn set_jpeg_baseline_ybr_frames_with_metadata(
+        &mut self,
+        frames: &[crate::YbrImage],
+        options: &crate::JpegBaselineOptions,
+        metadata: &crate::jpeg_markers::Metadata,
+    ) -> Result<(), DicosError> {
         self.encode_baseline_color(
             frames,
             options,
+            metadata,
             oxiarc_jpeg::InputColor::Ycbcr,
             crate::JpegBaselineColor::YbrFull422,
         )
@@ -818,11 +949,14 @@ impl Dataset {
         &mut self,
         frames: &[RgbImage],
         options: &crate::JpegBaselineOptions,
+        metadata: &crate::jpeg_markers::Metadata,
         input: oxiarc_jpeg::InputColor,
         color: crate::JpegBaselineColor,
     ) -> Result<(), DicosError> {
         let (w, h) = validate_rgb(frames, 8)?;
-        let pd = encode_frames(frames, |f, out| color.encode(f, input, options, out))?;
+        let pd = encode_frames(frames, |f, out| {
+            color.encode(f, input, options, Some(metadata), out)
+        })?;
         self.record_lossy("ISO_10918_1", 3 * frames[0].num_pixels(), 8, &pd)?;
         self.install_rgb(w, h, 8, transfer::JPEG_BASELINE, pd);
         if color == crate::JpegBaselineColor::YbrFull422 {
@@ -1078,6 +1212,7 @@ impl Dataset {
             // RPCL without progression changes emits a complete tile-length table.
             let progressive = opts.progression == jpeg2k::ProgressionOrder::Rpcl
                 && opts.progression_changes.is_empty()
+                && opts.tile_progression_changes.is_empty()
                 && opts.component_coding[..channels].iter().all(|style| {
                     let depth = style
                         .as_ref()
@@ -2231,4 +2366,17 @@ pub(crate) fn ybr([y, cb, cr]: [u64; 3], bits: u16) -> [u64; 3] {
         l + 1.772 * u,
     ]
     .map(|x| x.round().clamp(0., 2. * center - 1.) as u64)
+}
+
+#[cfg(feature = "jpegli")]
+fn check_lossless_marker(marker: jpegli::ColorMarker, ybr: bool) -> Result<(), DicosError> {
+    use jpegli::ColorMarker;
+    match marker {
+        ColorMarker::Auto | ColorMarker::None => Ok(()),
+        ColorMarker::Jfif(_) if ybr => Ok(()),
+        ColorMarker::Adobe(header) if header.transform == u8::from(ybr) => Ok(()),
+        _ => Err(invalid(
+            "JPEG Lossless color marker conflicts with photometric interpretation",
+        )),
+    }
 }

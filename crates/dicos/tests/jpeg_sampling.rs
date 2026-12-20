@@ -8,12 +8,15 @@ use dicos::{
 };
 use std::{fs, process::Command};
 
-const MODES: [(Color, u32, u32); 5] = [
+const MODES: [(Color, u32, u32); 8] = [
     (Color::Ycbcr444, 1, 1),
     (Color::Ycbcr422, 2, 1),
     (Color::Ycbcr420, 2, 2),
     (Color::Ycbcr440, 1, 2),
     (Color::Ycbcr411, 4, 1),
+    (Color::Ycbcr441, 1, 4),
+    (Color::Ycbcr410, 4, 2),
+    (Color::Ycbcr24, 2, 4),
 ];
 
 fn check_reference(frame: &[u8], planes: &[dicos::GrayImage<u16>], bits: u8, tolerance: u16) {

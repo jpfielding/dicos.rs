@@ -1,23 +1,50 @@
 //! JP2 and JPH box framing and presentation (T.800 Annex I, T.814 Annex D).
 mod cicp;
+mod eycc;
 #[cfg(feature = "htj2k")]
 mod hdr;
 #[cfg(feature = "htj2k")]
 pub use hdr::{decode_jph_hdr, HdrImage};
+mod file_index;
+mod fragments;
+mod read_index;
+pub use read_index::{read_jp2_index, Jp2Index};
 mod icc;
 mod jpx;
+mod lab;
 mod layout;
+mod mhix;
+pub use file_index::index_jp2;
+mod metadata;
 mod resolution;
+mod tile_order;
+mod tpix;
+pub use tile_order::tpix_tile_order;
+
+/// Build a standalone JPIP tile-part index box for a raw stream or JP2/JPH.
+/// Fragment offsets are relative to SOC, independent of the container prefix.
+/// This does not create a file index or modify the supplied image.
+pub fn encode_tpix(data: &[u8], opts: DecodeOptions) -> Result<Vec<u8>, CodecError> {
+    let parts = super::tile_part_index(data, opts)?;
+    let soc = split(data)?.stream.as_ptr() as usize - data.as_ptr() as usize;
+    tpix::encode(&parts, soc)
+}
+
 use super::{
     decode_standard, validated_header, ByteReader, CodecError, DecodeOptions, Jpeg2kOptions,
     PlanarImage, Sample,
 };
 use crate::geometry::Rect;
-pub use jpx::{encode_jpx, JpxAnimation, JpxFile, JpxFrame, JpxLayer};
+pub use jpx::{
+    encode_jpx, encode_jpx_legacy_timing, externalize_jpx, externalize_jpx_selected, JpxAnimation,
+    JpxFile, JpxFragment, JpxFragmentStorage, JpxFrame, JpxFrameInfo, JpxInstructionInfo, JpxLab,
+    JpxLayer, JpxLayerInfo, JpxOrientation, JpxSource, JpxSourceInfo,
+};
 pub use layout::{
     encode_jp2_with_layout, encode_jp2_with_layout32, encode_jp2_with_layout64, Jp2Association,
     Jp2Channel, Jp2Layout, Jp2PaletteColumn,
 };
+pub use metadata::{jp2_icc_profile, visit_jp2_metadata, Jp2Metadata};
 pub use resolution::{GridDensity, Jp2Resolution};
 use std::io::Write;
 
@@ -27,7 +54,7 @@ fn malformed() -> CodecError {
     CodecError::InvalidData("malformed JP2 box or channel mapping".into())
 }
 
-fn next_box<'a>(bytes: &mut &'a [u8]) -> Result<([u8; 4], &'a [u8]), CodecError> {
+fn box_header(bytes: &[u8]) -> Result<([u8; 4], std::ops::Range<usize>), CodecError> {
     let mut br = ByteReader::new(bytes);
     let length = br.read_u32()?;
     let kind = br.read_u32()?.to_be_bytes();
@@ -39,9 +66,38 @@ fn next_box<'a>(bytes: &mut &'a [u8]) -> Result<([u8; 4], &'a [u8]), CodecError>
         }
         n => n as usize,
     };
-    let content = bytes.get(br.position()..end).ok_or_else(malformed)?;
-    *bytes = &bytes[end..];
+    Ok((kind, br.position()..end))
+}
+
+fn next_box<'a>(bytes: &mut &'a [u8]) -> Result<([u8; 4], &'a [u8]), CodecError> {
+    let (kind, range) = box_header(bytes)?;
+    let content = bytes.get(range.clone()).ok_or_else(malformed)?;
+    *bytes = &bytes[range.end..];
     Ok((kind, content))
+}
+
+// Only the first contiguous codestream may be incomplete. Reframe it
+// to EOF in a private copy so normal parsing still checks the container.
+pub(super) fn partial_stream(data: &[u8]) -> Result<Option<Vec<u8>>, CodecError> {
+    let mut rest = &data[SIGNATURE.len()..];
+    while !rest.is_empty() {
+        let (kind, range) = box_header(rest)?;
+        if &kind == b"jp2c" {
+            if range.end <= rest.len() && rest[..4] != [0; 4] {
+                return Ok(None);
+            }
+            let mut bytes = Vec::with_capacity(data.len() + 2);
+            bytes.extend_from_slice(&data[..data.len() - rest.len()]);
+            bytes.extend_from_slice(b"\0\0\0\0jp2c");
+            bytes.extend_from_slice(&rest[range.start..]);
+            return Ok(Some(bytes));
+        }
+        if range.end < range.start {
+            return Err(malformed());
+        }
+        rest = rest.get(range.end..).ok_or_else(malformed)?;
+    }
+    Err(malformed())
 }
 
 pub(super) struct File<'a> {
@@ -142,6 +198,49 @@ impl<'a> Header<'a> {
         Ok(header)
     }
 
+    pub(super) fn validate_dimensions(
+        bytes: &'a [u8],
+        w: u32,
+        h: u32,
+        infos: &[super::ComponentInfo],
+    ) -> Result<(), CodecError> {
+        Self::parse(bytes)?.check_dimensions(w, h, infos)
+    }
+
+    fn check_dimensions(
+        &self,
+        w: u32,
+        h: u32,
+        infos: &[super::ComponentInfo],
+    ) -> Result<(), CodecError> {
+        let mut br = ByteReader::new(self.image.ok_or_else(malformed)?);
+        if br.read_u32()? != h || br.read_u32()? != w || usize::from(br.read_u16()?) != infos.len()
+        {
+            return Err(malformed());
+        }
+        let depth = br.read_u8()?;
+        if br.read_u8()? != 7
+            || (br.read_u8()? == 0 && self.color.is_none())
+            || br.read_u8()? > 1
+            || br.remaining() != 0
+        {
+            return Err(malformed());
+        }
+        if (depth == 255 && self.depths.map(|v| v.len()) != Some(infos.len()))
+            || (depth != 255 && self.depths.is_some())
+        {
+            return Err(malformed());
+        }
+        for (i, info) in infos.iter().enumerate() {
+            if self.depths.map_or(depth, |v| v[i])
+                != (info.precision - 1) | (u8::from(info.signed) << 7)
+            {
+                return Err(malformed());
+            }
+        }
+        Ok(())
+    }
+
     // Validate the native layout even when the caller asks for planes
     // without color conversion. Repeated color associations and application
     // channels are legal in JPH and remain accessible as native planes.
@@ -152,31 +251,7 @@ impl<'a> Header<'a> {
         infos: &[super::ComponentInfo],
     ) -> Result<(), CodecError> {
         let header = Self::parse(bytes)?;
-        let mut br = ByteReader::new(header.image.ok_or_else(malformed)?);
-        if br.read_u32()? != h || br.read_u32()? != w || usize::from(br.read_u16()?) != infos.len()
-        {
-            return Err(malformed());
-        }
-        let depth = br.read_u8()?;
-        if br.read_u8()? != 7
-            || (br.read_u8()? == 0 && header.color.is_none())
-            || br.read_u8()? > 1
-            || br.remaining() != 0
-        {
-            return Err(malformed());
-        }
-        if (depth == 255 && header.depths.map(|v| v.len()) != Some(infos.len()))
-            || (depth != 255 && header.depths.is_some())
-        {
-            return Err(malformed());
-        }
-        for (i, info) in infos.iter().enumerate() {
-            if header.depths.map_or(depth, |v| v[i])
-                != (info.precision - 1) | (u8::from(info.signed) << 7)
-            {
-                return Err(malformed());
-            }
-        }
+        header.check_dimensions(w, h, infos)?;
         if let Some(color) = header.color {
             if color.len() < 3
                 || match color[0] {
@@ -217,10 +292,10 @@ impl<'a> Header<'a> {
     }
 
     fn order(&self, colors: usize, count: usize) -> Result<ChannelOrder, CodecError> {
-        if count != colors && count != colors + 1 {
+        if !matches!(colors, 1 | 3 | 4) || (count != colors && count != colors + 1) {
             return Err(malformed());
         }
-        let mut rgb = [0, 1, 2];
+        let mut rgb = [0, 1, 2, 3];
         let mut alpha = (count > colors).then_some(colors);
         let mut premultiplied = match self.opacity {
             None => false,
@@ -233,7 +308,7 @@ impl<'a> Header<'a> {
             if usize::from(br.read_u16()?) != count || bytes.len() != 2 + count * 6 {
                 return Err(malformed());
             }
-            let mut seen = [false; 4];
+            let mut seen = [false; 5];
             rgb.fill(usize::MAX);
             alpha = None;
             for _ in 0..count {
@@ -272,10 +347,11 @@ impl<'a> Header<'a> {
             }
         }
         if colors == 1 {
-            rgb = [rgb[0]; 3];
+            rgb = [rgb[0]; 4];
         }
         Ok(ChannelOrder {
-            rgb,
+            rgb: [rgb[0], rgb[1], rgb[2]],
+            black: (colors == 4).then_some(rgb[3]),
             alpha,
             premultiplied,
         })
@@ -284,6 +360,7 @@ impl<'a> Header<'a> {
 
 struct ChannelOrder {
     rgb: [usize; 3],
+    black: Option<usize>,
     alpha: Option<usize>,
     premultiplied: bool,
 }
@@ -357,6 +434,7 @@ fn mapped_channel(entry: &[u8], columns: usize) -> Result<Channel, CodecError> {
 struct Channels {
     palette: Option<Vec<PaletteColumn>>,
     rgb: [Channel; 3],
+    black: Option<(Channel, u8)>,
     alpha: Option<Channel>,
     precision: [u8; 4],
 }
@@ -370,7 +448,7 @@ impl Channels {
         limited: bool,
     ) -> Result<Self, CodecError> {
         let palette = header.palette.map(parse_palette).transpose()?;
-        let mut channels = [(0, None); 4];
+        let mut channels = [(0, None); 5];
         match (header.mapping, &palette) {
             (None, None) if infos.len() == count => {
                 for (i, channel) in channels.iter_mut().enumerate() {
@@ -386,15 +464,22 @@ impl Channels {
         }
         let rgb_channels = order.rgb.map(|i| channels[i]);
         let alpha_channel = order.alpha.map(|i| channels[i]);
-        let mut precision = [0; 4];
-        for (i, (source, column)) in rgb_channels.into_iter().chain(alpha_channel).enumerate() {
+        let depth = |(source, column): Channel| -> Result<u8, CodecError> {
             let info = infos.get(source).ok_or_else(malformed)?;
             let bits = match (&palette, column) {
                 (Some(p), Some(col)) => p[col].bits,
                 _ => info.precision,
             };
             S::check(bits)?;
-            precision[i] = bits;
+            Ok(bits)
+        };
+        let black = match order.black {
+            Some(i) => Some((channels[i], depth(channels[i])?)),
+            None => None,
+        };
+        let mut precision = [0; 4];
+        for (i, channel) in rgb_channels.into_iter().chain(alpha_channel).enumerate() {
+            precision[i] = depth(channel)?;
         }
         if limited && precision[..3].iter().any(|&b| b < 8) {
             return Err(CodecError::Unsupported(
@@ -404,30 +489,37 @@ impl Channels {
         Ok(Self {
             palette,
             rgb: rgb_channels,
+            black,
             alpha: alpha_channel,
             precision,
         })
     }
 
     fn sample<S: Sample>(&self, image: &PlanarImage<S>, x: u32, y: u32) -> ([i64; 3], Option<i64>) {
-        let sample = |(source, column): (usize, Option<usize>)| {
-            let p = &image.components[source];
-            let Some(&value) = p.sample_at(image.origin, x, y) else {
-                return 0;
-            };
-            let v = value.value(p.signed);
-            match (&self.palette, column) {
-                (Some(table), Some(col)) => {
-                    let entries = &table[col].entries;
-                    entries[v.clamp(0, entries.len() as i64 - 1) as usize]
-                }
-                _ if p.signed => v + (1i64 << (p.precision - 1)),
-                _ => v,
-            }
+        let sample = |channel| self.sample_channel(image, x, y, channel);
+        (self.rgb.map(sample), self.alpha.map(sample))
+    }
+
+    fn sample_channel<S: Sample>(
+        &self,
+        image: &PlanarImage<S>,
+        x: u32,
+        y: u32,
+        (source, column): Channel,
+    ) -> i64 {
+        let p = &image.components[source];
+        let Some(&value) = p.sample_at(image.origin, x, y) else {
+            return 0;
         };
-        let values = self.rgb.map(sample);
-        let a = self.alpha.map(sample);
-        (values, a)
+        let v = value.value(p.signed);
+        match (&self.palette, column) {
+            (Some(table), Some(col)) => {
+                let entries = &table[col].entries;
+                entries[v.clamp(0, entries.len() as i64 - 1) as usize]
+            }
+            _ if p.signed => v + (1i64 << (p.precision - 1)),
+            _ => v,
+        }
     }
 }
 
@@ -440,14 +532,26 @@ fn normalize(values: [i64; 3], maxima: [i64; 3], opacity: Option<(i64, i64)>) ->
     [0, 1, 2].map(|i| (values[i] as f64 / maxima[i] as f64 * factor).min(1.))
 }
 
+// Inverse of the D50-adapted sRGB primaries (Little CMS sRGB profile).
+fn d50_to_linear_rgb([x, y, z]: [f64; 3]) -> [f64; 3] {
+    [
+        3.1341863642368204 * x - 1.6172089589982757 * y - 0.4906940640063843 * z,
+        -0.9787485041906946 * x + 1.916130096773587 * y + 0.03343339915999565 * z,
+        0.0719639278022468 * x - 0.2289938734532033 * y + 1.4057537328964445 * z,
+    ]
+}
+
 fn srgb(v: f64, max: i64) -> i64 {
+    (srgb_unit(v) * max as f64).round() as i64
+}
+
+fn srgb_unit(v: f64) -> f64 {
     let v = v.clamp(0.0, 1.0);
-    let encoded = if v <= 0.0031308 {
+    if v <= 0.0031308 {
         12.92 * v
     } else {
         1.055 * v.powf(1.0 / 2.4) - 0.055
-    };
-    (encoded * max as f64).round() as i64
+    }
 }
 
 pub(super) fn render<S: Sample, const N: usize>(
@@ -456,10 +560,12 @@ pub(super) fn render<S: Sample, const N: usize>(
     width: u32,
     height: u32,
     opts: DecodeOptions,
-) -> Result<Vec<[S; N]>, CodecError> {
+) -> Result<super::Packed<[S; N]>, CodecError> {
     let boxed_ht = opts.high_throughput && header.is_some();
     let header = Header::parse(header.unwrap_or_default())?;
-    Ok(render_header(stream, header, width, height, opts, boxed_ht)?.pixels)
+    let image = render_header(stream, header, width, height, opts, boxed_ht)?;
+    let bounds = image.bounds.reduced(opts.reduce.into());
+    Ok((image.pixels, bounds.width(), bounds.height()))
 }
 
 struct Rendered<S, const N: usize> {
@@ -504,7 +610,15 @@ fn render_planes<S: Sample, const N: usize>(
 ) -> Result<Rendered<S, N>, CodecError> {
     let count = header.mapping.map_or(infos.len(), |map| map.len() / 4);
     let mut cicp = None;
+    let mut lab_params = None;
+    let eycc = matches!(header.color, Some([1, _, _, 0, 0, 0, 24]));
     let (colors, sycc, profile) = match header.color {
+        Some([1, _, _, 0, 0, 0, 12]) => (4, false, None),
+        Some([1, _, _, 0, 0, 0, 14, params @ ..]) => {
+            lab_params = Some(params);
+            (3, false, None)
+        }
+        Some([1, _, _, 0, 0, 0, 24]) => (3, false, None),
         None if boxed_ht => {
             return Err(CodecError::Unsupported(
                 "unspecified JPH color space".into(),
@@ -540,24 +654,44 @@ fn render_planes<S: Sample, const N: usize>(
         cicp.as_ref().is_some_and(|c| !c.full_range),
     )?;
     let precision = channels.precision;
-    let key = match header.opacity {
-        Some([2, _, bytes @ ..]) => Some(jpx::chroma_key(bytes, &precision[..colors])?),
+    let is_signed = |(source, column): Channel| match (&channels.palette, column) {
+        (Some(p), Some(col)) => p[col].signed,
+        _ => infos[source].signed,
+    };
+    let signed = channels.rgb.map(is_signed);
+    let lab = lab_params
+        .map(|params| lab::Lab::new(params, [precision[0], precision[1], precision[2]], signed))
+        .transpose()?;
+    let key = match (header.opacity, channels.black) {
+        (Some([2, _, bytes @ ..]), Some((black, bits))) => {
+            let [c, m, y, _] = precision;
+            let [sc, sm, sy] = signed;
+            let [c, m, y, k] =
+                jpx::chroma_key(bytes, &[c, m, y, bits], [sc, sm, sy, is_signed(black)])?;
+            Some(([c, m, y], Some(k)))
+        }
+        (Some([2, _, bytes @ ..]), None) => {
+            Some((jpx::chroma_key(bytes, &precision[..colors], signed)?, None))
+        }
         _ => None,
     };
     if let Some(color) = &cicp {
         color.check_depths(precision)?;
     }
-    let image = decode()?;
     let [r, g, b, alpha_max] = precision.map(|bits| (1i64 << bits) - 1);
     let maxima = [r, g, b];
-    let max = r.max(g).max(b);
+    let max = if colors == 4 { 255 } else { r.max(g).max(b) };
     let mixed = maxima != [max; 3];
+    let image = decode()?;
     let (w, h) = (image.width, image.height);
     let mut pixels = Vec::with_capacity(w as usize * h as usize);
     for y in 0..h {
         for x in 0..w {
             let (values, a) = channels.sample(&image, x, y);
-            let alpha = if key == Some(values) {
+            let black_sample = channels
+                .black
+                .map(|(channel, _)| channels.sample_channel(&image, x, y, channel));
+            let alpha = if key == Some((values, black_sample)) {
                 0
             } else {
                 a.map_or(max, |v| scale(v, alpha_max, max, None))
@@ -566,13 +700,43 @@ fn render_planes<S: Sample, const N: usize>(
             // T.800 I.5.3.3 maps each channel to its own full range. Keep
             // fractional inputs through ICC conversion and unpremultiplication.
             let normalized = || normalize(values, maxima, opacity);
-            let rgb = if let Some(profile) = &profile {
+            let rgb = if let (Some(k), Some((_, bits))) = (black_sample, channels.black) {
+                // Match OpenJPEG color_cmyk_to_rgb, including single-precision
+                // reciprocals and truncation to an eight-bit display image.
+                let invert = |v: i64, full: i64| {
+                    let sample = if opacity.is_some() {
+                        scale(v, full, full, opacity)
+                    } else {
+                        v
+                    };
+                    1.0f32 - sample as f32 * (full as f32).recip()
+                };
+                let k = invert(k, (1i64 << bits) - 1);
+                [0, 1, 2].map(|i| (255.0 * invert(values[i], maxima[i]) * k) as i64)
+            } else if let Some(profile) = &profile {
                 profile.render(normalized(), max)?
             } else if let Some(color) = &cicp {
                 if opacity.is_some_and(|(a, _)| a == 0) {
                     [0; 3]
                 } else {
                     color.render(values, maxima, max, opacity)
+                }
+            } else if eycc || lab.is_some() {
+                // sample_at expands each color and opacity plane independently.
+                // Remove premultiplication at native precision before centering.
+                let straight = if opacity.is_some() {
+                    [0, 1, 2].map(|i| scale(values[i], maxima[i], maxima[i], opacity))
+                } else {
+                    values
+                };
+                if let Some(lab) = &lab {
+                    if opacity.is_some_and(|(a, _)| a == 0) {
+                        [0; 3]
+                    } else {
+                        lab.render(straight, max)
+                    }
+                } else {
+                    eycc::render(straight, maxima, max, signed[0])
                 }
             } else if sycc && mixed {
                 // Table I.10 specifies an 8-bit sYCC domain.
@@ -634,7 +798,7 @@ fn scale(value: i64, from: i64, to: i64, opacity: Option<(i64, i64)>) -> i64 {
 }
 
 pub(super) fn encode_rgba<S: Sample>(
-    pixels: &[[S; 4]],
+    pixels: impl ExactSizeIterator<Item = [S; 4]>,
     width: u32,
     height: u32,
     options: &super::Jpeg2kOptions,
@@ -646,7 +810,7 @@ pub(super) fn encode_rgba<S: Sample>(
         ));
     }
     let mut stream = Vec::new();
-    super::encode_samples(pixels.iter().copied(), width, height, options, &mut stream)?;
+    super::encode_samples(pixels, width, height, options, &mut stream)?;
     write_file(
         width,
         height,
@@ -852,9 +1016,28 @@ fn write_file(
     }
     out.write_bytes(boxes);
     options.jp2_resolution.write(&mut out);
-    out.write_u32(stream_len);
-    out.write_bytes(b"jp2c");
     w.write_all(&out.into_bytes())?;
+    // Stream opaque payloads directly so a large metadata box needs no
+    // second buffer. The UUID is part of the box body, before its data.
+    for item in &options.jp2_metadata {
+        let (kind, prefix, data): (_, &[u8], _) = match item {
+            Jp2Metadata::Xml(data) => (b"xml ", &[], data),
+            Jp2Metadata::Uuid(id, data) => (b"uuid", id, data),
+        };
+        let len = 8 + prefix.len() as u64 + data.len() as u64;
+        if let Ok(short) = u32::try_from(len) {
+            w.write_all(&short.to_be_bytes())?;
+            w.write_all(kind)?;
+        } else {
+            w.write_all(&1u32.to_be_bytes())?;
+            w.write_all(kind)?;
+            w.write_all(&(len + 8).to_be_bytes())?;
+        }
+        w.write_all(prefix)?;
+        w.write_all(data)?;
+    }
+    w.write_all(&stream_len.to_be_bytes())?;
+    w.write_all(b"jp2c")?;
     w.write_all(stream)?;
     Ok(())
 }
@@ -871,8 +1054,15 @@ mod tests {
     }
 
     fn indexed(palette: &[u8], map: &[u8]) -> Vec<u8> {
+        indexed_color(palette, map, 16, &[])
+    }
+
+    fn indexed_color(palette: &[u8], map: &[u8], color: u8, definitions: &[u8]) -> Vec<u8> {
         let mut header = Vec::new();
-        append(&mut header, b"colr", &[1, 0, 0, 0, 0, 0, 16]);
+        append(&mut header, b"colr", &[1, 0, 0, 0, 0, 0, color]);
+        if !definitions.is_empty() {
+            append(&mut header, b"cdef", definitions);
+        }
         append(&mut header, b"pclr", palette);
         append(&mut header, b"cmap", map);
         let mut out = SIGNATURE.to_vec();
@@ -889,6 +1079,32 @@ mod tests {
     }
     const MAP: &[u8] = &[0, 0, 1, 2, 0, 0, 1, 0, 0, 0, 1, 1];
     const TABLE: &[u8] = &[0, 2, 3, 11, 11, 11, 0, 1, 0, 2, 0, 3, 15, 255, 0, 4, 0, 5];
+
+    #[test]
+    fn cmyk_palette_with_reordered_opacity_and_black() {
+        // Palette order is opacity, K, Y, M, C. The last index clamps to row 1.
+        let table = [0, 2, 5, 7, 7, 7, 7, 7, 85, 0, 0, 0, 255, 170, 255, 0, 0, 0];
+        let map: Vec<_> = (0..5).flat_map(|i| [0, 0, 1, i]).collect();
+        let mut definitions = vec![0, 5];
+        for i in 0..5 {
+            definitions.extend([0, i, 0, u8::from(i == 0), 0, if i == 0 { 0 } else { 5 - i }]);
+        }
+        let file = indexed_color(&table, &map, 12, &definitions);
+        let opts = DecodeOptions::default();
+        assert_eq!(
+            crate::decode_rgba(&file, 3, 1, opts).unwrap(),
+            [[0, 255, 255, 85], [0, 0, 0, 170], [0, 0, 0, 170]]
+        );
+        assert!(decode_rgb(&file, 3, 1, opts).is_err());
+        assert_eq!(
+            decode_planar(&file, opts).unwrap().components[0].samples,
+            [0, 1, 255]
+        );
+        // Duplicate black association, leaving cyan undefined.
+        *definitions.last_mut().unwrap() = 4;
+        let bad = indexed_color(&table, &map, 12, &definitions);
+        assert!(crate::decode_rgba(&bad, 3, 1, opts).is_err());
+    }
 
     #[test]
     fn indexed_rgb_preserves_native_indices() {
@@ -969,6 +1185,75 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn extended_color_replicates_native_grids() {
+        let plane = |dx, precision, signed, samples: &[u16]| crate::ComponentPlane {
+            width: samples.len() as u32,
+            height: 1,
+            sampling: (dx, 1),
+            signed,
+            precision,
+            samples: samples.to_vec(),
+        };
+        let render = |space, components| {
+            let image = PlanarImage {
+                width: 4,
+                height: 1,
+                origin: (0, 0),
+                components,
+            };
+            let mut stream = Vec::new();
+            let opts = Jpeg2kOptions {
+                num_decomp_levels: 0,
+                ..Default::default()
+            };
+            crate::encode_planar(&image, &opts, &mut stream).unwrap();
+            let mut header = Vec::new();
+            append(&mut header, b"colr", &[1, 0, 0, 0, 0, 0, space]);
+            let mut bytes = SIGNATURE.to_vec();
+            append(&mut bytes, b"jp2h", &header);
+            append(&mut bytes, b"jp2c", &stream);
+            assert_eq!(decode_planar(&bytes, Default::default()).unwrap(), image);
+            crate::decode_rgba(&bytes, 4, 1, Default::default()).unwrap()
+        };
+        let colors = render(
+            24,
+            vec![
+                plane(1, 8, false, &[100, 200, 100, 200]),
+                plane(2, 4, false, &[8, 9]),
+                plane(4, 6, true, &[0]),
+                plane(2, 2, false, &[1, 2]),
+            ],
+        );
+        assert_eq!(
+            colors,
+            [
+                [100, 100, 100, 85],
+                [200, 200, 200, 85],
+                [100, 95, 128, 170],
+                [200, 195, 228, 170]
+            ]
+        );
+        let inks = render(
+            12,
+            vec![
+                plane(2, 4, false, &[15, 0]),
+                plane(1, 8, false, &[0, 255, 0, 255]),
+                plane(4, 8, false, &[0]),
+                plane(2, 8, false, &[0, 255]),
+            ],
+        );
+        assert_eq!(
+            inks,
+            [
+                [0, 255, 255, 255],
+                [0, 0, 255, 255],
+                [0, 0, 0, 255],
+                [0, 0, 0, 255]
+            ]
+        );
     }
 
     #[test]

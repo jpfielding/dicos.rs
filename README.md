@@ -71,6 +71,8 @@ also supplies 8-bit JPEG Baseline through the same `oxiarc-jpeg` backend as JPEG
 with grayscale, full-resolution RGB and YBR_FULL_422 output.
 The optional [`jpeg-xl` feature](crates/dicos/README.md#jpeg-xl)
 adds JPEG XL decoding, lossless and bounded-error encoding, and JPEG bitstream recovery.
+`JpegXlModularOptions::encode_resampled` accepts pre-downsampled stills.
+For a 49 × 35 canvas at 4×, supply 13 × 9 color planes. The decoder restores the canvas size.
 The optional [`htj2k` feature](crates/dicos/README.md#high-throughput-jpeg-2000)
 adds JPEG 2000 Part 15 through the pure Rust `htj2k` crate and the
 workspace JPEG 2000 packet decoder.
@@ -81,6 +83,8 @@ for [legacy interchange](crates/dicos/README.md#retired-jpeg-processes),
 including arithmetic lossless, progressive, hierarchical DCT and hierarchical predictive
 coding. The workspace minimum is Rust 1.85.
 The `jpeg-xl`, `all-codecs` and `cli` features require Rust 1.88 or later.
+Add `jpeg-xl-reference` for independent RGBA decoding via the JPEG XL
+project's pure Rust `jxl` crate (Rust 1.89 or later).
 Add `jpeg-xl-encode` explicitly for perceptual VarDCT encoding and reversible
 JPEG Baseline transcoding. This extension uses pure Rust `jixel` and
 requires Rust 1.94 or later.

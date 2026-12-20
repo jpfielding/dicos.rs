@@ -179,7 +179,7 @@ fn binary32_restores_sign_subnormals_and_special_values() {
         .iter()
         .map(|n| n.to_bits())
         .eq(words));
-    for (pos, value) in [(end - 1, 10), (end - 3, 1), (end - 5, 2), (end - 2, 0)] {
+    for (pos, value) in [(end - 1, 30), (end - 3, 1), (end - 5, 2), (end - 2, 0)] {
         let mut bad = bytes.clone();
         bad[pos] = value;
         assert!(JpxFile::parse(&bad)
@@ -715,6 +715,52 @@ fn chroma_key_matches_after_palette_lookup_before_conversion() {
 }
 
 #[test]
+fn cmyk_layer_with_separately_registered_opacity() {
+    let mut bytes = prefix();
+    let mut grid = vec![0, 1, 0, 1];
+    for (i, samples) in [[255, 0], [0, 0], [0, 0], [0, 255], [50, 100]]
+        .iter()
+        .enumerate()
+    {
+        mono(&mut bytes, 2, samples);
+        grid.extend([0, i as u8, 1, 1, 0, 0]);
+    }
+    let mut layer = registration(&grid, 12);
+    append(&mut layer, b"opct", &[0]);
+    append(&mut bytes, b"jplh", &layer);
+    let file = JpxFile::parse(&bytes).unwrap();
+    let pixels = file
+        .decode_layer_rgba(0, bytes.len(), Default::default())
+        .unwrap();
+    assert_eq!(pixels, [[0, 255, 255, 50], [0, 0, 0, 100]]);
+}
+
+#[test]
+fn cmyk_key_compares_black_before_rgb_conversion() {
+    let mut bytes = prefix();
+    let mut defaults = vec![];
+    append(&mut defaults, b"colr", &[1, 0, 0, 0, 0, 0, 12]);
+    // Both entries render black, but only the first matches the native key.
+    append(
+        &mut defaults,
+        b"pclr",
+        &[0, 2, 4, 7, 7, 7, 7, 255, 255, 255, 0, 255, 255, 255, 1],
+    );
+    let map: Vec<_> = (0..4).flat_map(|i| [0, 0, 1, i]).collect();
+    append(&mut defaults, b"cmap", &map);
+    append(&mut bytes, b"jp2h", &defaults);
+    mono(&mut bytes, 2, &[0, 1]);
+    let mut layer = vec![];
+    append(&mut layer, b"opct", &[2, 4, 255, 255, 255, 0]);
+    append(&mut bytes, b"jplh", &layer);
+    let file = JpxFile::parse(&bytes).unwrap();
+    let pixels = file
+        .decode_layer_rgba(0, bytes.len(), Default::default())
+        .unwrap();
+    assert_eq!(pixels, [[0, 0, 0, 0], [0, 0, 0, 255]]);
+}
+
+#[test]
 fn opacity_requires_one_valid_layer_layout() {
     let mut base = prefix();
     mono(&mut base, 2, &[17, 18]);
@@ -1013,7 +1059,49 @@ fn composition_rotations_reuse_the_uncropped_source_across_sets() {
         }
     });
     mono(&mut bytes, 3, &[1, 2, 3, 4, 5, 6]);
-    let file = JpxFile::parse(&bytes).unwrap();
+    check_orientations(&bytes);
+}
+
+#[test]
+fn writer_orients_reused_cropped_layers_before_sizing() {
+    use jpeg2k::{encode_jpx, JpxLayer, JpxOrientation::*};
+    let mut stream = Vec::new();
+    let mut options = Jpeg2kOptions::default();
+    options.precision = 8;
+    jpeg2k::encode(&[99, 1, 2, 3, 99, 4, 5, 6], 4, 2, &options, &mut stream).unwrap();
+    let orientations = [
+        Identity,
+        Rotate90,
+        Rotate180,
+        Rotate270,
+        FlipHorizontal,
+        Transpose,
+        FlipVertical,
+        Transverse,
+    ];
+    let draws = orientations
+        .into_iter()
+        .enumerate()
+        .map(|(i, orientation)| {
+            let mut draw = if i == 0 {
+                JpxLayer::new(&stream)
+            } else {
+                JpxLayer::reuse(i - 1)
+            };
+            draw.orientation = orientation;
+            draw.crop = Some((1, 0, 3, 2));
+            draw.duration = Some(std::time::Duration::from_millis(1));
+            draw.persist = false;
+            draw
+        })
+        .collect::<Vec<_>>();
+    let mut bytes = vec![];
+    encode_jpx(&draws, 3, 3, Some(0), &mut bytes).unwrap();
+    check_orientations(&bytes);
+}
+
+fn check_orientations(bytes: &[u8]) {
+    let file = JpxFile::parse(bytes).unwrap();
     let mut frames = file
         .animation(bytes.len(), 8, Default::default())
         .unwrap()
@@ -1103,6 +1191,11 @@ fn global_threads_select_replicas_and_restore_the_primary_background() {
         let mut frames = file
             .presentation(index, bytes.len(), 5, Default::default())
             .unwrap();
+        let mut timeline = file
+            .presentation(index, 0, 5, Default::default())
+            .unwrap()
+            .into_timeline();
+        let mut layers = [0, 1 + index, 3 + index, 6, 6].into_iter();
         for (start, duration, pixels) in [
             (0, 15, [10, 0, 0]),
             (15, 10, [10, a, 0]),
@@ -1111,6 +1204,10 @@ fn global_threads_select_replicas_and_restore_the_primary_background() {
             (30, 1, [10, 70, 0]),
         ] {
             let frame = frames.next().unwrap().unwrap();
+            let info = timeline.next().unwrap().unwrap();
+            assert_eq!(info.instructions.len(), 1);
+            assert_eq!(info.instructions[0].layer, layers.next().unwrap());
+            assert_eq!((info.start, info.duration), (frame.start, frame.duration));
             assert_eq!(frame.start.unwrap().as_millis(), start);
             assert_eq!(frame.duration.unwrap().as_millis(), duration);
             assert_eq!(
@@ -1119,6 +1216,7 @@ fn global_threads_select_replicas_and_restore_the_primary_background() {
             );
         }
         assert!(frames.next().is_none());
+        assert!(timeline.next().is_none());
     }
     let mut short = file
         .presentation(0, bytes.len(), 4, Default::default())
@@ -1315,4 +1413,159 @@ fn magnified_subsample_crop_extends_the_last_available_sample() {
         frames.next().unwrap().unwrap().pixels,
         [image[3].map(|v| v * 257); 4]
     );
+}
+
+#[test]
+fn signed_palette_chroma_key_requires_sign_extension() {
+    let mut bytes = prefix();
+    let mut defaults = vec![];
+    append(&mut defaults, b"colr", &[1, 0, 0, 0, 0, 0, 17]);
+    // Signed 10-bit minimum, -1, zero and maximum.
+    append(
+        &mut defaults,
+        b"pclr",
+        &[0, 4, 1, 0x89, 0xfe, 0, 0xff, 0xff, 0, 0, 1, 0xff],
+    );
+    append(&mut defaults, b"cmap", &[0, 0, 1, 0]);
+    append(&mut bytes, b"jp2h", &defaults);
+    mono(&mut bytes, 4, &[0, 1, 2, 3]);
+    let render = |word: i16| {
+        let mut file = bytes.clone();
+        let mut layer = vec![];
+        let [hi, lo] = word.to_be_bytes();
+        append(&mut layer, b"opct", &[2, 1, hi, lo]);
+        append(&mut file, b"jplh", &layer);
+        JpxFile::parse(&file)?.decode_layer_rgba(0, file.len(), Default::default())
+    };
+    for (i, key) in [-512, -1, 0, 511].into_iter().enumerate() {
+        for (j, pixel) in render(key).unwrap().iter().enumerate() {
+            assert_eq!(pixel[3], if i == j { 0 } else { 1023 });
+        }
+    }
+    for bad in [-513, 512, 1023] {
+        assert!(render(bad).is_err());
+    }
+}
+
+#[test]
+fn fragmented_color_group_uses_referenced_box_contents() {
+    let mut stream = vec![];
+    let mut opts = Jpeg2kOptions::default();
+    opts.num_decomp_levels = 0;
+    opts.precision = 8;
+    jpeg2k::encode(&[42], 1, 1, &opts, &mut stream).unwrap();
+    let mut file = prefix();
+    // Override an RGB default with a fragmented grayscale group.
+    let mut header = vec![];
+    append(
+        &mut header,
+        b"ihdr",
+        &[0, 0, 0, 1, 0, 0, 0, 1, 0, 1, 7, 7, 0, 0],
+    );
+    append(&mut header, b"colr", &[1, 0, 0, 0, 0, 0, 16]);
+    append(&mut file, b"jp2h", &header);
+    let mut group = vec![];
+    append(&mut group, b"colr", &[1, 0, 0, 0, 0, 0, 17]);
+    let mut reference = b"cgrp".to_vec();
+    reference.extend(table(&[(0, 6, 1), (6, 9, 1)]));
+    let mut layer = vec![];
+    append(&mut layer, b"cref", &reference);
+    append(&mut file, b"jplh", &layer);
+    append(&mut file, b"jp2c", &stream);
+    append(&mut file, b"dtbl", &references(&["color"]));
+    let render = |data: &[u8], limit| {
+        let mut parsed = JpxFile::parse(&file).unwrap();
+        parsed.resolve_references(|_| Some(data));
+        parsed.decode_layer_rgba(0, limit, Default::default())
+    };
+    let limit = stream.len() + group.len();
+    assert_eq!(render(&group, limit).unwrap(), [[42, 42, 42, 255]]);
+    assert!(render(&group, limit - 1).is_err());
+    group[4..8].copy_from_slice(b"cref");
+    assert!(render(&group, limit).is_err());
+}
+
+#[test]
+fn externalization_preserves_fragmented_layer_color() {
+    use jpeg2k::{encode_jpx, externalize_jpx_selected, JpxFragment, JpxFragmentStorage, JpxLayer};
+    let mut stream = vec![];
+    let mut opts = Jpeg2kOptions::default();
+    opts.num_decomp_levels = 0;
+    opts.precision = 8;
+    jpeg2k::encode(&[100], 1, 1, &opts, &mut stream).unwrap();
+    let mut file = vec![];
+    encode_jpx(&[JpxLayer::new(&stream)], 1, 1, None, &mut file).unwrap();
+    let layer = file.windows(4).position(|b| b == b"jplh").unwrap() - 4;
+    let mut group = vec![];
+    append(&mut group, b"colr", &[1, 0, 0, 0, 0, 0, 17]);
+    let make_layer = |start| {
+        let mut reference = b"cgrp".to_vec();
+        reference.extend(table(&[(start, 6, 0), (start + 14, 9, 0)]));
+        let mut fields = vec![];
+        append(&mut fields, b"cref", &reference);
+        let mut header = vec![];
+        append(&mut header, b"jplh", &fields);
+        header
+    };
+    file.truncate(layer);
+    let start = (layer + make_layer(0).len() + 8 + stream.len() + 8) as u64;
+    file.extend(make_layer(start));
+    append(&mut file, b"jp2c", &stream);
+    append(&mut file, b"mdat", &group[..6]);
+    append(&mut file, b"mdat", &group[6..]);
+    let parts = [JpxFragment {
+        url: "image.j2k",
+        offset: 0,
+        length: stream.len() as u32,
+    }];
+    let rewritten =
+        externalize_jpx_selected(&file, &[Some(&parts)], JpxFragmentStorage::Local).unwrap();
+    for data in [&file, &rewritten] {
+        let mut parsed = JpxFile::parse(data).unwrap();
+        parsed.resolve_references(|_| Some(&stream));
+        assert_eq!(
+            parsed
+                .decode_layer_rgba(0, stream.len() + group.len(), Default::default())
+                .unwrap(),
+            [[100, 100, 100, 255]]
+        );
+    }
+}
+
+#[test]
+fn inline_color_group_can_reference_a_color_specification() {
+    let mut stream = vec![];
+    let mut opts = Jpeg2kOptions::default();
+    opts.num_decomp_levels = 0;
+    opts.precision = 8;
+    jpeg2k::encode(&[73], 1, 1, &opts, &mut stream).unwrap();
+    let mut file = prefix();
+    let mut header = vec![];
+    append(
+        &mut header,
+        b"ihdr",
+        &[0, 0, 0, 1, 0, 0, 0, 1, 0, 1, 7, 7, 0, 0],
+    );
+    append(&mut file, b"jpch", &header);
+    let offset = file.len() as u64 + 8;
+    append(&mut file, b"free", &[1, 0, 0, 0, 0, 0, 17]);
+    let mut reference = b"colr".to_vec();
+    reference.extend(table(&[(offset, 7, 0)]));
+    let mut group = vec![];
+    append(&mut group, b"cref", &reference);
+    let mut layer = vec![];
+    append(&mut layer, b"cgrp", &group);
+    append(&mut file, b"jplh", &layer);
+    append(&mut file, b"jp2c", &stream);
+    let parsed = JpxFile::parse(&file).unwrap();
+    let limit = stream.len() + 7;
+    assert_eq!(
+        parsed
+            .decode_layer_rgba(0, limit, Default::default())
+            .unwrap(),
+        [[73, 73, 73, 255]]
+    );
+    assert!(parsed
+        .decode_layer_rgba(0, limit - 1, Default::default())
+        .is_err());
 }

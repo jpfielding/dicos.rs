@@ -1,3 +1,4 @@
+mod annex_i;
 use jpegls::{decode_image, encode_image, EncodeOptions, LiftingStep, LiftingTransform};
 
 fn options() -> EncodeOptions {
@@ -164,8 +165,33 @@ fn late_lifting_marker_checks_previous_scans() {
         let last = bytes.windows(2).rposition(|w| w == [255, 218]).unwrap();
         bytes.splice(last..last, transform);
         assert_eq!(decode_image(&bytes).unwrap().samples, [150; 16]);
+        let region = jpegls::Region {
+            x: 1,
+            y: 1,
+            width: 1,
+            height: 1,
+        };
+        let mut pixel = [0; 4];
+        jpegls::decode_region_into(
+            &bytes,
+            region,
+            &mut pixel,
+            4,
+            jpegls::InterleaveMode::Sample,
+        )
+        .unwrap();
+        assert_eq!(pixel, [150; 4]);
         bytes[last + 6] = 240;
         assert!(decode_image(&bytes).is_err());
+        assert!(jpegls::decode_region_into(
+            &bytes,
+            region,
+            &mut pixel,
+            4,
+            jpegls::InterleaveMode::Sample
+        )
+        .is_err());
+        assert_eq!(pixel, [150; 4]);
     }
 }
 
@@ -262,6 +288,7 @@ fn itu_color_transform() {
     assert!(decoded.samples == planes);
     let mut out = vec![];
     encode_image(&planes, 256, 256, 3, &options(), &mut out).unwrap();
+    annex_i::check_incremental(&planes, &options(), &out);
     assert!(
         out == data,
         "first difference {:?}",
@@ -371,5 +398,6 @@ fn renamed_annex_i_components() {
     opts.scans = image.scans;
     let mut encoded = vec![];
     encode_image(&image.samples, 256, 256, 3, &opts, &mut encoded).unwrap();
+    annex_i::check_incremental(&image.samples, &opts, &encoded);
     assert!(encoded == data);
 }

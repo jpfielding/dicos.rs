@@ -5,11 +5,11 @@
 //! [`App`](crate::app::App). It is composed of focused sub-structs rather than
 //! being a single flat god-struct:
 //!
-//! - [`VolumeLibrary`] — loaded volume layers and selection state.
-//! - [`TransferState`] — transfer-function preset, bands, and debounce timing.
+//! - `VolumeLibrary` — loaded volume layers and selection state.
+//! - `TransferState` — transfer-function preset, bands, and debounce timing.
 //! - [`RenderSettings`] — plain-data 3D render parameters (shared with the
 //!   renderer).
-//! - [`UiActions`] — transient flags set by UI closures and drained by
+//! - `UiActions` — transient flags set by UI closures and drained by
 //!   [`App::render`](crate::app::App::render).
 
 use crate::app::VolumeLayer;

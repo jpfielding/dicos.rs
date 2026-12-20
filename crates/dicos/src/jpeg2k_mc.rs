@@ -107,11 +107,12 @@ impl Dataset {
         let (w, h) = size;
         let (frames, channels) = shape;
         let bits = options.precision.into();
-        // Keep one-byte component indices and bound temporary plane storage.
+        // Fixed arrays can require wide component indices. Keep automatic
+        // grouping unchanged when no transform specifies a collection size.
         let samples = (w as usize * h as usize)
             .checked_mul(channels)
             .ok_or_else(|| invalid("collection dimensions"))?;
-        let limit = collection_limit(samples, channels);
+        let limit = (16384 / channels).min((COLLECTION_SAMPLES / samples).max(1));
         let mut fixed = None;
         for transform in
             std::iter::once(&options.part2_transform).chain(options.part2_tile_transforms.values())
@@ -131,7 +132,7 @@ impl Dataset {
                 fixed = Some(n);
             }
         }
-        let group = fixed.unwrap_or(limit);
+        let group = fixed.unwrap_or_else(|| collection_limit(samples, channels));
         let mut streams = Vec::new();
         for start in (0..frames).step_by(group) {
             encode_group(
@@ -220,7 +221,7 @@ impl Dataset {
         // A rectangular matrix may use more coded planes than outputs.
         // Keep expected_layout exact and bound additional coded samples by
         // the same collection budget and component count as the writer.
-        let extra_limit = area.saturating_mul(256).min(COLLECTION_SAMPLES);
+        let extra_limit = area.saturating_mul(16384).min(COLLECTION_SAMPLES);
         let image = self.jpeg2k_image(stream, area, count, reduce, |data, mut opts| {
             // Annex J may decorrelate like channels across frames even
             // when the decoded Y, Cb and Cr planes must stay independent.

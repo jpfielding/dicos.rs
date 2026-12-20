@@ -802,3 +802,98 @@ fn hp_precision_is_independent_of_preset_maximum() {
     bytes[6] = 12;
     assert!(decode_image(&bytes).is_err());
 }
+
+#[test]
+fn scan_order_preserves_unequal_line_groups_without_padding() {
+    use jpegls::{encode_sampled_image, InterleaveMode::*, ScanSpec};
+    let mut opts = EncodeOptions::default();
+    opts.scans = vec![
+        ScanSpec {
+            components: vec![1, 0],
+            interleave_mode: Line,
+            near: 0,
+            point_transform: 0,
+        },
+        ScanSpec {
+            components: vec![2],
+            interleave_mode: Planar,
+            near: 0,
+            point_transform: 0,
+        },
+    ];
+    for precision in [8, 12] {
+        opts.precision = Some(precision);
+        let samples: Vec<u16> = (0..27).map(|i| i << (precision - 8)).collect();
+        let mut data = vec![];
+        encode_sampled_image(&samples, 5, 3, &[(2, 2), (1, 1), (1, 1)], &opts, &mut data).unwrap();
+        let mut expected = vec![];
+        for i in (15..18)
+            .chain(0..10)
+            .chain(18..21)
+            .chain(10..15)
+            .chain(21..27)
+        {
+            if precision == 8 {
+                expected.push(samples[i] as u8);
+            } else {
+                expected.extend(samples[i].to_ne_bytes());
+            }
+        }
+        let mut dest = vec![255; expected.len() + 1];
+        let decoder = DecodeImageOptions::default();
+        assert!(decoder
+            .decode_scan_order_into(&data, &mut dest[..expected.len() - 1])
+            .is_err());
+        assert!(dest.iter().all(|&v| v == 255));
+        assert_eq!(
+            decoder.decode_scan_order_into(&data, &mut dest).unwrap(),
+            expected.len()
+        );
+        expected.push(255);
+        assert_eq!(dest, expected);
+    }
+}
+
+#[test]
+fn packed_sample_scan_follows_partial_line_group() {
+    use jpegls::{encode_sampled_image, InterleaveMode::*, ScanSpec};
+    let mut opts = EncodeOptions::default();
+    opts.precision = Some(8);
+    opts.scans = vec![
+        ScanSpec {
+            components: vec![0, 2],
+            interleave_mode: Line,
+            near: 0,
+            point_transform: 0,
+        },
+        ScanSpec {
+            components: vec![3, 1],
+            interleave_mode: Sample,
+            near: 0,
+            point_transform: 0,
+        },
+    ];
+    // A 5x3 plane and three 3x2 planes. The last line group has one full
+    // resolution row, then the next scan switches to pixel interleaving.
+    let mut data = vec![];
+    encode_sampled_image(
+        &(0..33).collect::<Vec<_>>(),
+        5,
+        3,
+        &[(2, 2), (1, 1), (1, 1), (1, 1)],
+        &opts,
+        &mut data,
+    )
+    .unwrap();
+    let mut dest = [255; 33];
+    let written = DecodeImageOptions::default()
+        .decode_scan_order_into(&data, &mut dest)
+        .unwrap();
+    assert_eq!(written, dest.len());
+    assert_eq!(&dest[..13], &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 21, 22, 23]);
+    assert_eq!(&dest[13..21], &[10, 11, 12, 13, 14, 24, 25, 26]);
+    assert_eq!(
+        &dest[21..],
+        &[27, 15, 28, 16, 29, 17, 30, 18, 31, 19, 32, 20]
+    );
+}

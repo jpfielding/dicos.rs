@@ -6,6 +6,38 @@ use super::{
     PlanarImage,
 };
 
+/// Full-resolution layer geometry before composition, cropping or rotation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JpxLayerInfo {
+    /// Width of the common layer grid in pixels.
+    pub width: u32,
+    /// Height of the common layer grid in pixels.
+    pub height: u32,
+    /// Whether this layer has an explicit Codestream Registration box.
+    pub registered: bool,
+    /// Sources in layer channel order, including separate opacity streams.
+    pub sources: Vec<JpxSourceInfo>,
+}
+
+/// Registration of one codestream on a compositing layer's grid.
+/// Each pair is horizontal then vertical. A source coordinate maps to
+/// `(offset + coordinate * step) / grid` on each axis.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JpxSourceInfo {
+    /// Resolved zero-based index for [JpxFile::codestream].
+    pub codestream: usize,
+    /// Width declared by the source image header, before registration.
+    pub width: u32,
+    /// Height declared by the source image header, before registration.
+    pub height: u32,
+    /// Registration units per layer pixel.
+    pub grid: (u16, u16),
+    /// Registration units per source pixel.
+    pub step: (u8, u8),
+    /// Source origin in registration units.
+    pub offset: (u8, u8),
+}
+
 pub(super) struct Layer<'a> {
     pub fields: Fields<'a>,
     pub sources: Vec<Source<'a>>,
@@ -23,14 +55,14 @@ pub(super) struct Source<'a> {
 }
 
 #[derive(Clone, Copy)]
-struct Axis {
-    grid: u16,
-    step: u8,
-    offset: u8,
+pub(super) struct Axis {
+    pub(super) grid: u16,
+    pub(super) step: u8,
+    pub(super) offset: u8,
 }
 
 impl Axis {
-    fn extent(self, size: u32) -> Result<u64, CodecError> {
+    pub(super) fn extent(self, size: u32) -> Result<u64, CodecError> {
         if self.step == 0 || u16::from(self.offset) >= self.grid || size == 0 {
             return Err(invalid());
         }
@@ -130,21 +162,72 @@ impl<'a> JpxFile<'a> {
         index: usize,
         max_bytes: usize,
     ) -> Result<(u32, u32), CodecError> {
-        let layer = self.layer(index, max_bytes)?;
+        let layer = self.layer(index, max_bytes, &mut None)?;
         Ok((layer.width, layer.height))
+    }
+
+    /// Inspect a zero-based layer and its source geometry from headers alone.
+    /// Only cross-referenced header payloads count against `max_bytes`.
+    /// This does not read codestreams or check that their dimensions agree
+    /// with the headers. Unregistered layers have one identity-mapped source.
+    pub fn layer_info(&self, index: usize, max_bytes: usize) -> Result<JpxLayerInfo, CodecError> {
+        self.read_layer_info(index, max_bytes, None)
+    }
+
+    /// Like [Self::layer_info], reading unbound header fragments via
+    /// [Self::codestream_with_ranges]'s callback protocol. No codestream
+    /// fragments are requested.
+    pub fn layer_info_with_ranges(
+        &self,
+        index: usize,
+        max_bytes: usize,
+        mut read: impl FnMut(&str, u64, &mut [u8]) -> std::io::Result<()>,
+    ) -> Result<JpxLayerInfo, CodecError> {
+        self.read_layer_info(index, max_bytes, Some(&mut read))
+    }
+
+    fn read_layer_info(
+        &self,
+        index: usize,
+        max_bytes: usize,
+        mut read: Option<&mut super::RangeReader<'_>>,
+    ) -> Result<JpxLayerInfo, CodecError> {
+        let layer = self.layer(index, max_bytes, &mut read)?;
+        let sources = layer
+            .sources
+            .into_iter()
+            .map(|source| {
+                let [x, y] = source.axes;
+                JpxSourceInfo {
+                    codestream: source.id,
+                    width: source.size[0],
+                    height: source.size[1],
+                    grid: (x.grid, y.grid),
+                    step: (x.step, y.step),
+                    offset: (x.offset, y.offset),
+                }
+            })
+            .collect();
+        Ok(JpxLayerInfo {
+            width: layer.width,
+            height: layer.height,
+            registered: layer.registered,
+            sources,
+        })
     }
 
     pub(super) fn layer(
         &self,
         index: usize,
         mut remaining: usize,
+        read: &mut Option<&mut super::RangeReader<'_>>,
     ) -> Result<Layer<'a>, CodecError> {
         if index >= self.layer_count() {
             return Err(invalid());
         }
         let mut fields = Fields::new();
         if let Some(body) = self.header {
-            self.collect_fields(body, false, &mut remaining, &mut fields)?;
+            self.collect_fields(body, false, &mut remaining, &mut fields, read)?;
         }
         let extension = self.extension_for_layer(index);
         let layer_header = match extension {
@@ -155,7 +238,7 @@ impl<'a> JpxFile<'a> {
         };
         if let Some(body) = layer_header {
             let mut local = Fields::new();
-            self.collect_fields(body, false, &mut remaining, &mut local)?;
+            self.collect_fields(body, false, &mut remaining, &mut local, read)?;
             if local.contains_key(b"opct") {
                 fields.remove(b"cdef");
             }
@@ -204,7 +287,7 @@ impl<'a> JpxFile<'a> {
             }
             let mut local = Fields::new();
             if let Some(body) = self.stream_header(id) {
-                self.collect_fields(body, false, &mut remaining, &mut local)?;
+                self.collect_fields(body, false, &mut remaining, &mut local, read)?;
             }
             let image = local
                 .get(b"ihdr")
@@ -255,6 +338,7 @@ impl Layer<'_> {
         file: &JpxFile<'_>,
         mut opts: DecodeOptions,
         channels: usize,
+        mut read: Option<&mut super::RangeReader<'_>>,
     ) -> Result<PlanarImage<S>, CodecError> {
         let mut remaining = opts
             .max_samples
@@ -274,9 +358,10 @@ impl Layer<'_> {
         let mut components = Vec::new();
         let mut bytes = self.stream_budget;
         for source in &self.sources {
-            let stream = file.codestream(source.id, bytes)?;
+            let stream = file.read_codestream(source.id, bytes, read.as_deref_mut())?;
             bytes -= stream.len();
             opts.max_samples = Some(remaining);
+            let opts = file.stream_options(&stream, opts);
             let parsed = validated_header::<S>(&stream, 0, 0, opts, 0)?;
             if [parsed.img_w, parsed.img_h] != source.size {
                 return Err(invalid());

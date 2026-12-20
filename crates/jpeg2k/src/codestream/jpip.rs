@@ -90,8 +90,26 @@ impl JpipStream {
         order: &[u16],
     ) -> Result<super::PlanarImage<u64>, CodecError> {
         match self {
-            Self::Jpt => decode_jpt(csn, responses, opts, window, Some(order)),
-            Self::Jpp => decode_jpp(csn, responses, opts, window, Some(order)),
+            Self::Jpt => decode_jpt(csn, responses, opts, window, Some(order), None),
+            Self::Jpp => decode_jpp(csn, responses, opts, window, Some(order), None),
+        }
+    }
+
+    /// Select coded components using the trusted order of [Self::decode_with_order].
+    /// As in [super::decode_components64], output follows the requested order
+    /// and skips inverse component transforms.
+    pub fn decode_components_with_order(
+        self,
+        csn: u64,
+        responses: &[&[u8]],
+        opts: super::DecodeOptions,
+        components: &[usize],
+        window: Option<(Range<u32>, Range<u32>)>,
+        order: &[u16],
+    ) -> Result<super::PlanarImage<u64>, CodecError> {
+        match self {
+            Self::Jpt => decode_jpt(csn, responses, opts, window, Some(order), Some(components)),
+            Self::Jpp => decode_jpp(csn, responses, opts, window, Some(order), Some(components)),
         }
     }
 
@@ -393,28 +411,39 @@ fn tile_header(out: &mut Vec<u8>, tile: u16, data: &[u8]) -> Result<u8, CodecErr
     }
 }
 
-// Return the number of parts and trailing bytes of an unfinished SOT.
+// Return the number of usable parts and bytes of an unfinished tile header.
 fn tile_parts(mut data: &mut [u8], tile: u16, prefix: bool) -> Result<(usize, usize), CodecError> {
     let mut part = 0usize;
     let mut declared = None;
     while !data.is_empty() {
-        if prefix && data.len() < 14 {
-            break;
+        if declared.is_some_and(|n| part >= n) {
+            return Err(invalid());
         }
-        let mut reader = ByteReader::new(data);
-        if reader.read_u16()? != MARKER_SOT
-            || reader.read_u16()? != 10
-            || reader.read_u16()? != tile
+        // Validate each SOT field as soon as enough bytes have arrived.
+        // The tile bin fixes Isot even when only its high byte is present.
+        let [hi, lo] = tile.to_be_bytes();
+        let start = [0xff, 0x90, 0, 10, hi, lo];
+        let n = data.len().min(start.len());
+        if data[..n] != start[..n]
+            || data
+                .get(10)
+                .is_some_and(|&index| usize::from(index) != part)
+            || (!prefix && data.len() < 12)
         {
             return Err(invalid());
         }
-        let mut size = reader.read_u32()? as usize;
-        if usize::from(reader.read_u8()?) != part {
+        let Some(length) = data.get(6..10) else { break };
+        let mut size = u32::from_be_bytes(length.try_into().unwrap()) as usize;
+        if (1..14).contains(&size) {
             return Err(invalid());
         }
-        let total = usize::from(reader.read_u8()?);
-        if total != 0 && declared.replace(total).is_some_and(|n| n != total) {
+        let Some(&total) = data.get(11) else { break };
+        let total = usize::from(total);
+        if total != 0 && (total <= part || declared.replace(total).is_some_and(|n| n != total)) {
             return Err(invalid());
+        }
+        if prefix && super::partial::incomplete_header(data, size) {
+            break;
         }
         // A final Psot of zero runs to EOC in the original stream. After
         // sorting by tile index it may no longer be the final tile-part.
@@ -458,7 +487,7 @@ fn omitted_part(out: &mut Vec<u8>, tile: u16, index: u8) -> Result<(), CodecErro
 /// the tile-parts account for every record.
 /// Decode the result to validate packets.
 pub fn reassemble_jpt(csn: u64, responses: &[&[u8]]) -> Result<Vec<u8>, CodecError> {
-    jpt_data(csn, responses, Default::default(), None, None).map(|data| data.bytes)
+    jpt_data(csn, responses, Default::default(), None, None, false).map(|data| data.bytes)
 }
 
 /// Like [reassemble_jpt], using the original zero-based tile index of each
@@ -470,7 +499,7 @@ pub fn reassemble_jpt_with_order(
     responses: &[&[u8]],
     order: &[u16],
 ) -> Result<Vec<u8>, CodecError> {
-    jpt_data(csn, responses, Default::default(), None, Some(order)).map(|data| data.bytes)
+    jpt_data(csn, responses, Default::default(), None, Some(order), false).map(|data| data.bytes)
 }
 
 /// Decode JPT responses, allowing contiguous prefixes through all packets
@@ -481,7 +510,7 @@ pub fn decode_jpt_planar64(
     responses: &[&[u8]],
     opts: super::DecodeOptions,
 ) -> Result<super::PlanarImage<u64>, CodecError> {
-    decode_jpt(csn, responses, opts, None, None)
+    decode_jpt(csn, responses, opts, None, None, None)
 }
 
 /// Decode a JPT region in the same reduced coordinates as [decode_jpp_window64].
@@ -495,25 +524,55 @@ pub fn decode_jpt_window64(
     x: Range<u32>,
     y: Range<u32>,
 ) -> Result<super::PlanarImage<u64>, CodecError> {
-    decode_jpt(csn, responses, opts, Some((x, y)), None)
+    decode_jpt(csn, responses, opts, Some((x, y)), None, None)
+}
+
+/// Decode distinct coded JPT components in caller order without inverse
+/// component transforms. Supply contiguous tile prefixes through the last required packet.
+/// A full-quality request for every component still requires complete tiles.
+pub fn decode_jpt_components64(
+    csn: u64,
+    responses: &[&[u8]],
+    opts: super::DecodeOptions,
+    components: &[usize],
+) -> Result<super::PlanarImage<u64>, CodecError> {
+    decode_jpt(csn, responses, opts, None, None, Some(components))
+}
+
+/// Combine [decode_jpt_components64] with the reduced, half-open coordinates
+/// of [decode_jpt_window64].
+pub fn decode_jpt_window_components64(
+    csn: u64,
+    responses: &[&[u8]],
+    opts: super::DecodeOptions,
+    components: &[usize],
+    x: Range<u32>,
+    y: Range<u32>,
+) -> Result<super::PlanarImage<u64>, CodecError> {
+    decode_jpt(csn, responses, opts, Some((x, y)), None, Some(components))
 }
 
 fn decode_jpt(
     csn: u64,
     responses: &[&[u8]],
-    opts: super::DecodeOptions,
+    mut opts: super::DecodeOptions,
     window: Option<(Range<u32>, Range<u32>)>,
     external: Option<&[u16]>,
+    components: Option<&[usize]>,
 ) -> Result<super::PlanarImage<u64>, CodecError> {
+    // A short response must not masquerade as a complete preview.
+    opts.conceal_packet_errors = false;
     if opts.legacy == super::LegacyPolicy::LegacyOnly {
         return Err(CodecError::Unsupported("legacy JPT".into()));
     }
-    let data = jpt_data(csn, responses, opts, window, external)?;
+    let data = jpt_data(csn, responses, opts, window, external, components.is_some())?;
     let mut parsed = super::validated_header::<u64>(&data.bytes, 0, 0, opts, 0)?;
+    let subset = components.is_some_and(|ids| ids.len() < parsed.coded().len());
     for i in data.prefixes {
         let tile = &mut parsed.tiles[i];
         let layers = tile.cod.as_ref().unwrap_or(&parsed.cod).num_layers;
-        if opts.reduce == 0
+        if !subset
+            && opts.read_skip() == 0
             && tile.bounds.intersect(data.bounds) == tile.bounds
             && opts.max_layers.is_none_or(|n| n.get() >= layers)
         {
@@ -521,7 +580,7 @@ fn decode_jpt(
         }
         tile.jpt_prefix = true;
     }
-    super::decode_window(&parsed, opts, data.bounds)
+    decode_planes(&parsed, opts, data.bounds, components)
 }
 
 /// Decode a half-open window of a standard JPEG 2000 codestream. Coordinates
@@ -553,6 +612,7 @@ fn jpt_data(
     opts: super::DecodeOptions,
     window: Option<(Range<u32>, Range<u32>)>,
     external: Option<&[u16]>,
+    selecting: bool,
 ) -> Result<JptData, CodecError> {
     let reduce = opts.reduce;
     let pieces = messages(csn, responses)?;
@@ -584,7 +644,11 @@ fn jpt_data(
         if !outside(i) {
             let prefix = !append_prefix(&mut out, bin)?;
             if prefix {
-                if reduce == 0 && bounds == full && opts.max_layers.is_none() {
+                if !selecting
+                    && opts.read_skip() == 0
+                    && bounds == full
+                    && opts.max_layers.is_none()
+                {
                     return Err(invalid());
                 }
                 prefixes.push(i);
@@ -667,7 +731,7 @@ fn jpt_data(
 
 /// Decode complete image/jpp-stream responses for one wire codestream ID.
 /// Pass responses from one target, each including EOR. Requires a main
-/// header and every tile header. With `reduce`, finer precincts may be absent.
+/// header and every tile header. With `reduce` or `skip_read_resolutions`, finer precincts may be absent.
 /// With `max_layers` below the tile layer count, a contiguous prefix covering
 /// those layers suffices for each requested precinct. Supports inline and packed
 /// headers. PPM ordering follows [reassemble_jpt]. Separate PPT index sets with SOD.
@@ -677,7 +741,7 @@ pub fn decode_jpp_planar64(
     responses: &[&[u8]],
     opts: super::DecodeOptions,
 ) -> Result<super::PlanarImage<u64>, CodecError> {
-    decode_jpp(csn, responses, opts, None, None)
+    decode_jpp(csn, responses, opts, None, None, None)
 }
 
 /// Like [decode_jpp_planar64], with the original tile-part order for
@@ -689,7 +753,7 @@ pub fn decode_jpp_planar64_with_order(
     opts: super::DecodeOptions,
     order: &[u16],
 ) -> Result<super::PlanarImage<u64>, CodecError> {
-    decode_jpp(csn, responses, opts, None, Some(order))
+    decode_jpp(csn, responses, opts, None, Some(order), None)
 }
 
 /// Decode a nonempty, half-open window relative to the reduced image's
@@ -704,7 +768,7 @@ pub fn decode_jpp_window64(
     x: Range<u32>,
     y: Range<u32>,
 ) -> Result<super::PlanarImage<u64>, CodecError> {
-    decode_jpp(csn, responses, opts, Some((x, y)), None)
+    decode_jpp(csn, responses, opts, Some((x, y)), None, None)
 }
 
 fn reduced_bounds(grid: &[Rect], reduce: u8) -> Result<Rect, CodecError> {
@@ -720,7 +784,10 @@ fn reduced_bounds(grid: &[Rect], reduce: u8) -> Result<Rect, CodecError> {
     .reduced(reduce.into()))
 }
 
-fn window_bounds(full: Rect, window: Option<(Range<u32>, Range<u32>)>) -> Result<Rect, CodecError> {
+pub(super) fn window_bounds(
+    full: Rect,
+    window: Option<(Range<u32>, Range<u32>)>,
+) -> Result<Rect, CodecError> {
     let Some((x, y)) = window else {
         return Ok(full);
     };
@@ -737,12 +804,38 @@ fn window_bounds(full: Rect, window: Option<(Range<u32>, Range<u32>)>) -> Result
     })
 }
 
+/// Decode distinct coded JPP components in caller order without inverse
+/// component transforms. Precinct bins for unselected components may be omitted. Packed
+/// header streams must still contain the intervening packet headers.
+pub fn decode_jpp_components64(
+    csn: u64,
+    responses: &[&[u8]],
+    opts: super::DecodeOptions,
+    components: &[usize],
+) -> Result<super::PlanarImage<u64>, CodecError> {
+    decode_jpp(csn, responses, opts, None, None, Some(components))
+}
+
+/// Combine [decode_jpp_components64] with the reduced, half-open coordinates
+/// of [decode_jpp_window64].
+pub fn decode_jpp_window_components64(
+    csn: u64,
+    responses: &[&[u8]],
+    opts: super::DecodeOptions,
+    components: &[usize],
+    x: Range<u32>,
+    y: Range<u32>,
+) -> Result<super::PlanarImage<u64>, CodecError> {
+    decode_jpp(csn, responses, opts, Some((x, y)), None, Some(components))
+}
+
 fn decode_jpp(
     csn: u64,
     responses: &[&[u8]],
     opts: super::DecodeOptions,
     window: Option<(Range<u32>, Range<u32>)>,
     external: Option<&[u16]>,
+    components: Option<&[usize]>,
 ) -> Result<super::PlanarImage<u64>, CodecError> {
     if opts.legacy == super::LegacyPolicy::LegacyOnly {
         return Err(CodecError::Unsupported("legacy JPP".into()));
@@ -841,5 +934,20 @@ fn decode_jpp(
             crate::tile::PrecinctBin { data, complete },
         );
     }
-    super::decode_window(&parsed, opts, bounds)
+    decode_planes(&parsed, opts, bounds, components)
+}
+
+fn decode_planes(
+    parsed: &super::Parsed<'_>,
+    opts: super::DecodeOptions,
+    bounds: Rect,
+    components: Option<&[usize]>,
+) -> Result<super::PlanarImage<u64>, CodecError> {
+    if let Some(ids) = components {
+        super::selected_image(parsed.coded(), ids, bounds, |mask| {
+            super::decode_region(parsed, opts, bounds, Some(mask))
+        })
+    } else {
+        super::decode_window(parsed, opts, bounds)
+    }
 }

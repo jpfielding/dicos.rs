@@ -9,7 +9,7 @@ use crate::{
 
 enum Stream<'a> {
     Write(Encoder, &'a [u16], u8),
-    Read(Decoder<'a>, &'a mut [u16]),
+    Read(Decoder<'a>, crate::decode::ScanOutput<'a>),
 }
 impl Stream<'_> {
     fn bit(&mut self, ctx: &mut Context, value: bool) -> Result<bool, CodecError> {
@@ -287,14 +287,15 @@ impl Line {
             ],
         )?;
         self.current[x + 1] = rx;
-        if self.y < p.height {
-            if let Stream::Read(_, dst) = stream {
-                dst[position] = rx as u16;
-            }
-        }
         Ok(())
     }
-    fn end(&mut self) {
+    fn end(&mut self, stream: &mut Stream<'_>) {
+        let p = self.plane;
+        if self.y < p.height {
+            if let Stream::Read(_, dst) = stream {
+                dst.write_row(p.offset + self.y * p.width, &self.current[1..=p.width]);
+            }
+        }
         std::mem::swap(&mut self.previous, &mut self.current);
         self.y += 1;
     }
@@ -405,7 +406,7 @@ fn process(
                 }
             }
             for line in &mut lines {
-                line.end();
+                line.end(stream);
             }
         } else {
             for line in &mut lines {
@@ -414,7 +415,7 @@ fn process(
                     for x in 0..line.plane.width {
                         line.pixel(x, &mut model, stream)?;
                     }
-                    line.end();
+                    line.end(stream);
                 }
             }
         }
@@ -439,7 +440,7 @@ pub(crate) fn encode(
 }
 pub(crate) fn decode(
     data: &[u8],
-    dst: &mut [u16],
+    dst: crate::decode::ScanOutput<'_>,
     planes: &[Plane],
     ctx: ContextModel,
     ilv: u8,

@@ -1,3 +1,63 @@
+use crate::error::CodecError;
+use std::io::Read;
+
+fn run_length(n: i8, written: usize, row_width: usize) -> Result<usize, PackBitsError> {
+    let count = usize::from(n.unsigned_abs()) + 1;
+    if row_width != 0 && count > row_width - written % row_width {
+        return Err(PackBitsError::RowOverflow);
+    }
+    Ok(count)
+}
+
+/// Decode one PackBits segment from a potentially fragmented reader.
+///
+/// Start at the segment's first control byte. Include any zero pad in
+/// `compressed_len`. The destination must hold exactly one complete byte
+/// plane, with no row padding. Reads never cross the supplied segment
+/// boundary. On error the destination may have been partially written.
+/// Use a buffered reader for files.
+pub fn decode_segment_into(
+    reader: impl Read,
+    compressed_len: u64,
+    row_width: usize,
+    output: &mut [u8],
+) -> Result<(), CodecError> {
+    if row_width == 0 || output.is_empty() || output.len() % row_width != 0 {
+        return Err(CodecError::InvalidData("invalid RLE plane layout".into()));
+    }
+    let mut input = reader.take(compressed_len);
+    let mut written = 0;
+    let mut byte = [0];
+    while written < output.len() {
+        input.read_exact(&mut byte)?;
+        let control = byte[0] as i8;
+        if control == -128 {
+            continue;
+        }
+        let count = run_length(control, written, row_width)
+            .map_err(|e| CodecError::InvalidData(e.to_string()))?;
+        let run = &mut output[written..written + count];
+        if control >= 0 {
+            input.read_exact(run)?;
+        } else {
+            input.read_exact(&mut byte)?;
+            run.fill(byte[0]);
+        }
+        written += count;
+    }
+    if input.limit() == 1 {
+        input.read_exact(&mut byte)?;
+        if byte[0] == 0 {
+            return Ok(());
+        }
+    } else if input.limit() == 0 {
+        return Ok(());
+    }
+    Err(CodecError::InvalidData(
+        PackBitsError::TrailingData.to_string(),
+    ))
+}
+
 /// Encode data using the PackBits algorithm.
 ///
 /// PackBits is a simple run-length encoding scheme:
@@ -59,25 +119,23 @@ pub fn encode_row(data: &[u8], out: &mut Vec<u8>) {
 /// stops once that many bytes have been produced.
 #[cfg(test)]
 fn decode_packbits(data: &[u8], expected_len: usize) -> Result<Vec<u8>, PackBitsError> {
-    decode_segment(data, expected_len, 0)
+    let mut out = Vec::new();
+    decode_segment(data, expected_len, 0, |_, run| out.extend_from_slice(run))?;
+    Ok(out)
 }
 
 pub(crate) fn decode_segment(
     data: &[u8],
     expected_len: usize,
     row_width: usize,
-) -> Result<Vec<u8>, PackBitsError> {
-    let mut out = if expected_len > 0 {
-        Vec::with_capacity(expected_len.min(data.len().saturating_mul(64)))
-    } else {
-        Vec::new()
-    };
-
+    mut emit: impl FnMut(usize, &[u8]),
+) -> Result<usize, PackBitsError> {
+    let mut written = 0;
     let mut i = 0;
 
     while i < data.len() {
         // Stop if we've reached the expected output length
-        if expected_len > 0 && out.len() >= expected_len {
+        if expected_len > 0 && written >= expected_len {
             break;
         }
 
@@ -89,10 +147,7 @@ pub(crate) fn decode_segment(
             continue;
         }
 
-        let count = usize::from(n.unsigned_abs()) + 1;
-        if row_width != 0 && count > row_width - out.len() % row_width {
-            return Err(PackBitsError::RowOverflow);
-        }
+        let count = run_length(n, written, row_width)?;
         if n >= 0 {
             // Literal run: read (n + 1) bytes
             if i + count > data.len() {
@@ -102,7 +157,7 @@ pub(crate) fn decode_segment(
                     remaining: data.len() - i,
                 });
             }
-            out.extend_from_slice(&data[i..i + count]);
+            emit(written, &data[i..i + count]);
             i += count;
         } else {
             // Replicate run: repeat next byte (-n + 1) times
@@ -111,14 +166,15 @@ pub(crate) fn decode_segment(
             }
             let val = data[i];
             i += 1;
-            out.resize(out.len() + count, val);
+            emit(written, &[val; 128][..count]);
         }
+        written += count;
     }
 
     if row_width != 0 && !matches!(&data[i..], [] | [0]) {
         return Err(PackBitsError::TrailingData);
     }
-    Ok(out)
+    Ok(written)
 }
 
 /// Errors from PackBits decoding.

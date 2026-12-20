@@ -61,3 +61,28 @@ fn grayscale_requires_valid_dnl_at_scan_boundary() {
     data.insert(pos, 0xff);
     assert_eq!(decode(&data, 2, 3).unwrap().0, pixels);
 }
+
+#[test]
+fn complete_dnl_at_eof() {
+    let mut opts = EncodeOptions::default();
+    opts.defer_height = true;
+    let mut gray = Vec::new();
+    encode_with_options(&[1, 2, 3, 4], 2, 2, &opts, &mut gray).unwrap();
+    gray.truncate(marker(&gray, 0xdc) + 6);
+    assert_eq!(decode(&gray, 2, 2).unwrap().0, [1, 2, 3, 4]);
+
+    opts.separate_scans = true;
+    let mut rgb = Vec::new();
+    encode_rgb(&[[7, 8, 9]; 4], 2, 2, &opts, &mut rgb).unwrap();
+    rgb.truncate(marker(&rgb, 0xdc) + 6);
+    let decoder = jpegli::DecodeOptions::default();
+    assert!(decoder.decode_image(&rgb, 2, 2).is_err());
+    assert!(decoder.decode_preview(&rgb[..rgb.len() - 1], 2, 2).is_err());
+    let preview = decoder.decode_preview_sv1(&rgb, 2, 2).unwrap();
+    assert!(preview.incomplete);
+    assert_eq!(preview.image.planes[0].samples, [7; 4]);
+    assert_eq!(
+        preview.valid,
+        [vec![true; 4], vec![false; 4], vec![false; 4]]
+    );
+}

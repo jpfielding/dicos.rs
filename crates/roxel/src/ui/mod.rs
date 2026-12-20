@@ -1,18 +1,18 @@
 //! egui UI drawing.
 //!
-//! The layout adapts to the available logical size (see [`layout`]):
+//! The layout adapts to the available logical size (see `layout`):
 //!
 //! - Desktop: three areas, each a view or the study with its own controls.
-//!   - [`sidebar`] — left: the study (open, details, volumes, detections).
-//!   - [`controls`] — centre: the 3D view's header and its controls shelf.
-//!   - [`slice_panel`] — right: the 2D slice and its controls.
-//! - Phone portrait / landscape: the same content behind a tab bar ([`phone`]).
+//!   - `sidebar` — left: the study (open, details, volumes, detections).
+//!   - `controls` — centre: the 3D view's header and its controls shelf.
+//!   - `slice_panel` — right: the 2D slice and its controls.
+//! - Phone portrait / landscape: the same content behind a tab bar (`phone`).
 //!
 //! "Focus volume" and "Focus slice" are one pattern: the view takes the whole
 //! workspace in place, keeps its own controls, and "Exit focus" (or Esc)
 //! returns.
 //!
-//! [`band_slider`] is the custom transfer-band range slider widget.
+//! `band_slider` is the custom transfer-band range slider widget.
 //!
 //! Each draw function takes `&mut UiState` so it can mutate viewer state without
 //! borrowing the whole [`App`](crate::app::App).

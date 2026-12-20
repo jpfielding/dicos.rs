@@ -87,7 +87,6 @@ impl<'a> Curve<'a> {
     }
 }
 
-// Inverse of the D50-adapted sRGB primaries (Little CMS sRGB profile).
 // Convert columns just once, before rendering any pixels.
 fn primary(tag: &[u8]) -> Result<[f64; 3], CodecError> {
     let Some(data) = tag.strip_prefix(b"XYZ \0\0\0\0") else {
@@ -98,12 +97,7 @@ fn primary(tag: &[u8]) -> Result<[f64; 3], CodecError> {
     }
     let mut br = ByteReader::new(data);
     let mut fixed = || br.read_u32().map(|n| f64::from(n as i32) / 65536.0);
-    let (x, y, z) = (fixed()?, fixed()?, fixed()?);
-    Ok([
-        3.1341863642368204 * x - 1.6172089589982757 * y - 0.4906940640063843 * z,
-        -0.9787485041906946 * x + 1.916130096773587 * y + 0.03343339915999565 * z,
-        0.0719639278022468 * x - 0.2289938734532033 * y + 1.4057537328964445 * z,
-    ])
+    Ok(super::d50_to_linear_rgb([fixed()?, fixed()?, fixed()?]))
 }
 
 pub(super) enum Profile<'a> {

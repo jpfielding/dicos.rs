@@ -38,30 +38,80 @@ fn sample_count(w: u32, h: u32, channels: usize) -> Result<usize, CodecError> {
 
 #[cfg(feature = "jpeg-xl-encode")]
 mod encode;
+#[cfg(all(feature = "jpeg-xl-encode", feature = "jpeg-xl-compression"))]
+pub use encode::recompress_jpeg_to_jpeg_xl_with_effort;
 #[cfg(feature = "jpeg-xl-encode")]
-pub use encode::{encode_jpeg_xl_cmyk, JpegXlPerceptual};
+pub use encode::{
+    encode_jpeg_xl_cmyk, encode_jpeg_xl_cmyk_with_convention, encode_jpeg_xl_near_lossless,
+    encode_jpeg_xl_with_upsampling, recompress_jpeg_to_jpeg_xl, transcode_jpeg_to_jpeg_xl,
+    JpegXlCodingTransform, JpegXlColorEncoding, JpegXlDecodingSpeed, JpegXlGainMap,
+    JpegXlGainMapFloats, JpegXlGainMapMetadata, JpegXlGainMapPixels, JpegXlGrain, JpegXlGroupOrder,
+    JpegXlInkConvention, JpegXlLossyModular, JpegXlOrientation, JpegXlPerceptual,
+    JpegXlQualityMetric, JpegXlSpeed,
+};
 mod modular;
 pub(crate) use modular::Modular;
 pub use modular::{
     encode_jpeg_xl_gray, encode_jpeg_xl_gray_alpha, encode_jpeg_xl_planar,
     encode_jpeg_xl_planar_f16, encode_jpeg_xl_planar_f32, encode_jpeg_xl_planar_float_bits,
-    encode_jpeg_xl_planar_with_metadata, encode_jpeg_xl_rgb, encode_jpeg_xl_rgba, JpegXlBlend,
-    JpegXlLayer, JpegXlReferences,
+    encode_jpeg_xl_planar_with_icc, encode_jpeg_xl_planar_with_metadata, encode_jpeg_xl_rgb,
+    encode_jpeg_xl_rgba, encode_jpeg_xl_strided, JpegXlBlend, JpegXlLayer, JpegXlModularOptions,
+    JpegXlReferences,
 };
 
+mod gain_map;
+#[cfg(feature = "jpeg-xl-encode")]
+mod gain_math;
+#[cfg(feature = "jpeg-xl-encode")]
+pub use decoder::decode_jpeg_xl_gain_map;
+mod gain_profile;
+pub use gain_map::{jpeg_xl_gain_map, with_jpeg_xl_gain_map, JpegXlGainMapBundle};
+pub use jxl_color::ColourEncoding as JpegXlAlternateColor;
+mod parts;
+pub use parts::{with_jpeg_xl_codestream_box, with_jpeg_xl_parts};
+
+#[cfg(feature = "jpeg-xl-reference")]
+mod basic_info;
 mod decoder;
+#[cfg(feature = "jpeg-xl-reference")]
+pub use basic_info::JpegXlBasicInfo;
+#[cfg(feature = "jpeg-xl-reference")]
+mod preview;
+#[cfg(feature = "jpeg-xl-reference")]
+mod profiles;
+#[cfg(feature = "jpeg-xl-reference")]
+mod progressive;
+#[cfg(feature = "jpeg-xl-reference")]
+mod seek;
+#[cfg(feature = "jpeg-xl-reference")]
+pub use preview::decode_jpeg_xl_preview;
+#[cfg(feature = "jpeg-xl-reference")]
+pub use progressive::JpegXlProgressiveDecoder;
+#[cfg(feature = "jpeg-xl-reference")]
+pub use seek::JpegXlFrameIndex;
+#[cfg(feature = "jpeg-xl-reference")]
+mod reference;
 pub use decoder::{
-    JpegXlAnimation, JpegXlBitDepth, JpegXlDecoder, JpegXlExtraChannel, JpegXlExtraChannelType,
-    JpegXlFrameInfo,
+    JpegXlAlphaMode, JpegXlAnimation, JpegXlBitDepth, JpegXlDecoder, JpegXlExtraChannel,
+    JpegXlExtraChannelType, JpegXlFrameInfo, JpegXlHdrType, JpegXlRegion, JpegXlToneMapping,
+};
+#[cfg(feature = "jpeg-xl-reference")]
+pub use reference::{
+    decode_jpeg_xl_extra_channel, decode_jpeg_xl_extra_channel_into, decode_jpeg_xl_frame,
+    decode_jpeg_xl_frames, decode_jpeg_xl_frames_with_selected_extra_channels, decode_jpeg_xl_rgba,
+    decode_jpeg_xl_rgba_into, JpegXlFrame,
 };
 
 fn read_image(data: &[u8]) -> Result<JxlImage, CodecError> {
-    // Read every box, including reconstruction metadata after the last frame.
+    read_image_inner(data, false)
+}
+
+fn read_image_inner(data: &[u8], prefix: bool) -> Result<JxlImage, CodecError> {
     let mut decoder = JxlImage::builder()
         .alloc_tracker(AllocTracker::with_limit(LIMIT))
         .build_uninit();
     let consumed = decoder.feed_bytes(data).map_err(backend)?;
-    if !matches!(&data[consumed..], [] | [0]) {
+    if !prefix && !matches!(&data[consumed..], [] | [0]) {
         return Err(invalid());
     }
     let jxl_oxide::InitializeResult::Initialized(mut image) =
@@ -69,6 +119,11 @@ fn read_image(data: &[u8]) -> Result<JxlImage, CodecError> {
     else {
         return Err(invalid());
     };
+    // Only the incremental renderer may use already loaded keyframes
+    // before the final frame and trailing boxes arrive.
+    if prefix && image.num_loaded_keyframes() > 0 {
+        return Ok(image);
+    }
     image.finalize().map_err(backend)?;
     if !image.is_loading_done() || image.num_loaded_keyframes() == 0 {
         return Err(CodecError::InvalidData("incomplete JPEG XL image".into()));
@@ -78,30 +133,59 @@ fn read_image(data: &[u8]) -> Result<JxlImage, CodecError> {
 
 // A lookup-table profile cannot be represented by the decoder's
 // built-in color encodings. XYB has no device samples to pass through.
-fn needs_linear_fallback(image: &JxlImage) -> Result<bool, CodecError> {
+fn xyb_profile(
+    image: &JxlImage,
+) -> Result<Option<jxl_oxide::ColorEncodingWithProfile>, CodecError> {
     if !image.image_header().metadata.xyb_encoded {
-        return Ok(false);
+        return Ok(None);
     }
-    let Some(icc) = image.original_icc() else {
-        return Ok(false);
-    };
-    let profile =
-        jxl_oxide::ColorEncodingWithProfile::with_icc(icc).map_err(|e| backend(Box::new(e)))?;
-    Ok(!profile.icc_profile().is_empty())
+    image
+        .original_icc()
+        .map(|icc| {
+            jxl_oxide::ColorEncodingWithProfile::with_icc(icc).map_err(|e| backend(Box::new(e)))
+        })
+        .transpose()
 }
 
-fn prepare_render(image: &mut JxlImage) -> Result<(), CodecError> {
-    if needs_linear_fallback(image)? {
-        use jxl_oxide::{color::TransferFunction, EnumColourEncoding, RenderingIntent};
-        let mut color = if image.pixel_format().is_grayscale() {
-            EnumColourEncoding::gray_srgb(RenderingIntent::Relative)
-        } else {
-            EnumColourEncoding::srgb(RenderingIntent::Relative)
-        };
-        color.tf = TransferFunction::Linear;
-        image.request_color_encoding(color);
+// Return the same target for explicit canvas replay as for backend rendering.
+fn prepare_render(
+    image: &mut JxlImage,
+) -> Result<Option<jxl_oxide::EnumColourEncoding>, CodecError> {
+    use jxl_color::{ColourEncoding, EnumColourEncoding, RenderingIntent, TransferFunction};
+    let metadata = &image.image_header().metadata;
+    if !metadata.xyb_encoded {
+        return Ok(None);
     }
-    Ok(())
+    if let ColourEncoding::Enum(color) = &metadata.colour_encoding {
+        return Ok(Some(color.clone()));
+    }
+    let profile = xyb_profile(image)?.ok_or_else(invalid)?;
+    if let ColourEncoding::Enum(color) = profile.encoding() {
+        return Ok(Some(color.clone()));
+    }
+    // A device LUT cannot be approximated by a linear blending space.
+    if (0..image.num_loaded_frames()).any(|i| {
+        image.frame(i).is_some_and(|frame| {
+            frame.header().blending_info.mode != jxl_oxide::frame::BlendMode::Replace
+        })
+    }) {
+        return Err(CodecError::Unsupported(
+            "JPEG XL blending requires the original ICC color space".into(),
+        ));
+    }
+    let mut color = if image.pixel_format().is_grayscale() {
+        EnumColourEncoding::gray_srgb(RenderingIntent::Relative)
+    } else {
+        EnumColourEncoding::srgb(RenderingIntent::Relative)
+    };
+    color.tf = TransferFunction::Linear;
+    image.request_color_encoding(color.clone());
+    Ok(Some(color))
+}
+
+fn gray_hlg(color: &jxl_color::EnumColourEncoding) -> bool {
+    color.colour_space == jxl_color::ColourSpace::Grey
+        && color.tf == jxl_color::TransferFunction::Hlg
 }
 
 struct Frame {
@@ -166,11 +250,29 @@ impl Frame {
     }
 
     fn samples<T>(mut self, word: impl Fn(u32) -> T) -> Result<Vec<T>, CodecError> {
-        prepare_render(&mut self.image)?;
         if self.bits as usize > std::mem::size_of::<T>() * 8 {
             return Err(invalid());
         }
         let n = sample_count(self.image.width(), self.image.height(), self.channels)?;
+        let max = (1u32 << self.bits) - 1;
+        let quantize =
+            |&v: &f32| word((f64::from(v.clamp(0., 1.)) * f64::from(max)).round() as u32);
+        let target = prepare_render(&mut self.image)?;
+        if target.as_ref().is_some_and(decoder::direct_transfer) {
+            // Frame::from_image excludes extra channels and animation.
+            let decoder = JpegXlDecoder::from_prepared(self.image, Vec::new(), target, None)?;
+            let planes = decoder.planar_frame(0)?;
+            if planes.len() != self.channels
+                || planes.iter().any(|p| p.data().len() != n / self.channels)
+            {
+                return Err(invalid());
+            }
+            let mut samples = Vec::with_capacity(n);
+            for i in 0..n / self.channels {
+                samples.extend(planes.iter().map(|p| quantize(&p.data()[i])));
+            }
+            return Ok(samples);
+        }
         let render = self.image.render_frame(0).map_err(backend)?;
         let mut stream = render.stream();
         if stream.channels() as usize != self.channels
@@ -180,7 +282,6 @@ impl Frame {
         }
         // The stream normalizes integer samples to [0,1]. Restore the coded
         // range. The monochrome reader handles two’s-complement sign extension.
-        let max = (1u32 << self.bits) - 1;
         let mut samples = Vec::with_capacity(n);
         let mut buf = [0f32; 4096];
         while samples.len() < n {
@@ -188,11 +289,7 @@ impl Frame {
             if len == 0 || len > n - samples.len() {
                 return Err(invalid());
             }
-            samples.extend(
-                buf[..len]
-                    .iter()
-                    .map(|&v| word((f64::from(v.clamp(0., 1.)) * f64::from(max)).round() as u32)),
-            );
+            samples.extend(buf[..len].iter().map(quantize));
         }
         Ok(samples)
     }
@@ -323,7 +420,8 @@ impl Dataset {
             .get(index)
             .ok_or_else(invalid)?;
         let mut frame = self.jxl_frame(data, 3, self.transfer_syntax().uid())?;
-        let linear_fallback = needs_linear_fallback(&frame.image)?;
+        let linear_fallback =
+            xyb_profile(&frame.image)?.is_some_and(|p| !p.icc_profile().is_empty());
         let image = &mut frame.image;
         // Linear fallback samples are not in the original device space.
         // Convert XYB directly, without an intermediate device transform.
@@ -465,24 +563,65 @@ impl Dataset {
 
     fn reconstruct(&self, data: &[u8], uid: &str) -> Result<(Vec<u8>, bool), DicosError> {
         let channels = usize::from(self.get_u16(tag::SAMPLES_PER_PIXEL).unwrap_or(0));
-        let mut frame = self.jxl_frame(data, channels, uid)?;
-        if matches!(
-            frame.image.jpeg_reconstruction_status(),
-            JpegReconstructionStatus::Available
-        ) && frame
-            .image
-            .frame_header(0)
-            .is_some_and(|h| h.encoding == Encoding::VarDct && h.flags == Default::default())
-        {
-            let offset = frame.image.frame_offset(0).ok_or_else(invalid)?;
-            drop(frame);
-            frame = self.jxl_frame(&skip_smoothing(data, offset)?, channels, uid)?;
-        }
-        let header = frame.image.frame_header(0).ok_or_else(invalid)?;
-        let mut output = JpegOutput::default();
-        frame.image.reconstruct_jpeg(&mut output).map_err(backend)?;
-        Ok((output.0, channels == 3 && header.do_ycbcr))
+        let (jpeg, ycbcr) = reconstruct_jpeg(data, |bytes| {
+            Ok(self.jxl_frame(bytes, channels, uid)?.image)
+        })?;
+        Ok((jpeg, channels == 3 && ycbcr))
     }
+}
+
+/// Restore the original JPEG bitstream from a standalone JPEG XL container.
+/// Requires JPEG reconstruction data. This preserves progressive scans and
+/// metadata without rendering pixels. Input and output are each limited to 512 MiB.
+pub fn reconstruct_jpeg_from_jpeg_xl(data: &[u8]) -> Result<Vec<u8>, CodecError> {
+    if data.len() > LIMIT || crate::jxl_header::container(data, &mut [], true).is_none() {
+        return Err(CodecError::InvalidData(
+            "expected a JPEG XL container with JPEG reconstruction data".into(),
+        ));
+    }
+    reconstruct_jpeg(data, |bytes| {
+        let image = read_image(bytes)?;
+        let channels = if image.pixel_format().is_grayscale() {
+            1
+        } else {
+            3
+        };
+        count(image.width(), image.height(), channels)?;
+        if image.num_loaded_frames() != 1 || image.image_header().metadata.animation.is_some() {
+            return Err(CodecError::InvalidData(
+                "expected a single JPEG XL frame".into(),
+            ));
+        }
+        Ok(image)
+    })
+    .map(|(jpeg, _)| jpeg)
+}
+
+fn reconstruct_jpeg(
+    data: &[u8],
+    read: impl Fn(&[u8]) -> Result<JxlImage, CodecError>,
+) -> Result<(Vec<u8>, bool), CodecError> {
+    let mut image = read(data)?;
+    if !matches!(
+        image.jpeg_reconstruction_status(),
+        JpegReconstructionStatus::Available
+    ) {
+        return Err(CodecError::InvalidData(
+            "JPEG reconstruction unavailable".into(),
+        ));
+    }
+    if image
+        .frame_header(0)
+        .is_some_and(|h| h.encoding == Encoding::VarDct && h.flags == Default::default())
+    {
+        let offset = image.frame_offset(0).ok_or_else(invalid)?;
+        drop(image);
+        image = read(&skip_smoothing(data, offset)?)?;
+    }
+    let header = image.frame_header(0).ok_or_else(invalid)?;
+    let mut output = JpegOutput::default();
+    image.reconstruct_jpeg(&mut output).map_err(backend)?;
+    Ok((output.0, header.do_ycbcr))
 }
 
 pub(crate) enum Adapter {
@@ -544,4 +683,258 @@ impl Codec for Adapter {
         )
         .ok_or_else(invalid)
     }
+}
+
+/// A borrowed JPEG XL container box without its size and type header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct JpegXlBox<'a> {
+    pub kind: [u8; 4],
+    pub payload: &'a [u8],
+}
+
+#[cfg(feature = "jpeg-xl-compression")]
+impl<'a> JpegXlBox<'a> {
+    /// Return the original type and payload, borrowing uncompressed boxes.
+    /// The output limit in bytes applies to both forms and is capped at 512 MiB.
+    /// A compressed box must contain exactly one standard Brotli stream.
+    pub fn decoded(
+        self,
+        limit: usize,
+    ) -> Result<([u8; 4], std::borrow::Cow<'a, [u8]>), CodecError> {
+        use brotli::{BrotliDecompressStream, BrotliResult, BrotliState, HeapAlloc};
+        use std::borrow::Cow;
+
+        let limit = limit.min(LIMIT);
+        let oversized = || CodecError::InvalidData("JPEG XL box exceeds output limit".into());
+        if self.kind != *b"brob" {
+            if self.payload.len() > limit {
+                return Err(oversized());
+            }
+            return Ok((self.kind, Cow::Borrowed(self.payload)));
+        }
+        let (kind, input) = self.payload.split_first_chunk::<4>().ok_or_else(invalid)?;
+        if kind[..3].eq_ignore_ascii_case(b"jxl") || matches!(kind, b"ftyp" | b"jbrd" | b"brob") {
+            return Err(CodecError::InvalidData(
+                "reserved compressed JPEG XL box type".into(),
+            ));
+        }
+        // A buffered Read adapter can consume bytes beyond the stream end.
+        let mut state = BrotliState::new_strict(
+            HeapAlloc::default(),
+            HeapAlloc::default(),
+            HeapAlloc::default(),
+        );
+        let mut remaining = input.len();
+        let mut offset = 0;
+        let mut total = 0;
+        let mut buf = [0; 8192];
+        let mut output = Vec::new();
+        loop {
+            let mut available = buf.len().min(limit - output.len() + 1);
+            let mut written = 0;
+            let result = BrotliDecompressStream(
+                &mut remaining,
+                &mut offset,
+                input,
+                &mut available,
+                &mut written,
+                &mut buf,
+                &mut total,
+                &mut state,
+            );
+            if written > limit - output.len() {
+                return Err(oversized());
+            }
+            output.extend_from_slice(&buf[..written]);
+            match result {
+                BrotliResult::ResultSuccess if remaining == 0 => {
+                    return Ok((*kind, Cow::Owned(output)))
+                }
+                BrotliResult::NeedsMoreOutput if written != 0 => (),
+                _ => {
+                    return Err(CodecError::InvalidData(
+                        "invalid JPEG XL Brotli stream".into(),
+                    ))
+                }
+            }
+        }
+    }
+}
+
+/// Iterate all top-level boxes in file order, including structural boxes.
+/// Raw codestreams have no boxes. Compressed boxes retain their `brob` type
+/// and encoded payload. This checks framing only and stops after one error.
+pub fn jpeg_xl_boxes(mut data: &[u8]) -> impl Iterator<Item = Result<JpegXlBox<'_>, CodecError>> {
+    let container = data.starts_with(b"\0\0\0\x0cJXL \r\n\x87\n");
+    let mut done = data.starts_with(&[255, 10]);
+    std::iter::from_fn(move || {
+        if done {
+            return None;
+        }
+        done = true;
+        if !container {
+            return Some(Err(invalid()));
+        }
+        let Some((header, size)) = crate::jxl_header::box_lengths(data) else {
+            return Some(Err(CodecError::InvalidData(
+                "invalid JPEG XL box length".into(),
+            )));
+        };
+        let (item, tail) = data.split_at(size);
+        data = tail;
+        done = tail.is_empty();
+        Some(Ok(JpegXlBox {
+            kind: item[4..8].try_into().unwrap(),
+            payload: &item[header..],
+        }))
+    })
+}
+
+/// Insert opaque application boxes in slice order before existing metadata
+/// and image data. Repeated types are allowed. Use [with_jpeg_xl_metadata]
+/// for Exif and XML. Structural and compression boxes are reserved.
+pub fn with_jpeg_xl_boxes(data: &[u8], boxes: &[JpegXlBox<'_>]) -> Result<Vec<u8>, CodecError> {
+    metadata_boxes(data, None, None, boxes, plain_box)
+}
+
+fn plain_box(
+    out: &mut Vec<u8>,
+    kind: &[u8; 4],
+    prefix: &[u8],
+    bytes: &[u8],
+) -> Result<(), CodecError> {
+    out.extend_from_slice(&((bytes.len() + prefix.len() + 8) as u32).to_be_bytes());
+    out.extend_from_slice(kind);
+    out.extend_from_slice(prefix);
+    out.extend_from_slice(bytes);
+    Ok(())
+}
+
+/// Add uncompressed Exif and XML (typically XMP) boxes to a standalone image.
+/// Supply Exif bytes beginning at the TIFF header. Payload contents are opaque.
+/// Existing boxes of the requested type are rejected to avoid ambiguity.
+/// Raw codestreams are wrapped in a Level 10 container.
+pub fn with_jpeg_xl_metadata(
+    data: &[u8],
+    exif: Option<&[u8]>,
+    xml: Option<&[u8]>,
+) -> Result<Vec<u8>, CodecError> {
+    metadata_boxes(data, exif, xml, &[], plain_box)
+}
+
+/// Like [with_jpeg_xl_metadata], but wrap each supplied box in a Brotli
+/// compressed `brob` box. The type stays outside the compressed stream.
+/// Both uncompressed input and the resulting container must fit in 512 MiB.
+#[cfg(feature = "jpeg-xl-compression")]
+pub fn with_jpeg_xl_compressed_metadata(
+    data: &[u8],
+    exif: Option<&[u8]>,
+    xml: Option<&[u8]>,
+) -> Result<Vec<u8>, CodecError> {
+    metadata_boxes(data, exif, xml, &[], compressed_box)
+}
+
+/// Like [with_jpeg_xl_boxes], but compress each payload in a separate `brob` box.
+#[cfg(feature = "jpeg-xl-compression")]
+pub fn with_jpeg_xl_compressed_boxes(
+    data: &[u8],
+    boxes: &[JpegXlBox<'_>],
+) -> Result<Vec<u8>, CodecError> {
+    metadata_boxes(data, None, None, boxes, compressed_box)
+}
+
+#[cfg(feature = "jpeg-xl-compression")]
+fn compressed_box(
+    out: &mut Vec<u8>,
+    kind: &[u8; 4],
+    prefix: &[u8],
+    bytes: &[u8],
+) -> Result<(), CodecError> {
+    use std::io::Read;
+    let start = out.len();
+    out.extend_from_slice(b"\0\0\0\0brob");
+    out.extend_from_slice(kind);
+    brotli::CompressorReader::new(prefix.chain(bytes), 4096, 5, 20)
+        .read_to_end(out)
+        .map_err(|e| backend(Box::new(e)))?;
+    if out.len() > LIMIT {
+        return Err(invalid());
+    }
+    let size = (out.len() - start) as u32;
+    out[start..start + 4].copy_from_slice(&size.to_be_bytes());
+    Ok(())
+}
+
+fn metadata_boxes(
+    data: &[u8],
+    exif: Option<&[u8]>,
+    xml: Option<&[u8]>,
+    boxes: &[JpegXlBox<'_>],
+    write_box: impl Fn(&mut Vec<u8>, &[u8; 4], &[u8], &[u8]) -> Result<(), CodecError>,
+) -> Result<Vec<u8>, CodecError> {
+    let mut len = data
+        .len()
+        .saturating_add(exif.map_or(0, <[u8]>::len))
+        .saturating_add(xml.map_or(0, <[u8]>::len));
+    for item in boxes {
+        if item.kind[..3].eq_ignore_ascii_case(b"jxl")
+            || matches!(&item.kind, b"ftyp" | b"jbrd" | b"brob" | b"Exif" | b"xml ")
+        {
+            return Err(CodecError::InvalidData("reserved JPEG XL box type".into()));
+        }
+        len = len.saturating_add(8).saturating_add(item.payload.len());
+    }
+    // Level 10 container header, Exif header with TIFF offset and XML header.
+    const OVERHEAD: usize = 49 + 12 + 8;
+    if len > LIMIT - OVERHEAD || exif == Some(&[]) {
+        return Err(CodecError::InvalidData(
+            "empty Exif or oversized JPEG XL file".into(),
+        ));
+    }
+    let decoder = JpegXlDecoder::new(data)?;
+    if (exif.is_some() && decoder.exif()?.is_some()) || (xml.is_some() && decoder.xml().is_some()) {
+        return Err(CodecError::InvalidData("duplicate JPEG XL metadata".into()));
+    }
+    drop(decoder);
+    let mut out = Vec::with_capacity(len + OVERHEAD);
+    let mut codestream_header = Vec::new();
+    let tail = if data.starts_with(&[0xff, 0x0a]) {
+        modular::level10(&mut out, data.len())?;
+        codestream_header = out.split_off(out.len() - 8);
+        data
+    } else {
+        // Skip the signature, file type and optional level declaration.
+        let mut offset = 12;
+        for kind in [b"ftyp", b"jxll"] {
+            let header = data.get(offset..offset + 8).ok_or_else(invalid)?;
+            if &header[4..] != kind {
+                if kind == b"ftyp" {
+                    return Err(invalid());
+                }
+                break;
+            }
+            let (_, size) = crate::jxl_header::box_lengths(&data[offset..]).ok_or_else(invalid)?;
+            if size < 8 || size > data.len() - offset {
+                return Err(invalid());
+            }
+            offset += size;
+        }
+        out.extend_from_slice(&data[..offset]);
+        &data[offset..]
+    };
+    for item in boxes {
+        write_box(&mut out, &item.kind, &[], item.payload)?;
+    }
+    if let Some(bytes) = exif {
+        write_box(&mut out, b"Exif", &[0; 4], bytes)?;
+    }
+    if let Some(bytes) = xml {
+        write_box(&mut out, b"xml ", &[], bytes)?;
+    }
+    if out.len() > LIMIT - tail.len() - codestream_header.len() {
+        return Err(CodecError::InvalidData("oversized JPEG XL file".into()));
+    }
+    out.extend_from_slice(&codestream_header);
+    out.extend_from_slice(tail);
+    Ok(out)
 }

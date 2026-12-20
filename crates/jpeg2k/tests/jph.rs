@@ -734,3 +734,143 @@ fn cicp_ycgco_reversible() {
         }
     }
 }
+
+// Empirical regression bounds for the supplied lower budgets, measured
+// against the highest-budget decode in the same set. These are native
+// component differences, not the ISO class-1 full-budget tolerances.
+#[test]
+#[ignore = "requires ISO/IEC 15444-4 electronic insert"]
+fn lower_budget_reconstruction() {
+    use std::{env, fs, path::PathBuf};
+    let root = PathBuf::from(env::var_os("JPEG2000_CONFORMANCE").unwrap());
+    let check = |path: String, full: String, peak: u64, mse: f64| {
+        let read =
+            |file: &str| decode_planar64(&fs::read(root.join(file)).unwrap(), decoding()).unwrap();
+        let low = read(&path);
+        let high = read(&full);
+        assert_eq!(low.components.len(), high.components.len());
+        let mut changed = false;
+        for (c, (a, b)) in low.components.iter().zip(&high.components).enumerate() {
+            assert_eq!(
+                (a.width, a.height, a.signed, a.precision, a.sampling),
+                (b.width, b.height, b.signed, b.precision, b.sampling)
+            );
+            assert_eq!(a.samples.len(), b.samples.len());
+            let mut total = 0.;
+            for (&x, &y) in a.samples.iter().zip(&b.samples) {
+                let diff = (x as i64).abs_diff(y as i64);
+                assert!(diff <= peak, "{path} plane {c}: peak {diff}");
+                total += (diff as f64).powi(2);
+            }
+            let error = total / a.samples.len() as f64;
+            assert!(error <= mse, "{path} plane {c}: MSE {error}");
+            changed |= total > 0.;
+        }
+        assert!(changed, "{path} unexpectedly identical to {full}");
+    };
+    for (profile, mode, id, bits, full, peak, mse) in [
+        (0, "ht", 2, 11, 12, 1, 0.001),
+        (0, "ht", 3, 11, 14, 4, 0.109),
+        (0, "ht", 4, 11, 12, 2, 0.061),
+        (0, "ht", 5, 11, 12, 2, 0.00012),
+        (0, "hm", 6, 11, 18, 191, 1678.),
+        (0, "ht", 6, 11, 18, 2230, 49800.),
+        (0, "ht", 6, 15, 18, 11, 6.66),
+        (0, "ht", 7, 11, 16, 47, 18.87),
+        (0, "ht", 7, 15, 16, 2, 0.048),
+        (0, "ht", 8, 11, 16, 38, 35.29),
+        (0, "ht", 8, 15, 16, 1, 0.00047),
+        (0, "ht", 15, 11, 14, 4, 0.109),
+        (1, "ht", 1, 11, 12, 1, 0.00034),
+        (1, "ht", 2, 11, 12, 2, 0.061),
+        (1, "ht", 3, 11, 12, 2, 0.027),
+    ] {
+        let file = |b| {
+            format!("htj2k_bsets_profile{profile}/p{profile}_{id:02}_bset/ds{profile}_{mode}_{id:02}_b{b}.j2k")
+        };
+        check(file(bits), file(full), peak, mse);
+    }
+    for (id, bits, full, peak, mse) in [
+        (1, 11, 12, 1, 0.0014),
+        (2, 11, 12, 1, 0.005),
+        (3, 11, 12, 1, 0.005),
+        (4, 11, 12, 1, 0.00042),
+        (5, 11, 12, 2, 0.0038),
+        (6, 11, 15, 25, 24.31),
+        (7, 11, 19, 653, 12310.),
+        (7, 15, 19, 28, 32.41),
+        (9, 11, 12, 1, 0.00006),
+        (10, 11, 12, 2, 0.063),
+    ] {
+        let file = |b| format!("testfiles_jph/file{id}_b{b}.jph");
+        check(file(bits), file(full), peak, mse);
+    }
+}
+
+#[test]
+#[ignore = "requires ISO/IEC 15444-4 electronic insert and OpenJPEG"]
+fn lower_budget_jph_native_planes() {
+    use std::{env, fs, path::PathBuf, process::Command};
+    let files = PathBuf::from(env::var_os("JPEG2000_CONFORMANCE").unwrap()).join("testfiles_jph");
+    let dir = env::temp_dir().join(format!("jph_budget_{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    // File 8 has only one budget. File 7 has two reduced budgets.
+    for (id, bits) in (1..=10)
+        .filter(|&i| i != 8)
+        .map(|i| (i, 11))
+        .chain([(7, 15)])
+    {
+        let name = format!("file{id}_b{bits}");
+        let bytes = fs::read(files.join(format!("{name}.jph"))).unwrap();
+        let image = decode_planar(&bytes, decoding()).unwrap();
+        // Decode the raw stream independently to avoid palette expansion
+        // and automatic YCbCr conversion by the reference tool.
+        let start = field(&bytes, b"jp2c");
+        let len = u32::from_be_bytes(bytes[start - 8..start - 4].try_into().unwrap()) as usize;
+        let end = if len == 0 {
+            bytes.len()
+        } else {
+            start - 8 + len
+        };
+        fs::write(dir.join("frame.j2k"), &bytes[start..end]).unwrap();
+        for (c, plane) in image.components.iter().enumerate() {
+            // OpenJPEG assumes 4:2:0 means YCbCr even for a raw stream.
+            let separate = id == 3;
+            if c == 0 || separate {
+                let mut cmd = Command::new("opj_decompress");
+                cmd.current_dir(&dir)
+                    .args(["-i", "frame.j2k", "-o", "frame.pgx"]);
+                if separate {
+                    cmd.args(["-c", &c.to_string()]);
+                }
+                let out = cmd.output().unwrap();
+                assert!(out.status.success(), "{name}: {out:?}");
+            }
+            let index = if separate { 0 } else { c };
+            let path = dir.join(format!("frame_{index}.pgx"));
+            let pgx = fs::read(&path).unwrap();
+            fs::remove_file(path).unwrap();
+            let header = format!(
+                "PG ML + {} {} {}\n",
+                plane.precision, plane.width, plane.height
+            );
+            let raw = pgx.strip_prefix(header.as_bytes()).unwrap();
+            let width = usize::from(plane.precision.div_ceil(8));
+            assert_eq!(raw.len(), plane.samples.len() * width);
+            for (index, (sample, chunk)) in plane
+                .samples
+                .iter()
+                .zip(raw.chunks_exact(width))
+                .enumerate()
+            {
+                let expected = if width == 1 {
+                    u16::from(chunk[0])
+                } else {
+                    u16::from_be_bytes(chunk.try_into().unwrap())
+                };
+                assert_eq!(*sample, expected, "{name} component {c} sample {index}");
+            }
+        }
+    }
+    fs::remove_dir_all(dir).unwrap();
+}

@@ -12,6 +12,10 @@ pub enum CodecError {
     #[error("JPEG 2000 coefficient exceeds 37 magnitude planes")]
     CoefficientOverflow,
 
+    /// The HT cleanup pass exhausted the encoder's scratch space.
+    #[error("HT block capacity: {0}")]
+    HtBlockCapacity(String),
+
     #[error("unsupported: {0}")]
     Unsupported(String),
 

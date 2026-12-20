@@ -149,6 +149,7 @@ fn compare_with_libjpeg_turbo() {
             CmykColor::Ycck420,
             CmykColor::Ycck440,
             CmykColor::Ycck411,
+            CmykColor::Ycck441,
         ] {
             let bytes = encode_cmyk(&inks, bits, 100, JPEG_EXTENDED, mode).unwrap();
             let decoded = decode_cmyk(&bytes, 19, 13).unwrap();
@@ -312,7 +313,22 @@ fn compare_with_libjpeg_turbo() {
             ds.set_jpeg_dct_frames(std::slice::from_ref(&img), bits, 92, uid)
                 .unwrap();
             let ours = ds.pixel_data().unwrap().encapsulated_frame(0).unwrap();
-            for data in [encoded.as_slice(), ours] {
+            use dicos::jpeg_markers::{read_quantization_tables, visit_scans};
+            let mut options = dicos::jpeg_extended::DctOptions::new(bits, 92);
+            options.restart_interval = 2;
+            let table = read_quantization_tables(&encoded).unwrap()[0].unwrap();
+            options.quant_tables = Some([table; 2]);
+            let custom = options.encode_gray(&img, uid).unwrap();
+            assert_eq!(read_quantization_tables(&custom).unwrap()[0], Some(table));
+            for data in [encoded.as_slice(), custom.as_slice()] {
+                visit_scans(data, |scan| {
+                    assert_eq!(scan.restart_interval, 2);
+                    assert_eq!(scan.components().len(), 1);
+                    assert!(scan.entropy.windows(2).any(|w| w == [255, 208]));
+                })
+                .unwrap();
+            }
+            for data in [encoded.as_slice(), ours, custom.as_slice()] {
                 assert_eq!(sniff_codec(data).unwrap().transfer_syntax_uid(), uid);
                 let actual = decode_frame(data, 39, 27, uid).unwrap();
                 let expected = run("djpeg", &["-dct", "int"], data);
@@ -381,13 +397,16 @@ fn conflicting_gray_precision_does_not_truncate_decoded_samples() {
     assert!(ds.gray_frame(0).is_err());
 }
 
-const COLORS: [(Color, u8); 6] = [
+const COLORS: [(Color, u8); 9] = [
     (Color::Rgb, 0x11),
     (Color::Ycbcr444, 0x11),
     (Color::Ycbcr422, 0x21),
     (Color::Ycbcr420, 0x22),
     (Color::Ycbcr440, 0x12),
     (Color::Ycbcr411, 0x41),
+    (Color::Ycbcr441, 0x14),
+    (Color::Ycbcr410, 0x42),
+    (Color::Ycbcr24, 0x24),
 ];
 
 #[test]
@@ -462,6 +481,7 @@ fn two_and_four_channel_dct_processes() {
                 CmykColor::Ycck420,
                 CmykColor::Ycck440,
                 CmykColor::Ycck411,
+                CmykColor::Ycck441,
             ] {
                 let data = encode_cmyk(&cmyk, bits, 100, uid, mode)
                     .unwrap_or_else(|e| panic!("{uid} {bits} {mode:?}: {e}"));
@@ -516,6 +536,36 @@ fn public_adobe_ycck() {
     assert_eq!([c, k], [0, 0]);
     assert!(m > 204 && y > 204);
     assert!(image.pixel(99, 99)[3] > 229);
+    use dicos::jpeg_extended::{DctDecodeOptions, DctMethod, DctRegion};
+    for method in [DctMethod::Fast, DctMethod::Float] {
+        let opts = DctDecodeOptions {
+            method,
+            ..Default::default()
+        };
+        let full = opts.decode_cmyk(&data, 100, 100).unwrap();
+        let region = DctRegion {
+            x: 29,
+            y: 33,
+            width: 40,
+            height: 20,
+        };
+        let crop = opts.decode_cmyk_region(&data, 100, 100, region).unwrap();
+        for y in 0..region.height {
+            for x in 0..region.width {
+                assert_eq!(crop.pixel(x, y), full.pixel(x + region.x, y + region.y));
+            }
+        }
+        // Scalar libjpeg-turbo 3.2.1 JCS_CMYK, inverted to ink amounts.
+        // The fast transform differs from the accurate one by 26 on K here.
+        if method == DctMethod::Fast {
+            assert_eq!(full.pixel(10, 44), [16, 242, 231, 26]);
+            assert_eq!(full.pixel(60, 24), [251, 209, 210, 237]);
+        } else {
+            for (a, b) in full.pixel(60, 24).into_iter().zip([245, 211, 210, 230]) {
+                assert!(a.abs_diff(b) <= 2);
+            }
+        }
+    }
 }
 
 #[test]
@@ -573,11 +623,13 @@ fn extended_color_preserves_spatial_gradients_but_dataset_output_is_gray_only() 
         for (color, _) in COLORS {
             let data = encode_rgb(&image, bits, 100, color).unwrap();
             let decoded = decode_rgb(&data, 67, 35).unwrap();
-            // Allow chroma averaging across four neighboring columns plus rounding.
-            let tolerance = if matches!(color, Color::Rgb) {
-                1
-            } else {
-                8 * scale
+            // Four-row chroma averaging spans a steeper green gradient than
+            // four-column averaging. The djpeg comparison stays exact.
+            let tolerance = match color {
+                Color::Rgb => 1,
+                Color::Ycbcr441 | Color::Ycbcr24 => 12 * scale,
+                Color::Ycbcr410 => 10 * scale,
+                _ => 8 * scale,
             };
             for (i, (actual, expected)) in decoded.data().iter().zip(image.data()).enumerate() {
                 assert!(

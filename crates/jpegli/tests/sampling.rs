@@ -216,3 +216,113 @@ fn malformed_later_scans_do_not_emit_partial_streams() {
         assert!(data.is_empty());
     }
 }
+
+#[test]
+fn strided_output_preserves_padding_and_checks_all_scans() {
+    use jpegli::{decode_into, decode_sv1_into};
+    for count in [1, 3, 5] {
+        let mut planes = vec![plane(1, (2, 2), 15)];
+        planes.extend((2..=count).map(|id| plane(id, (1, 1), 6)));
+        let mut opts = EncodeOptions::default();
+        opts.separate_scans = true;
+        opts.defer_height = true;
+        opts.predictor = 2;
+        let mut data = vec![];
+        encode_planes(&planes, 5, 3, &opts, &mut data).unwrap();
+        let n = count as usize;
+        let stride = 5 * n + 2;
+        let len = 3 * stride - 2;
+        let mut output = vec![u16::MAX; len + 4];
+        assert!(decode_sv1_into(&data, 5, 3, n, &mut output, stride).is_err());
+        assert!(decode_into(&data, 5, 3, n, &mut output[..len - 1], stride).is_err());
+        assert!(decode_into(&data, 5, 3, n, &mut output, 5 * n - 1).is_err());
+        assert!(decode_into(&data, 5, 3, n, &mut output, usize::MAX).is_err());
+        assert!(decode_into(&data, 5, 3, n - 1, &mut output, stride).is_err());
+        assert!(decode_into(&data[..data.len() / 2], 5, 3, n, &mut output, stride).is_err());
+        assert!(output.iter().all(|&v| v == u16::MAX));
+        decode_into(&data, 5, 3, n, &mut output[..len], stride).unwrap();
+        let mut expected = vec![u16::MAX; len + 4];
+        for y in 0..3 {
+            for x in 0..5 {
+                for (c, p) in planes.iter().enumerate() {
+                    let i = if c == 0 { y * 5 + x } else { y / 2 * 3 + x / 2 };
+                    expected[y * stride + x * n + c] = p.samples[i];
+                }
+            }
+        }
+        assert_eq!(output, expected);
+        opts.predictor = 1;
+        data.clear();
+        encode_planes(&planes, 5, 3, &opts, &mut data).unwrap();
+        output.fill(u16::MAX);
+        decode_sv1_into(&data, 5, 3, n, &mut output, stride).unwrap();
+        assert_eq!(output, expected);
+    }
+}
+
+#[test]
+fn strided_encoding_is_byte_exact_and_ignores_padding() {
+    use jpegli::{encode_rgb, encode_strided, encode_with_options};
+    let mut opts = EncodeOptions::default();
+    opts.precision = 8;
+    opts.restart_interval_rows = 1;
+    for ids in [&[1][..], b"RGB", b"ABCDE"] {
+        opts.separate_scans = ids.len() > 4;
+        let mut packed = Vec::new();
+        let mut padded = Vec::new();
+        for i in 0..15 {
+            if i > 0 && i % 5 == 0 {
+                padded.extend([65535; 3]);
+            }
+            for &id in ids {
+                padded.push(id as u16 + i);
+            }
+        }
+        match ids.len() {
+            1 => encode_with_options(&(1..=15).collect::<Vec<_>>(), 5, 3, &opts, &mut packed)
+                .unwrap(),
+            3 => encode_rgb(
+                &(0..15)
+                    .map(|i| (*b"RGB").map(|id| id as u16 + i))
+                    .collect::<Vec<_>>(),
+                5,
+                3,
+                &opts,
+                &mut packed,
+            )
+            .unwrap(),
+            _ => {
+                let planes = ids
+                    .iter()
+                    .map(|&id| Component {
+                        id,
+                        sampling: (1, 1),
+                        samples: (0..15).map(|i| id as u16 + i).collect(),
+                    })
+                    .collect::<Vec<_>>();
+                encode_planes(&planes, 5, 3, &opts, &mut packed).unwrap();
+            }
+        }
+        let mut bytes = Vec::new();
+        let stride = 5 * ids.len() + 3;
+        for bad in [0, stride - 4, usize::MAX] {
+            assert!(encode_strided(&padded, 5, 3, ids, bad, &opts, &mut bytes).is_err());
+        }
+        assert!(encode_strided(
+            &padded[..padded.len() - 1],
+            5,
+            3,
+            ids,
+            stride,
+            &opts,
+            &mut bytes
+        )
+        .is_err());
+        assert!(bytes.is_empty());
+        encode_strided(&padded, 5, 3, ids, stride, &opts, &mut bytes).unwrap();
+        assert_eq!(bytes, packed);
+        let mut output = vec![u16::MAX; padded.len()];
+        jpegli::decode_into(&bytes, 5, 3, ids.len(), &mut output, stride).unwrap();
+        assert_eq!(output, padded);
+    }
+}

@@ -90,12 +90,40 @@ fn depth_fields(depth: Depth) -> Result<(u16, u16), CodecError> {
 
 #[derive(Clone, Copy)]
 struct Layout<'a> {
+    options: JpegXlModularOptions<'a>,
     colors: usize,
     extras: Extras<'a>,
     exp_bits: u16,
+    up_shift: u32,
+    nearest_mask: u32,
 }
 
 impl<'a> Layout<'a> {
+    // Custom weights live in the image header. Collect the union of
+    // frame and extra-channel factors before emitting any frame.
+    fn nearest(&mut self, factors: impl Iterator<Item = u32>) -> Result<(), CodecError> {
+        let mut smallest = 3;
+        let mask = |shift: u32| (1u32 << shift) >> 1;
+        for factor in factors {
+            if !matches!(factor, 1 | 2 | 4 | 8) {
+                return Err(invalid());
+            }
+            let shift = factor.trailing_zeros();
+            smallest = smallest.min(shift);
+            self.nearest_mask |= mask(shift);
+        }
+        // Each extra uses max(frame shift, channel shift). Its own shift
+        // contributes a new kernel only when a finer frame exists.
+        if let Extras::Explicit(extras) = self.extras {
+            for extra in extras {
+                if extra.dim_shift > smallest {
+                    self.nearest_mask |= mask(extra.dim_shift);
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn depth(self, bits: u16, c: usize) -> (u16, u16) {
         if let Extras::Explicit(info) = self.extras {
             if c >= self.colors {
@@ -111,7 +139,30 @@ impl<'a> Layout<'a> {
         (bits, self.exp_bits)
     }
 
+    // IEEE addition of -0 preserves both signs of zero.
+    fn additive_identity(self, bits: u16, c: usize) -> u32 {
+        let (depth, exp) = self.depth(bits, c);
+        if exp == 0 {
+            0
+        } else {
+            1 << (depth - 1)
+        }
+    }
+
+    fn unit(self, bits: u16, c: usize) -> u32 {
+        let (depth, exp) = self.depth(bits, c);
+        if exp == 0 {
+            u32::MAX >> (32 - depth)
+        } else {
+            ((1u32 << (exp - 1)) - 1) << (depth - exp - 1)
+        }
+    }
+
     fn shift(self, c: usize) -> u32 {
+        self.dim_shift(c).saturating_sub(self.up_shift)
+    }
+
+    fn dim_shift(self, c: usize) -> u32 {
         match self.extras {
             Extras::Explicit(info) if c >= self.colors => info[c - self.colors].dim_shift,
             _ => 0,
@@ -174,7 +225,10 @@ impl<'a> Layout<'a> {
         Ok(Self {
             colors,
             extras,
+            options: Default::default(),
             exp_bits: 0,
+            up_shift: 0,
+            nearest_mask: 0,
         })
     }
 }
@@ -192,7 +246,10 @@ impl Layout<'static> {
         Self {
             colors,
             extras: Extras::Shared(extras),
+            options: Default::default(),
             exp_bits: 0,
+            up_shift: 0,
+            nearest_mask: 0,
         }
     }
 }
@@ -213,6 +270,17 @@ impl Bits {
             self.bytes.push(self.pending as u8);
             self.pending >>= 8;
             self.used -= 8;
+        }
+    }
+    fn prefix_lengths(&mut self, codes: &[Code]) {
+        self.put(2, 0);
+        // Four-bit canonical codes for lengths 0..15. No repeats.
+        for symbol in [1, 2, 3, 4, 0, 5, 17, 6, 16, 7, 8, 9, 10, 11, 12, 13, 14, 15] {
+            self.put(2, u32::from(symbol < 16));
+        }
+        let last = codes.iter().rposition(|c| c.len != 0).unwrap();
+        for code in &codes[..=last] {
+            self.put(4, code.len.reverse_bits() >> 28);
         }
     }
     fn align(&mut self) {
@@ -265,11 +333,7 @@ impl Bits {
             Cfa { .. } => 5,
             Thermal => 6,
             Optional => 16,
-            Black => {
-                return Err(CodecError::Unsupported(
-                    "JPEG XL black requires a CMYK profile".into(),
-                ))
-            }
+            Black => 4,
             NonOptional => {
                 return Err(CodecError::Unsupported(
                     "reserved JPEG XL extra channel".into(),
@@ -368,10 +432,39 @@ impl Bits {
         self.put(3, 0);
         self.size(w);
         self.put(1, 0); // explicit metadata
-        self.put(1, u32::from(animation.is_some()));
+        let options = layout.options;
+        let extra = animation.is_some()
+            || options.orientation != 1
+            || options.intrinsic_size.is_some()
+            || options.preview.is_some()
+            || options.tone_mapping.is_some();
+        self.put(1, u32::from(extra));
+        if extra {
+            if !(1..=8).contains(&options.orientation) {
+                return Err(invalid());
+            }
+            self.put(3, options.orientation - 1);
+            self.put(1, u32::from(options.intrinsic_size.is_some()));
+            if let Some((width, height)) = options.intrinsic_size {
+                if !(1..=1 << 30).contains(&width) || !(1..=1 << 30).contains(&height) {
+                    return Err(invalid());
+                }
+                self.put(1, 0);
+                self.size(height);
+                self.put(3, 0);
+                self.size(width);
+            }
+            self.put(1, u32::from(options.preview.is_some()));
+            if let Some(planes) = options.preview {
+                let (pw, ph) = validate_planes(planes, layout, bits, std::convert::identity)?;
+                self.put(1, 0);
+                self.preview_size(ph)?;
+                self.put(3, 0);
+                self.preview_size(pw)?;
+            }
+            self.put(1, u32::from(animation.is_some()));
+        }
         if let Some((timing, timecodes)) = animation {
-            // Identity orientation, no intrinsic size or preview, animation.
-            self.put(6, 32);
             // Full-width time base, without rounding fractional frame rates.
             self.put(2, 3);
             self.put(30, timing.ticks_per_second_numerator - 1);
@@ -396,26 +489,79 @@ impl Bits {
                 Extras::Explicit(info) => (info[i].ty, info[i].name.as_str()),
             };
             let (depth, exp) = layout.depth(bits, layout.colors + i);
+            if matches!(channel, Channel::Black) && layout.options.icc.is_none() {
+                return Err(CodecError::Unsupported(
+                    "JPEG XL black requires a CMYK profile".into(),
+                ));
+            }
             self.extra(channel, depth, exp, name, layout.shift(layout.colors + i))?;
         }
         self.put(1, 0); // no XYB
-        if layout.colors == 3 {
+        if layout.options.icc.is_some() {
+            self.put(2, 2); // explicit color, embedded ICC
+            self.put(2, u32::from(layout.colors == 1));
+        } else if let Some(color) = options.color_encoding {
+            self.color_fields(color)?;
+        } else if layout.colors == 3 {
             self.put(1, 1); // sRGB
         } else {
-            self.put(2, 0); // explicit color, no ICC
-            self.put(2, 1); // gray
-            self.put(2, 1); // D65
-            self.put(1, 0);
-            self.put(2, 2);
-            self.put(4, 11); // sRGB transfer function
-            self.put(2, 1); // relative rendering
+            self.color_fields(&jxl_color::EnumColourEncoding::gray_srgb(
+                jxl_color::RenderingIntent::Relative,
+            ))?;
         }
-        if animation.is_some() {
-            self.put(1, 1); // default tone mapping
+        if extra {
+            self.tone(options.tone_mapping)?;
         }
         self.put(2, 0); // no extensions
-        self.put(1, 1); // default transform data
+        let mask = layout.nearest_mask;
+        self.put(1, u32::from(mask == 0)); // default transform data
+        if mask != 0 {
+            self.put(3, mask);
+        }
+        for shift in 1..=3 {
+            if mask & (1 << (shift - 1)) == 0 {
+                continue;
+            }
+            // The upper triangle packs the 5x5 filters for a quadrant of
+            // output phases. Select only the center tap in every filter.
+            let side = 5 << (shift - 1);
+            for y in 0..side {
+                for x in y..side {
+                    let center = x % 5 == 2 && y % 5 == 2;
+                    self.put(16, if center { 0x3c00 } else { 0 }); // binary16
+                }
+            }
+        }
+        if let Some(profile) = layout.options.icc {
+            self.icc(profile)?;
+        }
         self.align();
+        if let Some(planes) = options.preview {
+            let frame = animation.map(|(_, timecodes)| (LayerHeader::default(), timecodes));
+            self.frame_header(layout, frame, None, true);
+            let sample = |i: usize| planes[i % planes.len()].data()[i / planes.len()];
+            let body = Modular::lossless(bits).frame(
+                planes[0].width(),
+                planes[0].height(),
+                layout,
+                sample,
+                self,
+            );
+            self.bytes.extend(body);
+        }
+        Ok(())
+    }
+
+    fn preview_size(&mut self, size: u32) -> Result<(), CodecError> {
+        let (selector, base, bits) = match size {
+            1..=64 => (0, 1, 6),
+            65..=320 => (1, 65, 8),
+            321..=1344 => (2, 321, 10),
+            1345..=5440 => (3, 1345, 12),
+            _ => return Err(invalid()),
+        };
+        self.put(2, selector);
+        self.put(bits, size - base);
         Ok(())
     }
 
@@ -447,38 +593,64 @@ impl Bits {
         canvas: Option<(u32, u32)>,
         last: bool,
     ) {
-        self.put(4, 8); // regular Modular frame
-        self.put(5, 0); // no flags, YCbCr or upsampling
-        for _ in 0..layout.extras.len() {
-            self.put(2, 0); // no extra channel upsampling
+        let layer = frame.unwrap_or_default().0;
+        let reference_only = layer.reference_only
+            && !last
+            && layer.info.duration_ticks == 0
+            && layer.origin == (0, 0)
+            && canvas.is_some_and(|size| layer.covers(size))
+            && layer.blend == JpegXlBlend::Replace
+            && !layer.mixed()
+            && layer.neutral.is_none();
+        self.put(4, if reference_only { 12 } else { 8 }); // Modular, ReferenceOnly or regular
+        self.put(3, 0); // no flags or YCbCr
+        self.put(2, layout.up_shift);
+        for i in 0..layout.extras.len() {
+            let shift = layout.dim_shift(layout.colors + i);
+            self.put(2, layout.up_shift.saturating_sub(shift));
         }
         self.put(2, 1); // 256-pixel groups
-        self.put(2, 0); // one pass
-        let layer = frame.unwrap_or_default().0;
+        if !reference_only {
+            self.put(2, 0); // one pass
+        }
         let (x, y) = layer.origin;
         let (w, h) = layer.size;
         let crop = canvas.is_some_and(|size| (w, h) != size || (x, y) != (0, 0));
         self.put(1, u32::from(crop));
         if crop {
-            for offset in [x, y] {
-                self.crop_field(((offset << 1) ^ (offset >> 31)) as u32);
+            if !reference_only {
+                for offset in [x, y] {
+                    self.crop_field(((offset << 1) ^ (offset >> 31)) as u32);
+                }
             }
             self.crop_field(w);
             self.crop_field(h);
         }
+        if reference_only {
+            // ReferenceOnly omits offsets, blend fields and timing.
+            self.put(2, layer.references.save_as.into());
+            self.put(1, 0); // save after color conversion
+            self.finish_frame_header(layer.info.name);
+            return;
+        }
         let full_canvas = canvas.is_none_or(|size| layer.covers(size));
         // jxl-frame expects all channels to have the same source-field
-        // presence. Encode replacement as addition to zero when possible.
+        // presence. Use addition to zero or multiplication by one when possible.
         let refs = layer.references;
-        let zero = layer.zero_slot;
-        let reset = full_canvas && layer.blend == JpegXlBlend::Replace && zero.is_none();
-        for (blend, source) in layer.channels(layout.extras.len()) {
+        let neutral = layer.neutral;
+        let reset = full_canvas && layer.blend == JpegXlBlend::Replace && neutral.is_none();
+        for (i, (blend, source)) in layer.channels(layout.extras.len()).enumerate() {
             use JpegXlBlend::*;
-            if let (Replace, Some(slot)) = (blend, zero) {
-                self.put(2, 1); // Add
-                self.put(2, slot);
-                continue;
-            }
+            let (blend, source) = if blend == Replace {
+                match neutral {
+                    Some(Neutral::Zero(slot)) => (Add, slot),
+                    Some(Neutral::Unit(slot)) => (Multiply { clamp: false }, slot),
+                    Some(Neutral::Channels(ops)) => ops[i],
+                    None => (blend, source),
+                }
+            } else {
+                (blend, source)
+            };
             match blend {
                 Replace => self.put(2, 0),
                 Add => self.put(2, 1),
@@ -488,11 +660,13 @@ impl Bits {
                     } else {
                         self.put(4, 3);
                     }
-                    self.put(2, u32::from(alpha.min(3)));
-                    if alpha >= 3 {
-                        self.put(3, u32::from(alpha - 3));
+                    if layout.extras.len() != 0 {
+                        self.put(2, u32::from(alpha.min(3)));
+                        if alpha >= 3 {
+                            self.put(3, u32::from(alpha - 3));
+                        }
+                        self.put(1, u32::from(clamp));
                     }
-                    self.put(1, u32::from(clamp));
                 }
                 Multiply { clamp } => {
                     self.put(4, 7);
@@ -527,7 +701,11 @@ impl Bits {
                 self.put(1, 0); // save after color transform
             }
         }
-        self.name(frame.map_or("", |(layer, _)| layer.info.name));
+        self.finish_frame_header(layer.info.name);
+    }
+
+    fn finish_frame_header(&mut self, name: &str) {
+        self.name(name);
         self.put(8, 0); // disable restoration filters and extensions
         self.put(1, 0); // ordered table of contents
         self.align();
@@ -616,15 +794,7 @@ impl Bits {
             self.put(4, 1); // simple prefix with one symbol
             self.put(6, symbol as u32);
         } else {
-            self.put(2, 0);
-            // Four-bit canonical codes for lengths 0..15. No repeats.
-            for symbol in [1, 2, 3, 4, 0, 5, 17, 6, 16, 7, 8, 9, 10, 11, 12, 13, 14, 15] {
-                self.put(2, u32::from(symbol < 16));
-            }
-            let last = codes.iter().rposition(|c| c.len != 0).unwrap();
-            for code in &codes[..=last] {
-                self.put(4, code.len.reverse_bits() >> 28);
-            }
+            self.prefix_lengths(codes);
         }
         self.put(5, 17); // simple prefix, only distance token 1
         self.put(2, 3); // shared tree, default predictor settings
@@ -727,10 +897,31 @@ impl Modular {
     ) -> Result<(), CodecError> {
         let bits = self.bits;
         let mut header = Bits::default();
-        header.header(w, h, bits, layout, None)?;
+        // Image metadata and preview dimensions are independent of frame upsampling.
+        header.header(
+            w,
+            h,
+            bits,
+            Layout {
+                up_shift: 0,
+                ..layout
+            },
+            None,
+        )?;
+        let factor = 1 << layout.up_shift;
         header.frame_header(layout, None, None, true);
-        let mut body = self.frame(w, h, layout, sample, &mut header);
-        if w.max(h) > 1 << 18 || layout.wide(bits) || layout.extras.len() > 1 {
+        let mut body = self.frame(
+            w.div_ceil(factor),
+            h.div_ceil(factor),
+            layout,
+            sample,
+            &mut header,
+        );
+        if layout.options.icc.is_some()
+            || w.max(h) > 1 << 18
+            || layout.wide(bits)
+            || layout.extras.len() > 1
+        {
             level10(out, header.bytes.len() + body.len())?;
         }
         out.extend_from_slice(&header.bytes);
@@ -863,7 +1054,7 @@ impl Modular {
 }
 
 // A Level 10 container signals wide Modular buffers and permits high frame rates.
-fn level10(out: &mut Vec<u8>, len: usize) -> Result<(), CodecError> {
+pub(super) fn level10(out: &mut Vec<u8>, len: usize) -> Result<(), CodecError> {
     let len = u32::try_from(len)
         .ok()
         .and_then(|n| n.checked_add(8))
@@ -887,9 +1078,15 @@ pub enum JpegXlBlend {
     Replace,
     /// Sum the two sample values.
     Add,
-    /// Composite over the previous canvas using the selected alpha.
+    /// Composite using extra channel `alpha` (index 0–10) as opacity.
+    /// Without any alpha channel, color replaces the covered pixels.
+    /// Without extra channels, use `alpha: 0, clamp: false`. The layer
+    /// replaces the covered pixels and neither field is written.
     Over { alpha: u8, clamp: bool },
-    /// Add the layer weighted by its alpha, keeping the previous alpha.
+    /// Add the layer weighted by extra channel `alpha` (index 0–10).
+    /// Without any alpha channel, color adds directly.
+    /// Without extra channels, use `alpha: 0, clamp: false`. The layer
+    /// adds its samples directly and neither field is written.
     MulAdd { alpha: u8, clamp: bool },
     /// Multiply the previous canvas by the layer.
     Multiply { clamp: bool },
@@ -935,18 +1132,67 @@ pub struct JpegXlLayer<'a> {
     pub info: JpegXlFrameInfo<'a>,
 }
 
+#[derive(Clone, Copy)]
+enum Neutral<'a> {
+    Zero(u8),
+    Unit(u8),
+    Channels(&'a [(JpegXlBlend, u8)]),
+}
+
+struct LayerEncoding {
+    nearest: bool,
+    references: bool,
+}
+
 #[derive(Clone, Copy, Default)]
 struct LayerHeader<'a> {
+    reference_only: bool,
+    up_shift: u32,
     size: (u32, u32),
     origin: (i32, i32),
     blend: JpegXlBlend,
     extra_blends: &'a [JpegXlBlend],
     references: JpegXlReferences<'a>,
-    zero_slot: Option<u32>,
+    neutral: Option<Neutral<'a>>,
     info: JpegXlFrameInfo<'a>,
 }
 
 impl<'a> LayerHeader<'a> {
+    fn coded_size(self) -> (u32, u32) {
+        let factor = 1 << self.up_shift;
+        (self.size.0.div_ceil(factor), self.size.1.div_ceil(factor))
+    }
+
+    fn sampled(mut self, layout: Layout<'_>, planes: &[Image<u32>], factor: u32) -> Option<Self> {
+        if !matches!(factor, 1 | 2 | 4 | 8) {
+            return None;
+        }
+        self.up_shift = factor.trailing_zeros();
+        let grid = Layout {
+            up_shift: self.up_shift,
+            ..layout
+        };
+        (grid.dimensions(planes)? == self.coded_size()).then_some(self)
+    }
+
+    fn from_layer(layer: JpegXlLayer<'a>, size: (u32, u32)) -> Self {
+        Self {
+            size,
+            origin: layer.origin,
+            blend: layer.blend,
+            extra_blends: layer.extra_blends,
+            references: layer.references,
+            info: layer.info,
+            ..Default::default()
+        }
+    }
+
+    fn plane_blend(self, c: usize, colors: usize) -> JpegXlBlend {
+        c.checked_sub(colors)
+            .and_then(|i| self.extra_blends.get(i).copied())
+            .unwrap_or(self.blend)
+    }
+
     fn channels(self, extras: usize) -> impl Iterator<Item = (JpegXlBlend, u8)> + 'a {
         let refs = self.references;
         std::iter::once((self.blend, refs.source)).chain((0..extras).map(move |i| {
@@ -969,19 +1215,42 @@ impl<'a> LayerHeader<'a> {
             .any(|&b| (b == JpegXlBlend::Replace) != (self.blend == JpegXlBlend::Replace))
     }
 
+    // Full-canvas Replace omits its source field. Over reads background
+    // opacity from the selected extra channel's source, implicitly slot 0.
+    // Rewriting that Replace as a neutral operation can redirect the read.
+    fn implicit_alpha(self, extras: Extras<'_>) -> impl Iterator<Item = usize> + 'a {
+        let has_alpha = match extras {
+            Extras::Shared(types) => types.iter().any(|ty| matches!(ty, Channel::Alpha { .. })),
+            Extras::Explicit(info) => info.iter().any(|ec| matches!(ec.ty, Channel::Alpha { .. })),
+        };
+        self.channels(extras.len())
+            .enumerate()
+            .filter_map(move |(i, (blend, _))| {
+                let JpegXlBlend::Over { alpha, .. } = blend else {
+                    return None;
+                };
+                let a = usize::from(alpha);
+                ((i != 0 || has_alpha) && self.extra_blends.get(a) == Some(&JpegXlBlend::Replace))
+                    .then_some(a)
+            })
+    }
+
     fn saves(self) -> bool {
         self.references.save_as != 0 || self.info.duration_ticks == 0
     }
 
     // Walk backwards. A write kills the previous value, but the same
     // layer can still read it before saving the composited canvas.
-    fn live_before(self, mut live: u8, canvas: (u32, u32), extras: usize) -> u8 {
+    fn live_before(self, mut live: u8, canvas: (u32, u32), extras: Extras<'_>) -> u8 {
         let refs = self.references;
         if self.saves() {
             live &= !(1 << refs.save_as);
         }
         let full = self.covers(canvas);
-        for (blend, source) in self.channels(extras) {
+        if full && self.implicit_alpha(extras).next().is_some() {
+            live |= 1;
+        }
+        for (blend, source) in self.channels(extras.len()) {
             if !full || blend != JpegXlBlend::Replace {
                 live |= 1 << source;
             }
@@ -990,29 +1259,112 @@ impl<'a> LayerHeader<'a> {
     }
 }
 
-// A slot can be rebuilt by replaying its last layer while every source
-// read by that layer still holds its original value.
+// Return slots whose replaced channels are dead. Each entry in live
+// covers one blend group (the color channels together, then each extra).
+fn disposable_planes(
+    layer: LayerHeader<'_>,
+    live: &mut [u8],
+    canvas: (u32, u32),
+    channels: Extras<'_>,
+) -> u8 {
+    use JpegXlBlend::*;
+    if layer.saves() {
+        for mask in live.iter_mut() {
+            *mask &= !(1 << layer.references.save_as);
+        }
+    }
+    let full = layer.covers(canvas);
+    let extras = live.len() - 1;
+    for (i, (blend, slot)) in layer.channels(extras).enumerate() {
+        if !full || blend != Replace {
+            live[i] |= 1 << slot;
+        }
+    }
+    if full {
+        for alpha in layer.implicit_alpha(channels) {
+            live[1 + alpha] |= 1;
+        }
+    }
+    layer
+        .channels(extras)
+        .zip(live)
+        .fold(15, |mask, ((blend, _), used)| {
+            if blend == Replace {
+                mask & !*used
+            } else {
+                mask
+            }
+        })
+}
+
+// Rebuild a slot from zero while every other slot read by the sequence
+// still holds its original value.
+#[derive(Default)]
+struct Replay {
+    layers: Vec<usize>,
+    samples: u128,
+    dependencies: u8,
+}
+
 #[derive(Default)]
 struct SavedLayers {
     occupied: u8,
-    replay: [Option<(usize, u8)>; 4],
+    replay: [Option<Replay>; 4],
+    // Bound all replay together to one extra pass over the input. Count
+    // both layers and samples so a large crop cannot be replayed for
+    // every small update. Each mixed layer can also need two clears and a unit fill,
+    // each no larger than the layer.
+    remaining_layers: usize,
+    remaining_samples: u128,
 }
 
 impl SavedLayers {
     fn overwrite(&mut self, slot: u8) {
         self.occupied |= 1 << slot;
         for entry in &mut self.replay {
-            if entry.is_some_and(|(_, sources)| sources & (1 << slot) != 0) {
+            if entry
+                .as_ref()
+                .is_some_and(|r| r.dependencies & (1 << slot) != 0)
+            {
                 *entry = None;
             }
         }
     }
 
-    fn borrow(&self, sources: u8, destination: u8) -> Option<(u32, usize)> {
-        self.replay.iter().enumerate().find_map(|(slot, entry)| {
-            let (index, deps) = (*entry)?;
-            (sources & (1 << slot) == 0 && deps & destination == 0).then_some((slot as u32, index))
-        })
+    fn save(&mut self, index: usize, slot: u8, sources: u8, mixed: bool, samples: usize) {
+        let destination = 1 << slot;
+        let entry = &mut self.replay[slot as usize];
+        if sources & self.occupied & destination == 0 {
+            *entry = Some(Replay::default());
+        } else if mixed {
+            // Only the first replayed layer has a blank replacement source.
+            *entry = None;
+        }
+        if let Some(chain) = entry {
+            chain.layers.push(index);
+            chain.samples += samples as u128;
+            chain.dependencies |= sources & !destination;
+        }
+        self.overwrite(slot);
+    }
+
+    fn borrow(&mut self, sources: u8, destination: u8) -> Option<(u32, Vec<usize>)> {
+        let (samples, count, slot) = self
+            .replay
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, entry)| {
+                let chain = entry.as_ref()?;
+                (sources & (1 << slot) == 0
+                    && chain.dependencies & destination == 0
+                    && chain.layers.len() <= self.remaining_layers
+                    && chain.samples <= self.remaining_samples)
+                    .then_some((chain.samples, chain.layers.len(), slot))
+            })
+            .min()?;
+        self.remaining_samples -= samples;
+        self.remaining_layers -= count;
+        Some((slot as u32, self.replay[slot].as_ref()?.layers.clone()))
     }
 }
 
@@ -1028,28 +1380,7 @@ impl JpegXlAnimation {
         depth: Depth,
         extras: &[Info],
     ) -> Result<Vec<u8>, CodecError> {
-        let (bits, exp) = depth_fields(depth)?;
-        let channels = layers.first().ok_or_else(invalid)?.planes.len();
-        let mut layout = Layout::planar(channels, Extras::Explicit(extras))?;
-        layout.exp_bits = exp;
-        self.animation(
-            layers,
-            bits,
-            layout,
-            Some(canvas),
-            |layer| {
-                Some(LayerHeader {
-                    size: layout.dimensions(layer.planes)?,
-                    origin: layer.origin,
-                    blend: layer.blend,
-                    extra_blends: layer.extra_blends,
-                    references: layer.references,
-                    zero_slot: None,
-                    info: layer.info,
-                })
-            },
-            |layer, i| layer.planes[i % channels].data()[i / channels],
-        )
+        JpegXlModularOptions::default().encode_layers(self, canvas, layers, depth, extras)
     }
 
     /// Encode a lossless grayscale animation. Each pair contains a full canvas
@@ -1099,7 +1430,14 @@ impl JpegXlAnimation {
         bits: u16,
         extras: &[Channel],
     ) -> Result<Vec<u8>, CodecError> {
-        self.planar_frames(frames, bits, Extras::Shared(extras), 0, Into::into)
+        self.planar_frames(
+            Default::default(),
+            frames,
+            bits,
+            Extras::Shared(extras),
+            0,
+            Into::into,
+        )
     }
 
     /// Losslessly encode finite binary16 planes in the order of
@@ -1109,9 +1447,14 @@ impl JpegXlAnimation {
         frames: &[(&[Image<half::f16>], u32)],
         extras: &[Channel],
     ) -> Result<Vec<u8>, CodecError> {
-        self.planar_frames(frames, 16, Extras::Shared(extras), 5, |v| {
-            u32::from(v.to_bits())
-        })
+        self.planar_frames(
+            Default::default(),
+            frames,
+            16,
+            Extras::Shared(extras),
+            5,
+            |v| u32::from(v.to_bits()),
+        )
     }
 
     /// Losslessly encode finite binary32 planes in the order of
@@ -1121,7 +1464,14 @@ impl JpegXlAnimation {
         frames: &[(&[Image<f32>], u32)],
         extras: &[Channel],
     ) -> Result<Vec<u8>, CodecError> {
-        self.planar_frames(frames, 32, Extras::Shared(extras), 8, f32::to_bits)
+        self.planar_frames(
+            Default::default(),
+            frames,
+            32,
+            Extras::Shared(extras),
+            8,
+            f32::to_bits,
+        )
     }
 
     /// Encode animation frames using the raw sample format of
@@ -1135,6 +1485,7 @@ impl JpegXlAnimation {
     ) -> Result<Vec<u8>, CodecError> {
         check_float_depth(bits, exp_bits)?;
         self.planar_frames(
+            Default::default(),
             frames,
             bits,
             Extras::Shared(extras),
@@ -1153,6 +1504,7 @@ impl JpegXlAnimation {
     ) -> Result<Vec<u8>, CodecError> {
         let (bits, exp) = depth_fields(depth)?;
         self.planar_frames(
+            Default::default(),
             frames,
             bits,
             Extras::Explicit(extras),
@@ -1170,18 +1522,12 @@ impl JpegXlAnimation {
         depth: Depth,
         extras: &[Info],
     ) -> Result<Vec<u8>, CodecError> {
-        let (bits, exp) = depth_fields(depth)?;
-        self.planar_frames(
-            frames,
-            bits,
-            Extras::Explicit(extras),
-            exp,
-            std::convert::identity,
-        )
+        JpegXlModularOptions::default().encode_animation(self, frames, depth, extras)
     }
 
     fn planar_frames<'a, T: Copy>(
         self,
+        options: JpegXlModularOptions<'_>,
         frames: &[(&[Image<T>], impl Copy + Into<JpegXlFrameInfo<'a>>)],
         bits: u16,
         extras: Extras<'_>,
@@ -1191,6 +1537,7 @@ impl JpegXlAnimation {
         let channels = frames.first().ok_or_else(invalid)?.0.len();
         let mut layout = Layout::planar(channels, extras)?;
         layout.exp_bits = exp_bits;
+        layout.set_options(options)?;
         self.animation(
             frames,
             bits,
@@ -1253,6 +1600,7 @@ impl JpegXlAnimation {
         let (w, h) = canvas.unwrap_or(describe(first).ok_or_else(invalid)?.size);
         sample_count(w, h, channels)?;
         // A zero-duration non-final frame would become a hidden reference.
+        let mut remaining_samples = 0u128;
         let mut last_timecode = 0;
         for (index, image) in frames.iter().enumerate() {
             let layer = describe(image).ok_or_else(invalid)?;
@@ -1269,7 +1617,7 @@ impl JpegXlAnimation {
                 ));
             }
             let (lw, lh) = layer.size;
-            sample_count(lw, lh, channels)?;
+            remaining_samples += sample_count(lw, lh, channels)? as u128;
             let (x, y) = layer.origin;
             if x >= w as i32 || y >= h as i32 || x <= -(lw as i32) || y <= -(lh as i32) {
                 return Err(CodecError::InvalidData(
@@ -1293,12 +1641,15 @@ impl JpegXlAnimation {
                 ));
             }
             for blend in std::iter::once(layer.blend).chain(layer.extra_blends.iter().copied()) {
-                if let JpegXlBlend::Over { alpha, .. } | JpegXlBlend::MulAdd { alpha, .. } = blend {
-                    if alpha > 10
-                        || !matches!(layout.extras, Extras::Explicit(ec) if ec.get(alpha as usize).is_some_and(Info::is_alpha))
-                    {
+                if let JpegXlBlend::Over { alpha, clamp } | JpegXlBlend::MulAdd { alpha, clamp } =
+                    blend
+                {
+                    if layout.extras.len() == 0 && alpha == 0 && !clamp {
+                        continue;
+                    }
+                    if alpha > 10 || usize::from(alpha) >= layout.extras.len() {
                         return Err(CodecError::InvalidData(
-                            "invalid JPEG XL alpha channel".into(),
+                            "invalid JPEG XL blend channel".into(),
                         ));
                     }
                 }
@@ -1334,95 +1685,347 @@ impl JpegXlAnimation {
         level10(&mut stream.bytes, 0)?;
         let box_start = stream.bytes.len() - 8;
         stream.header(w, h, bits, layout, Some((self, timecodes)))?;
-        let mut saved = SavedLayers::default();
+        let clear_slot = |stream: &mut Bits, slot: u8| -> Result<(), CodecError> {
+            let blank = LayerHeader {
+                size: (w, h),
+                references: JpegXlReferences {
+                    save_as: slot,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            stream.frame_header(layout, Some((blank, timecodes)), canvas, false);
+            let body = codec.frame(w, h, layout, |_| 0, stream);
+            stream.append_frame(&body)?;
+            Ok(())
+        };
+        // Add one to the cleared channels only. Adding negative zero to
+        // the remaining float channels preserves either sign of zero.
+        let make_unit =
+            |stream: &mut Bits, slot: u8, layer: LayerHeader<'_>| -> Result<(), CodecError> {
+                let fill = LayerHeader {
+                    size: (w, h),
+                    blend: JpegXlBlend::Add,
+                    references: JpegXlReferences {
+                        source: slot,
+                        save_as: slot,
+                        extra_sources: &[],
+                    },
+                    ..Default::default()
+                };
+                stream.frame_header(layout, Some((fill, timecodes)), canvas, false);
+                let body = codec.frame(
+                    w,
+                    h,
+                    layout,
+                    |i| {
+                        let c = i % channels;
+
+                        if layer.plane_blend(c, layout.colors) == JpegXlBlend::Replace {
+                            layout.unit(bits, c)
+                        } else {
+                            layout.additive_identity(bits, c)
+                        }
+                    },
+                    stream,
+                );
+                stream.append_frame(&body)?;
+                Ok(())
+            };
+        let mut signed_zero = vec![false; frames.len()];
+        let mut saved = SavedLayers {
+            remaining_samples,
+            remaining_layers: frames.len(),
+            ..Default::default()
+        };
+        // Track constant channels of saved canvases. A fully live slot
+        // can still provide a neutral background on just the replaced planes.
+        let mut constants: [Vec<Option<JpegXlBlend>>; 4] = [const { Vec::new() }; 4];
         let mut live_before = Vec::new();
+        // Upper bound on log2 of the largest magnitude in each slot.
+        // Multiplication by zero is safe only for known finite samples.
+        let mut bounds = [0u8; 4];
         for (index, image) in frames.iter().enumerate() {
             let mut layer = describe(image).ok_or_else(invalid)?;
+            let (coded_w, coded_h) = layer.coded_size();
+            let grid = Layout {
+                up_shift: layer.up_shift,
+                ..layout
+            };
+            let sample = |i: usize| component(image, i);
+            // Integer planes are normalized to [0,1]. For float planes the
+            // biased exponent gives a conservative power-of-two bound. Leave
+            // headroom for interpolation on shifted and upsampled grids.
+            let mut incoming = 0u8;
+            for c in 0..channels {
+                let (pw, ph) = grid.plane_size(coded_w, coded_h, c);
+                let (depth, exp) = layout.depth(bits, c);
+                let mut largest = 0;
+                for i in 0..pw as usize * ph as usize {
+                    let word = sample(i * channels + c);
+                    if !layout.valid_sample(bits, c, word) {
+                        return Err(CodecError::InvalidData(
+                            "invalid JPEG XL animation sample".into(),
+                        ));
+                    }
+                    if exp != 0 {
+                        if word == 1 << (depth - 1)
+                            && layer.plane_blend(c, layout.colors) == JpegXlBlend::Replace
+                        {
+                            signed_zero[index] = true;
+                        }
+                        largest = largest.max(word & ((1 << (depth - 1)) - 1));
+                    }
+                }
+                if exp != 0 {
+                    let exponent = largest >> (depth - exp - 1);
+                    let bound = (exponent + 2).saturating_sub(1 << (exp - 1));
+                    let margin = if grid.up_shift != 0 || grid.shift(c) != 0 {
+                        4
+                    } else {
+                        0
+                    };
+                    incoming = incoming.max(bound as u8 + margin);
+                }
+            }
             let mixed = layer.mixed() && layer.covers((w, h));
-            let sources = layer.live_before(0, (w, h), layout.extras.len());
+            let sources = layer.live_before(0, (w, h), layout.extras);
             let destination = if layer.saves() {
                 1 << layer.references.save_as
             } else {
                 0
             };
-            let mut restore = None;
-            if mixed {
+            let mut restore = Vec::new();
+            let ops;
+            let mut reset_before_replay = None;
+            if mixed && layer.implicit_alpha(layout.extras).next().is_none() {
                 if saved.occupied == 0b1111 {
                     // Only compute liveness if every slot has been written.
                     if live_before.is_empty() {
-                        live_before.resize(frames.len(), 0u8);
-                        let mut live = 0;
+                        live_before.resize(frames.len(), (0u8, 0u8));
+                        let mut live = vec![0; layout.extras.len() + 1];
                         for (entry, frame) in live_before.iter_mut().zip(frames).rev() {
-                            live = describe(frame).ok_or_else(invalid)?.live_before(
-                                live,
-                                (w, h),
-                                layout.extras.len(),
-                            );
-                            *entry = live;
+                            let header = describe(frame).ok_or_else(invalid)?;
+                            let disposable =
+                                disposable_planes(header, &mut live, (w, h), layout.extras);
+                            *entry = (live.iter().fold(0, |a, b| a | b), disposable);
                         }
                     }
-                    let mut slot = live_before[index].trailing_ones();
+                    let mut slot = live_before[index].0.trailing_ones();
                     if slot == 4 {
-                        if let Some((borrowed, previous)) = saved.borrow(sources, destination) {
+                        if let Some((borrowed, layers)) = saved.borrow(sources, destination) {
                             slot = borrowed;
-                            restore = Some(previous);
+                            restore = layers;
                         }
                     }
                     if slot < 4 {
                         // A hidden replacement clears the selected slot
                         // without changing the displayed frame sequence.
-                        let blank = LayerHeader {
-                            size: (w, h),
-                            references: JpegXlReferences {
-                                save_as: slot as u8,
-                                ..Default::default()
-                            },
-                            ..Default::default()
-                        };
-                        stream.frame_header(layout, Some((blank, timecodes)), canvas, false);
-                        let body = codec.frame(w, h, layout, |_| 0, &mut stream);
-                        stream.append_frame(&body)?;
-                        if restore.is_none() {
+                        clear_slot(&mut stream, slot as u8)?;
+                        if restore.is_empty() {
                             saved.overwrite(slot as u8);
+                            constants[slot as usize].clear();
+                            bounds[slot as usize] = 0;
                             saved.replay[slot as usize] = None;
                         }
                         saved.occupied &= !(1 << slot);
                     }
                 }
                 let slot = saved.occupied.trailing_ones();
-                layer.zero_slot = (slot < 4).then_some(slot);
+                layer.neutral = if slot < 4 {
+                    Some(Neutral::Zero(slot as u8))
+                } else {
+                    // RGB shares one blend field. Each extra plane has its own.
+                    ops = layer
+                        .channels(layout.extras.len())
+                        .enumerate()
+                        .map(|(i, original)| {
+                            if original.0 != JpegXlBlend::Replace {
+                                return Some(original);
+                            }
+                            let end = layout.colors + i;
+                            let planes = if i == 0 { 0..end } else { end - 1..end };
+                            constants.iter().enumerate().find_map(|(slot, values)| {
+                                let group = values.get(planes.clone())?;
+                                let op = group.first().copied().flatten()?;
+                                group
+                                    .iter()
+                                    .all(|v| *v == Some(op))
+                                    .then_some((op, slot as u8))
+                            })
+                        })
+                        .collect::<Option<Vec<_>>>();
+                    ops.as_deref().map(Neutral::Channels)
+                };
+                if layer.neutral.is_none() {
+                    let dead = live_before[index].1;
+                    let mut slot = (0..4).find(|&s| dead & (1 << s) != 0 && bounds[s] < 127);
+                    if slot.is_none() && index + 1 < frames.len() {
+                        // A later layer needs these channels. Borrow them only
+                        // if the current layer does not read them, including as
+                        // blend alpha, and we can restore the entire slot.
+                        let mut live = vec![0; layout.extras.len() + 1];
+                        let unused = disposable_planes(layer, &mut live, (w, h), layout.extras);
+                        let mut excluded = !unused | destination;
+                        for (s, &bound) in bounds.iter().enumerate() {
+                            if bound >= 127 {
+                                excluded |= 1 << s;
+                            }
+                        }
+                        if let Some((s, layers)) = saved.borrow(excluded, destination) {
+                            slot = Some(s as usize);
+                            restore = layers;
+                            reset_before_replay = Some(s as u8);
+                        }
+                    }
+                    if let Some(slot) = slot {
+                        // Clear replaced planes. Add zero to preserve every
+                        // other plane, including alpha used by another blend.
+                        let clear = |blend| {
+                            if blend == JpegXlBlend::Replace {
+                                JpegXlBlend::Multiply { clamp: false }
+                            } else {
+                                JpegXlBlend::Add
+                            }
+                        };
+                        let extra_blends: Vec<_> =
+                            layer.extra_blends.iter().copied().map(clear).collect();
+                        let reset = LayerHeader {
+                            size: (w, h),
+                            blend: clear(layer.blend),
+                            extra_blends: &extra_blends,
+                            references: JpegXlReferences {
+                                source: slot as u8,
+                                save_as: slot as u8,
+                                extra_sources: &[],
+                            },
+                            ..Default::default()
+                        };
+                        stream.frame_header(layout, Some((reset, timecodes)), canvas, false);
+                        let body = codec.frame(
+                            w,
+                            h,
+                            layout,
+                            |i| {
+                                let c = i % channels;
+                                if layer.plane_blend(c, layout.colors) == JpegXlBlend::Replace {
+                                    0
+                                } else {
+                                    layout.additive_identity(bits, c)
+                                }
+                            },
+                            &mut stream,
+                        );
+                        stream.append_frame(&body)?;
+                        if restore.is_empty() {
+                            saved.overwrite(slot as u8);
+                            saved.replay[slot] = None;
+                            constants[slot].clear();
+                        }
+                        layer.neutral = Some(Neutral::Zero(slot as u8));
+                    }
+                }
+                if let Some(Neutral::Zero(slot)) = layer.neutral {
+                    if signed_zero[index] {
+                        make_unit(&mut stream, slot, layer)?;
+                        layer.neutral = Some(Neutral::Unit(slot));
+                        if index + 1 < frames.len()
+                            && destination & (1 << slot) == 0
+                            && (saved.occupied & (1 << slot) == 0 || !restore.is_empty())
+                        {
+                            reset_before_replay = Some(slot);
+                        }
+                    }
+                }
             }
             if layer.saves() {
-                let slot = layer.references.save_as;
-                saved.replay[slot as usize] = (!mixed).then_some((index, sources));
-                saved.overwrite(slot);
+                bounds[layer.references.save_as as usize] = layer
+                    .channels(layout.extras.len())
+                    .map(|(blend, source)| {
+                        let old = bounds[source as usize];
+                        match blend {
+                            JpegXlBlend::Replace if layer.covers((w, h)) => incoming,
+                            JpegXlBlend::Replace => old.max(incoming),
+                            JpegXlBlend::Multiply { .. } => old.saturating_add(incoming),
+                            JpegXlBlend::Add => old.max(incoming).saturating_add(1),
+                            _ => u8::MAX,
+                        }
+                    })
+                    .max()
+                    .unwrap_or_default();
+                saved.save(
+                    index,
+                    layer.references.save_as,
+                    sources,
+                    mixed,
+                    sample_count(layer.size.0, layer.size.1, channels)?,
+                );
+                let values = &mut constants[layer.references.save_as as usize];
+                values.clear();
+                if canvas.is_some() && layer.covers((w, h)) {
+                    let (lw, lh) = layer.coded_size();
+                    for c in 0..channels {
+                        let blend = layer.plane_blend(c, layout.colors);
+                        let (_, exp) = layout.depth(bits, c);
+                        let mut op = None;
+                        if blend == JpegXlBlend::Replace && layout.shift(c) == 0 {
+                            let value = component(image, c);
+                            if (0..lw as usize * lh as usize)
+                                .all(|i| component(image, i * channels + c) == value)
+                            {
+                                // Float +0 can change the sign of a replaced -0.
+                                // A unit float has just the biased exponent set.
+                                let unit = layout.unit(bits, c);
+                                if exp == 0 && value == 0 {
+                                    op = Some(JpegXlBlend::Add);
+                                } else if value == unit {
+                                    op = Some(JpegXlBlend::Multiply { clamp: false });
+                                }
+                            }
+                        }
+                        values.push(op);
+                    }
+                }
             }
-            let (w, h) = layer.size;
-            let sample = |i: usize| component(image, i);
-            if (0..channels).any(|c| {
-                let (pw, ph) = layout.plane_size(w, h, c);
-                (0..pw as usize * ph as usize)
-                    .any(|i| !layout.valid_sample(bits, c, sample(i * channels + c)))
-            }) {
-                return Err(CodecError::InvalidData(
-                    "invalid JPEG XL animation sample".into(),
-                ));
-            }
+            let (w, h) = (coded_w, coded_h);
             stream.frame_header(
-                layout,
+                grid,
                 Some((layer, timecodes)),
                 canvas,
                 index + 1 == frames.len(),
             );
-            let frame = codec.frame(w, h, layout, sample, &mut stream);
+            let frame = codec.frame(w, h, grid, sample, &mut stream);
             stream.append_frame(&frame)?;
-            if let Some(previous) = restore {
+            if let Some(slot) = reset_before_replay {
+                // A partial clear left live channels populated. Replay must
+                // start with the same initially blank canvas as the original.
+                clear_slot(&mut stream, slot)?;
+            }
+            for previous in restore {
                 let image = &frames[previous];
                 let mut replay = describe(image).ok_or_else(invalid)?;
                 replay.info = Default::default();
-                let (rw, rh) = replay.size;
-                stream.frame_header(layout, Some((replay, timecodes)), canvas, false);
-                let body = codec.frame(rw, rh, layout, |i| component(image, i), &mut stream);
+                // The borrowed slot is still blank. A mixed layer can use it
+                // as its own zero source before saving the restored canvas.
+                if replay.mixed()
+                    && canvas.is_some_and(|size| replay.covers(size))
+                    && replay.implicit_alpha(layout.extras).next().is_none()
+                {
+                    let slot = replay.references.save_as;
+                    replay.neutral = Some(if signed_zero[previous] {
+                        make_unit(&mut stream, slot, replay)?;
+                        Neutral::Unit(slot)
+                    } else {
+                        Neutral::Zero(slot)
+                    });
+                }
+                let (rw, rh) = replay.coded_size();
+                let grid = Layout {
+                    up_shift: replay.up_shift,
+                    ..layout
+                };
+                stream.frame_header(grid, Some((replay, timecodes)), canvas, false);
+                let body = codec.frame(rw, rh, grid, |i| component(image, i), &mut stream);
                 stream.append_frame(&body)?;
                 saved.occupied |= 1 << replay.references.save_as;
             }
@@ -1519,6 +2122,474 @@ pub fn encode_jpeg_xl_planar_float_bits(
     )
 }
 
+mod color;
+mod icc;
+
+pub(super) fn validate_icc_header(profile: &[u8]) -> Result<(), CodecError> {
+    if profile.len() < 132
+        || profile.len() > (1 << 28) - 16
+        || profile[..4] != (profile.len() as u32).to_be_bytes()
+        || &profile[36..40] != b"acsp"
+    {
+        return Err(CodecError::InvalidData(
+            "invalid JPEG XL ICC header or length".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn color_bytes(color: &jxl_color::EnumColourEncoding) -> Result<Vec<u8>, CodecError> {
+    let mut bits = Bits::default();
+    bits.color_fields(color)?;
+    bits.align();
+    Ok(bits.bytes)
+}
+
+pub(super) fn icc_bytes(profile: &[u8]) -> Result<Vec<u8>, CodecError> {
+    let mut bits = Bits::default();
+    bits.icc(profile)?;
+    bits.align();
+    Ok(bits.bytes)
+}
+
+/// Write native gray, RGB or CMYK Modular samples with an embedded profile.
+/// CMYK uses three color planes and one Black extra channel. As in decoded
+/// planar output, maximum sample value represents zero ink on all four planes.
+/// Checks profile size and signature but does not validate ICC tags.
+pub fn encode_jpeg_xl_planar_with_icc(
+    planes: &[Image<u32>],
+    depth: Depth,
+    extras: &[Info],
+    profile: &[u8],
+) -> Result<Vec<u8>, CodecError> {
+    JpegXlModularOptions {
+        icc: Some(profile),
+        ..Default::default()
+    }
+    .encode(planes, depth, extras)
+}
+
+pub(super) mod tone;
+
+/// Image metadata shared by the lossless Modular writer's stills and animations.
+/// Applies to the whole canvas. Samples are encoded in their original order.
+#[derive(Clone, Copy, Debug)]
+pub struct JpegXlModularOptions<'a> {
+    /// EXIF orientation from 1 to 8. Defaults to identity (1).
+    pub orientation: u32,
+    /// Suggested display width and height before applying orientation.
+    pub intrinsic_size: Option<(u32, u32)>,
+    /// Optional preview in the same native channel layout and precision.
+    /// Each preview dimension must be in 1..=5440.
+    pub preview: Option<&'a [Image<u32>]>,
+    /// Luminance metadata stored with binary16 precision.
+    pub tone_mapping: Option<&'a super::JpegXlToneMapping>,
+    /// Explicit gray or RGB declaration, mutually exclusive with `icc`.
+    /// See [crate::jpeg_xl_color]. Samples are already in this color space.
+    pub color_encoding: Option<&'a jxl_color::EnumColourEncoding>,
+    /// Embedded profile matching gray, RGB or CMYK planes. No color conversion.
+    pub icc: Option<&'a [u8]>,
+}
+
+impl Default for JpegXlModularOptions<'_> {
+    fn default() -> Self {
+        Self {
+            orientation: 1,
+            intrinsic_size: None,
+            preview: None,
+            tone_mapping: None,
+            color_encoding: None,
+            icc: None,
+        }
+    }
+}
+
+impl<'a> Layout<'a> {
+    fn set_options(&mut self, options: JpegXlModularOptions<'a>) -> Result<(), CodecError> {
+        if let Some(color) = options.color_encoding {
+            use jxl_color::ColourSpace;
+            if options.icc.is_some()
+                || !matches!(
+                    (self.colors, color.colour_space),
+                    (1, ColourSpace::Grey) | (3, ColourSpace::Rgb)
+                )
+            {
+                return Err(CodecError::InvalidData(
+                    "JPEG XL color declaration conflicts with ICC profile or plane count".into(),
+                ));
+            }
+        }
+        if let Some(profile) = options.icc {
+            let Extras::Explicit(extras) = self.extras else {
+                return Err(invalid());
+            };
+            let black = extras
+                .iter()
+                .filter(|ec| matches!(ec.ty, Channel::Black))
+                .count();
+            let expected = match (self.colors, black) {
+                (1, 0) => b"GRAY",
+                (3, 0) => b"RGB ",
+                (3, 1) => b"CMYK",
+                _ => return Err(invalid()),
+            };
+            if profile.get(16..20) != Some(expected) {
+                return Err(CodecError::InvalidData(
+                    "ICC color space does not match JPEG XL channels".into(),
+                ));
+            }
+        }
+        self.options = options;
+        Ok(())
+    }
+}
+
+impl<'a> JpegXlModularOptions<'a> {
+    /// Start with the JPEG XL defaults (255 nits, zero black point) when
+    /// setting tone metadata without an existing image to copy from.
+    pub fn default_tone_mapping() -> super::JpegXlToneMapping {
+        use jxl_oxide_common::BundleDefault;
+        super::JpegXlToneMapping::default_with_context(())
+    }
+
+    fn layout(
+        self,
+        channels: usize,
+        extras: &'a [Info],
+        exp: u16,
+    ) -> Result<Layout<'a>, CodecError> {
+        let mut layout = Layout::planar(channels, Extras::Explicit(extras))?;
+        layout.exp_bits = exp;
+        layout.set_options(self)?;
+        Ok(layout)
+    }
+
+    /// Encode one still with the sample representation of [encode_jpeg_xl_planar_with_metadata].
+    pub fn encode(
+        self,
+        planes: &[Image<u32>],
+        depth: Depth,
+        extras: &[Info],
+    ) -> Result<Vec<u8>, CodecError> {
+        let (bits, exp) = depth_fields(depth)?;
+        encode_layout(
+            planes,
+            self.layout(planes.len(), extras, exp)?,
+            bits,
+            std::convert::identity,
+            None,
+        )
+    }
+
+    /// Encode an already downsampled Modular still for a full-size canvas.
+    ///
+    /// Supply color planes at the canvas dimensions divided by 1, 2, 4 or 8,
+    /// rounding each dimension up. Extra channels use the larger of this
+    /// factor and `1 << dim_shift`. Preview planes retain their own resolution.
+    /// The coded samples are preserved. The decoder interpolates displayed pixels.
+    pub fn encode_resampled(
+        self,
+        canvas: (u32, u32),
+        factor: u32,
+        planes: &[Image<u32>],
+        depth: Depth,
+        extras: &[Info],
+    ) -> Result<Vec<u8>, CodecError> {
+        self.resampled(canvas, factor, planes, depth, extras, false)
+    }
+
+    /// Encode native planes as in [Self::encode_resampled], using nearest
+    /// neighbor upsampling at the requested factor. Each color sample fills
+    /// a square cell clipped to the canvas. Extra channels use the same
+    /// rule on their own native grids.
+    pub fn encode_nearest(
+        self,
+        canvas: (u32, u32),
+        factor: u32,
+        planes: &[Image<u32>],
+        depth: Depth,
+        extras: &[Info],
+    ) -> Result<Vec<u8>, CodecError> {
+        self.resampled(canvas, factor, planes, depth, extras, true)
+    }
+
+    fn resampled(
+        self,
+        canvas: (u32, u32),
+        factor: u32,
+        planes: &[Image<u32>],
+        depth: Depth,
+        extras: &[Info],
+        nearest: bool,
+    ) -> Result<Vec<u8>, CodecError> {
+        let (w, h) = canvas;
+        sample_count(w, h, planes.len())?;
+        if !matches!(factor, 1 | 2 | 4 | 8) {
+            return Err(invalid());
+        }
+        let (bits, exp) = depth_fields(depth)?;
+        let mut layout = self.layout(planes.len(), extras, exp)?;
+        layout.up_shift = factor.trailing_zeros();
+        if nearest {
+            layout.nearest(std::iter::once(factor))?;
+        }
+        encode_layout(planes, layout, bits, std::convert::identity, Some(canvas))
+    }
+
+    /// Encode full-canvas frames as in [JpegXlAnimation::encode_planar_frames].
+    pub fn encode_animation(
+        self,
+        timing: JpegXlAnimation,
+        frames: &[(&[Image<u32>], JpegXlFrameInfo<'_>)],
+        depth: Depth,
+        extras: &[Info],
+    ) -> Result<Vec<u8>, CodecError> {
+        let (bits, exp) = depth_fields(depth)?;
+        timing.planar_frames(
+            self,
+            frames,
+            bits,
+            Extras::Explicit(extras),
+            exp,
+            std::convert::identity,
+        )
+    }
+
+    /// Encode independent full-canvas frames with a separate upsampling factor
+    /// per frame. Each tuple holds planes, timing and a factor as described by
+    /// [Self::encode_resampled]. The preview retains its own resolution.
+    pub fn encode_animation_resampled(
+        self,
+        timing: JpegXlAnimation,
+        canvas: (u32, u32),
+        frames: &[(&[Image<u32>], JpegXlFrameInfo<'_>, u32)],
+        depth: Depth,
+        extras: &[Info],
+    ) -> Result<Vec<u8>, CodecError> {
+        self.animation_resampled(timing, canvas, frames, depth, extras, false)
+    }
+
+    /// Like [Self::encode_animation_resampled] with nearest-neighbor replication
+    /// for every frame and extra channel. Factors may vary within the sequence.
+    pub fn encode_animation_nearest(
+        self,
+        timing: JpegXlAnimation,
+        canvas: (u32, u32),
+        frames: &[(&[Image<u32>], JpegXlFrameInfo<'_>, u32)],
+        depth: Depth,
+        extras: &[Info],
+    ) -> Result<Vec<u8>, CodecError> {
+        self.animation_resampled(timing, canvas, frames, depth, extras, true)
+    }
+
+    fn animation_resampled(
+        self,
+        timing: JpegXlAnimation,
+        canvas: (u32, u32),
+        frames: &[(&[Image<u32>], JpegXlFrameInfo<'_>, u32)],
+        depth: Depth,
+        extras: &[Info],
+        nearest: bool,
+    ) -> Result<Vec<u8>, CodecError> {
+        let (bits, exp) = depth_fields(depth)?;
+        let channels = frames.first().ok_or_else(invalid)?.0.len();
+        let mut layout = self.layout(channels, extras, exp)?;
+        if nearest {
+            layout.nearest(frames.iter().map(|item| item.2))?;
+        }
+        timing.animation(
+            frames,
+            bits,
+            layout,
+            None,
+            |&(planes, info, factor)| {
+                LayerHeader {
+                    size: canvas,
+                    info,
+                    ..Default::default()
+                }
+                .sampled(layout, planes, factor)
+            },
+            |&(planes, _, _), i| planes[i % channels].data()[i / channels],
+        )
+    }
+
+    /// Encode cropped layers with independent upsampling. Each tuple holds a
+    /// layer, its displayed size before clipping and a factor as described by
+    /// [Self::encode_resampled]. Origins are in full-resolution canvas pixels.
+    pub fn encode_layers_resampled(
+        self,
+        timing: JpegXlAnimation,
+        canvas: (u32, u32),
+        layers: &[(JpegXlLayer<'_>, (u32, u32), u32)],
+        depth: Depth,
+        extras: &[Info],
+    ) -> Result<Vec<u8>, CodecError> {
+        self.layers_resampled(
+            timing,
+            canvas,
+            layers,
+            depth,
+            extras,
+            LayerEncoding {
+                nearest: false,
+                references: false,
+            },
+        )
+    }
+
+    /// Like [Self::encode_layers_resampled], using the hidden-frame rules
+    /// of [Self::encode_layers_with_references].
+    pub fn encode_layers_resampled_with_references(
+        self,
+        timing: JpegXlAnimation,
+        canvas: (u32, u32),
+        layers: &[(JpegXlLayer<'_>, (u32, u32), u32)],
+        depth: Depth,
+        extras: &[Info],
+    ) -> Result<Vec<u8>, CodecError> {
+        self.layers_resampled(
+            timing,
+            canvas,
+            layers,
+            depth,
+            extras,
+            LayerEncoding {
+                nearest: false,
+                references: true,
+            },
+        )
+    }
+
+    /// Like [Self::encode_layers_resampled] with nearest-neighbor replication
+    /// for every frame and extra channel. Factors may vary within the sequence.
+    pub fn encode_layers_nearest(
+        self,
+        timing: JpegXlAnimation,
+        canvas: (u32, u32),
+        layers: &[(JpegXlLayer<'_>, (u32, u32), u32)],
+        depth: Depth,
+        extras: &[Info],
+    ) -> Result<Vec<u8>, CodecError> {
+        self.layers_resampled(
+            timing,
+            canvas,
+            layers,
+            depth,
+            extras,
+            LayerEncoding {
+                nearest: true,
+                references: false,
+            },
+        )
+    }
+
+    /// Like [Self::encode_layers_nearest], using the hidden-frame rules
+    /// of [Self::encode_layers_with_references].
+    pub fn encode_layers_nearest_with_references(
+        self,
+        timing: JpegXlAnimation,
+        canvas: (u32, u32),
+        layers: &[(JpegXlLayer<'_>, (u32, u32), u32)],
+        depth: Depth,
+        extras: &[Info],
+    ) -> Result<Vec<u8>, CodecError> {
+        self.layers_resampled(
+            timing,
+            canvas,
+            layers,
+            depth,
+            extras,
+            LayerEncoding {
+                nearest: true,
+                references: true,
+            },
+        )
+    }
+
+    fn layers_resampled(
+        self,
+        timing: JpegXlAnimation,
+        canvas: (u32, u32),
+        layers: &[(JpegXlLayer<'_>, (u32, u32), u32)],
+        depth: Depth,
+        extras: &[Info],
+        encoding: LayerEncoding,
+    ) -> Result<Vec<u8>, CodecError> {
+        let (bits, exp) = depth_fields(depth)?;
+        let channels = layers.first().ok_or_else(invalid)?.0.planes.len();
+        let mut layout = self.layout(channels, extras, exp)?;
+        if encoding.nearest {
+            layout.nearest(layers.iter().map(|item| item.2))?;
+        }
+        timing.animation(
+            layers,
+            bits,
+            layout,
+            Some(canvas),
+            |&(layer, size, factor)| {
+                let mut header = LayerHeader::from_layer(layer, size);
+                header.reference_only = encoding.references;
+                header.sampled(layout, layer.planes, factor)
+            },
+            |&(layer, _, _), i| layer.planes[i % channels].data()[i / channels],
+        )
+    }
+
+    /// Encode cropped updates as in [JpegXlAnimation::encode_layers].
+    pub fn encode_layers(
+        self,
+        timing: JpegXlAnimation,
+        canvas: (u32, u32),
+        layers: &[JpegXlLayer<'_>],
+        depth: Depth,
+        extras: &[Info],
+    ) -> Result<Vec<u8>, CodecError> {
+        self.write_layers(timing, canvas, layers, depth, extras, false)
+    }
+
+    /// Like [Self::encode_layers], using JPEG XL ReferenceOnly frames for
+    /// hidden replacements of every channel at the origin covering the canvas.
+    /// They save converted samples to the requested slot for later blends.
+    /// Partial updates, blends and the final layer retain regular headers.
+    pub fn encode_layers_with_references(
+        self,
+        timing: JpegXlAnimation,
+        canvas: (u32, u32),
+        layers: &[JpegXlLayer<'_>],
+        depth: Depth,
+        extras: &[Info],
+    ) -> Result<Vec<u8>, CodecError> {
+        self.write_layers(timing, canvas, layers, depth, extras, true)
+    }
+
+    fn write_layers(
+        self,
+        timing: JpegXlAnimation,
+        canvas: (u32, u32),
+        layers: &[JpegXlLayer<'_>],
+        depth: Depth,
+        extras: &[Info],
+        references: bool,
+    ) -> Result<Vec<u8>, CodecError> {
+        let (bits, exp) = depth_fields(depth)?;
+        let channels = layers.first().ok_or_else(invalid)?.planes.len();
+        let layout = self.layout(channels, extras, exp)?;
+        timing.animation(
+            layers,
+            bits,
+            layout,
+            Some(canvas),
+            |layer| {
+                let mut header = LayerHeader::from_layer(*layer, layout.dimensions(layer.planes)?);
+                header.reference_only = references;
+                Some(header)
+            },
+            |layer, i| layer.planes[i % channels].data()[i / channels],
+        )
+    }
+}
+
 fn encode_planes<T: Copy>(
     planes: &[Image<T>],
     extras: Extras<'_>,
@@ -1528,17 +2599,41 @@ fn encode_planes<T: Copy>(
 ) -> Result<Vec<u8>, CodecError> {
     let mut layout = Layout::planar(planes.len(), extras)?;
     layout.exp_bits = exp_bits;
-    let (w, h) = (planes[0].width(), planes[0].height());
+    encode_layout(planes, layout, bits, word, None)
+}
+
+fn validate_planes<T: Copy>(
+    planes: &[Image<T>],
+    layout: Layout<'_>,
+    bits: u16,
+    word: impl Fn(T) -> u32,
+) -> Result<(u32, u32), CodecError> {
+    let (w, h) = layout.dimensions(planes).ok_or_else(invalid)?;
     sample_count(w, h, planes.len())?;
     if planes.iter().enumerate().any(|(c, p)| {
-        (p.width(), p.height()) != layout.plane_size(w, h, c)
-            || p.data()
-                .iter()
-                .any(|&v| !layout.valid_sample(bits, c, word(v)))
+        p.data()
+            .iter()
+            .any(|&v| !layout.valid_sample(bits, c, word(v)))
     }) {
         return Err(CodecError::InvalidData(
             "invalid JPEG XL plane dimensions or samples".into(),
         ));
+    }
+    Ok((w, h))
+}
+
+fn encode_layout<T: Copy>(
+    planes: &[Image<T>],
+    layout: Layout<'_>,
+    bits: u16,
+    word: impl Fn(T) -> u32,
+    canvas: Option<(u32, u32)>,
+) -> Result<Vec<u8>, CodecError> {
+    let size = validate_planes(planes, layout, bits, &word)?;
+    let (w, h) = canvas.unwrap_or(size);
+    let factor = 1 << layout.up_shift;
+    if size != (w.div_ceil(factor), h.div_ceil(factor)) {
+        return Err(invalid());
     }
     let sample = |i: usize| word(planes[i % planes.len()].data()[i / planes.len()]);
     let mut out = Vec::new();
@@ -1587,8 +2682,49 @@ fn encode_still<P: Copy>(
     component: impl Fn(P, usize) -> u32,
 ) -> Result<Vec<u8>, CodecError> {
     let (w, h) = (image.width(), image.height());
+    encode_samples(w, h, bits, channels, |i| {
+        component(image.data()[i / channels], i % channels)
+    })
+}
+
+/// Encode a lossless 1–24 bit JPEG XL still from interleaved samples.
+/// Channel counts 1–4 select gray, gray with straight alpha, sRGB or sRGB
+/// with straight alpha. The stride counts samples between row starts.
+/// Padding is ignored and may be omitted after the last row.
+pub fn encode_jpeg_xl_strided<T: Copy + Into<u32>>(
+    samples: &[T],
+    width: u32,
+    height: u32,
+    channels: usize,
+    stride: usize,
+    bits: u16,
+) -> Result<Vec<u8>, CodecError> {
+    if !(1..=4).contains(&channels) || height == 0 {
+        return Err(invalid());
+    }
+    let row = (width as usize).checked_mul(channels).ok_or_else(invalid)?;
+    let required = stride
+        .checked_mul(height as usize - 1)
+        .and_then(|n| n.checked_add(row))
+        .ok_or_else(invalid)?;
+    if row == 0 || stride < row || samples.len() < required {
+        return Err(CodecError::InvalidData(
+            "invalid JPEG XL input dimensions, stride or buffer length".into(),
+        ));
+    }
+    encode_samples(width, height, bits, channels, |i| {
+        samples[i / row * stride + i % row].into()
+    })
+}
+
+fn encode_samples(
+    w: u32,
+    h: u32,
+    bits: u16,
+    channels: usize,
+    sample: impl Fn(usize) -> u32 + Copy,
+) -> Result<Vec<u8>, CodecError> {
     let count = sample_count(w, h, channels)?;
-    let sample = |i: usize| component(image.data()[i / channels], i % channels);
     if !(1..=24).contains(&bits) || (0..count).any(|i| sample(i) >= (1u32 << bits)) {
         return Err(CodecError::InvalidData(
             "JPEG XL samples must fit the specified 1–24 bit precision".into(),
@@ -1629,7 +2765,7 @@ mod tests {
 }
 
 #[test]
-fn checked_decoder_rejects_unprotected_mixed_blending() {
+fn checked_decoder_reads_unprotected_mixed_blending() {
     use super::JpegXlDecoder;
     // Exercise a producer that writes the source fields as specified,
     // without applying the high-level encoder's zero-slot workaround.
@@ -1652,5 +2788,259 @@ fn checked_decoder_rejects_unprotected_mixed_blending() {
     stream.frame_header(layout, Some((layer, false)), Some((4, 3)), true);
     let frame = Modular::lossless(8).frame(4, 3, layout, |_| 32, &mut stream);
     stream.append_frame(&frame).unwrap();
-    assert!(JpegXlDecoder::new_checked(&stream.bytes).is_err());
+    let decoder = JpegXlDecoder::new_checked(&stream.bytes).unwrap();
+    let pixels = decoder.rgba_frame(0).unwrap();
+    assert_eq!(pixels.data(), &[[32. / 255.; 4]; 12]);
+}
+
+#[cfg(test)]
+mod replay_tests {
+    use super::SavedLayers;
+
+    #[test]
+    fn aggregate_replay_limits_layers_and_samples_independently() {
+        for (remaining_layers, remaining_samples) in [(65, 660), (66, 659)] {
+            let mut saved = SavedLayers {
+                remaining_layers,
+                remaining_samples,
+                ..Default::default()
+            };
+            saved.save(0, 1, 1, true, 10);
+            for i in 1..33 {
+                saved.save(i, 1, 2, false, 10);
+            }
+            assert!(saved.borrow(1, 1).is_none());
+            assert_eq!(saved.borrow(1, 0), Some((1, (0..33).collect())));
+            assert!(saved.borrow(1, 0).is_none());
+            // A fresh, shorter chain still fits until its source changes.
+            saved.save(33, 1, 1, false, 10);
+            saved.save(34, 1, 2, false, 10);
+            assert_eq!(saved.borrow(1, 0), Some((1, vec![33, 34])));
+            saved.overwrite(0);
+            assert!(saved.borrow(1, 0).is_none());
+        }
+    }
+}
+
+#[test]
+fn singleton_color_over_reads_replaced_alpha_source() {
+    // Write mixed source fields directly, without the encoder's neutral layer.
+    let extras = [Info {
+        ty: Channel::Alpha {
+            alpha_associated: false,
+        },
+        dim_shift: 1,
+        bit_depth: Depth::IntegerSample { bits_per_sample: 8 },
+        ..Default::default()
+    }];
+    let layout = Layout {
+        colors: 1,
+        extras: Extras::Explicit(&extras),
+        options: Default::default(),
+        exp_bits: 0,
+        up_shift: 0,
+        nearest_mask: 0,
+    };
+    let timing = JpegXlAnimation {
+        ticks_per_second_numerator: 25,
+        ticks_per_second_denominator: 1,
+        loop_count: 0,
+    };
+    let mut stream = Bits::default();
+    stream
+        .header(2, 8, 8, layout, Some((timing, false)))
+        .unwrap();
+    for last in [false, true] {
+        let layer = LayerHeader {
+            size: (2, 8),
+            blend: if last {
+                JpegXlBlend::Over {
+                    alpha: 0,
+                    clamp: false,
+                }
+            } else {
+                JpegXlBlend::Replace
+            },
+            extra_blends: &[JpegXlBlend::Replace],
+            references: JpegXlReferences {
+                source: 1,
+                save_as: 0,
+                ..Default::default()
+            },
+            info: u32::from(last).into(),
+            ..Default::default()
+        };
+        stream.frame_header(layout, Some((layer, false)), Some((2, 8)), last);
+        let frame =
+            Modular::lossless(8).frame(2, 8, layout, |_| if last { 64 } else { 128 }, &mut stream);
+        stream.append_frame(&frame).unwrap();
+    }
+    let opacity = 1. - (1. - 64. / 255.) * (1. - 128. / 255.);
+    let gray = (64. / 255.) * (64. / 255.) / opacity;
+    #[cfg(feature = "jpeg-xl-reference")]
+    {
+        let frame = super::decode_jpeg_xl_frame(&stream.bytes, 0).unwrap();
+        assert!((frame.rgba.data()[0][0] - gray).abs() < 0.00001);
+        assert!((frame.extras[0].data()[0] - opacity).abs() < 0.00001);
+    }
+    let decoder = super::JpegXlDecoder::new_checked(&stream.bytes).unwrap();
+    let planes = decoder.planar_frame(0).unwrap();
+    assert!((planes[0].data()[0] - gray).abs() < 0.00001);
+    assert!((planes[1].data()[0] - opacity).abs() < 0.00001);
+}
+
+#[cfg(feature = "jpeg-xl-reference")]
+#[test]
+fn non_alpha_blend_selectors_survive_encoding() {
+    use JpegXlBlend::*;
+    let timing = JpegXlAnimation {
+        ticks_per_second_numerator: 10,
+        ticks_per_second_denominator: 1,
+        loop_count: 0,
+    };
+    let depth = Depth::IntegerSample { bits_per_sample: 8 };
+    let planes: Vec<_> = (0..13).map(|i| Image::new(5, 7, 12u32 + i * 7)).collect();
+    let extras: Vec<_> = (0..12)
+        .map(|_| Info {
+            ty: Channel::Depth,
+            bit_depth: depth,
+            ..Default::default()
+        })
+        .collect();
+    for n in [1, 4, 11, 12] {
+        let first = JpegXlLayer {
+            planes: &planes[..=n],
+            origin: (0, 0),
+            blend: Replace,
+            extra_blends: &[],
+            references: Default::default(),
+            info: 0u32.into(),
+        };
+        for alpha in [n as u8 - 1, n as u8] {
+            for blend in [Over { alpha, clamp: true }, MulAdd { alpha, clamp: true }] {
+                let last = JpegXlLayer {
+                    blend,
+                    info: 1u32.into(),
+                    ..first
+                };
+                let result = timing.encode_layers((5, 7), &[first, last], depth, &extras[..n]);
+                if usize::from(alpha) >= n || alpha > 10 {
+                    assert!(result.is_err());
+                    continue;
+                }
+                let bytes = result.unwrap();
+                let frame = crate::decode_jpeg_xl_frame(&bytes, 0).unwrap();
+                let decoded = crate::JpegXlDecoder::new_checked(&bytes)
+                    .unwrap()
+                    .planar_frame(0)
+                    .unwrap();
+                for (plane, reference) in decoded[1..].iter().zip(&frame.extras) {
+                    assert!((plane.data()[0] - reference.data()[0]).abs() < 1e-5);
+                }
+                assert!((decoded[0].data()[0] - frame.rgba.data()[0][0]).abs() < 1e-5);
+                let expected = if matches!(blend, Over { .. }) {
+                    12.
+                } else {
+                    24.
+                };
+                assert!((frame.rgba.data()[0][0] * 255. - expected).abs() < 1e-4);
+                let a = planes[n].data()[0] as f32 / 255.;
+                let opacity = if matches!(blend, Over { .. }) {
+                    1. - (1. - a) * (1. - a)
+                } else {
+                    a
+                };
+                assert!((frame.extras[n - 1].data()[0] - opacity).abs() < 1e-5);
+            }
+        }
+    }
+}
+
+#[test]
+fn replaced_alpha_background_remains_live() {
+    use JpegXlBlend::*;
+    let extras = Extras::Shared(&[
+        Channel::Alpha {
+            alpha_associated: false,
+        },
+        Channel::Depth,
+    ]);
+    let over = Over {
+        alpha: 0,
+        clamp: false,
+    };
+    for color in [false, true] {
+        let blends = [Replace, if color { Replace } else { over }];
+        let layer = LayerHeader {
+            size: (2, 2),
+            blend: if color { over } else { Replace },
+            extra_blends: &blends,
+            references: JpegXlReferences {
+                source: 2,
+                extra_sources: &[3, 2],
+                save_as: 0,
+            },
+            ..Default::default()
+        };
+        assert_eq!(layer.live_before(0, (2, 2), extras), 0b0101);
+        let mut live = [0; 3];
+        let dead = disposable_planes(layer, &mut live, (2, 2), extras);
+        assert_eq!(live[1], 1);
+        assert_eq!(dead & 1, 0);
+        assert_eq!(layer.live_before(0, (3, 3), extras), 0b1100);
+    }
+}
+
+#[test]
+fn nearest_kernel_repeats_exact_cells_on_odd_canvas() {
+    let depth = Depth::IntegerSample { bits_per_sample: 8 };
+    for factor in [1u32, 2, 4, 8] {
+        let width = 33u32.div_ceil(factor);
+        let height = 25u32.div_ceil(factor);
+        let samples = (0..width * height).map(|i| (i * 83) % 256).collect();
+        let planes = [Image::from_data(width, height, samples).unwrap()];
+        let bytes = JpegXlModularOptions::default()
+            .encode_nearest((33, 25), factor, &planes, depth, &[])
+            .unwrap();
+        let check = |pixels: Image<[f32; 4]>| {
+            assert_eq!((pixels.width(), pixels.height()), (33, 25));
+            for (i, pixel) in pixels.data().iter().enumerate() {
+                let x = (i as u32 % 33) / factor;
+                let y = (i as u32 / 33) / factor;
+                let expected = planes[0].data()[(y * width + x) as usize];
+                assert_eq!(
+                    (pixel[0] * 255.).round() as u32,
+                    expected,
+                    "{factor}x at {i}"
+                );
+            }
+        };
+        check(
+            crate::JpegXlDecoder::new(&bytes)
+                .unwrap()
+                .rgba_frame(0)
+                .unwrap(),
+        );
+        #[cfg(feature = "jpeg-xl-reference")]
+        check(crate::decode_jpeg_xl_rgba(&bytes, 0).unwrap());
+    }
+}
+
+#[cfg(feature = "jpeg-xl-reference")]
+#[test]
+fn progressive_extra_channels_share_canvas_budget() {
+    // RGBA alone fits, but the fifth float plane would exceed 512 MiB.
+    let mut stream = Bits::default();
+    stream
+        .header(5500, 5000, 8, Layout::interleaved(4), None)
+        .unwrap();
+    stream.bytes.extend([0; 64]);
+    let mut decoder = super::JpegXlProgressiveDecoder::with_extra_channels();
+    let error = decoder.feed(&stream.bytes).unwrap_err();
+    assert!(
+        error.to_string().contains("canvas and extra channels"),
+        "{error}"
+    );
+    assert!(decoder.extra_channels().is_empty());
+    assert!(decoder.image().is_none());
 }

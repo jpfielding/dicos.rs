@@ -170,6 +170,18 @@ fn public_lossless_jpeg() {
             .unwrap_or_else(|e| panic!("{name}: {e}"));
         assert!(native.planes[0].samples == samples, "{name}");
         let frame = ds.pixel_data().unwrap().encapsulated_frame(0).unwrap();
+        let header = dicos::jpeg_markers::read_header(frame).unwrap();
+        assert_eq!((header.marker, header.width, header.height), (0xc3, w, h));
+        let stride = usize::from(w) + 1;
+        let mut output = vec![0xabcd; stride * usize::from(h)];
+        jpegli::decode_into(frame, w.into(), h.into(), 1, &mut output, stride).unwrap();
+        for (row, expected) in output
+            .chunks_exact(stride)
+            .zip(samples.chunks_exact(w.into()))
+        {
+            assert_eq!(&row[..stride - 1], expected);
+            assert_eq!(row[stride - 1], 0xabcd);
+        }
         let deferred = defer_height(frame.to_vec(), 0xc3);
         assert!(
             decode_frame(&deferred, w.into(), h.into(), ds.transfer_syntax().uid()).unwrap()
@@ -647,6 +659,22 @@ fn public_interleaved_jpegls() {
         for near in [0, 3] {
             let name = format!("t8c{}e{near}.jls", mode as u8);
             let bytes = read(&name);
+            let header = jpegls::read_header(&bytes).unwrap();
+            assert_eq!(
+                (header.width, header.height, header.bits_per_sample),
+                (256, 256, 8)
+            );
+            assert_eq!(header.first_scan.interleave_mode, mode);
+            assert_eq!(header.first_scan.near, near);
+            let mut output = vec![u16::MAX; 256 * 769];
+            jpegls::decode_into(&bytes, &mut output, 769, jpegls::InterleaveMode::Sample).unwrap();
+            for (row, expected) in output.chunks_exact(769).zip(rgb.chunks_exact(768)) {
+                assert_eq!(row[768], u16::MAX);
+                assert!(row
+                    .iter()
+                    .zip(expected)
+                    .all(|(a, &b)| a.abs_diff(u16::from(b)) <= u16::from(near)));
+            }
             let mut opts = jpegls::EncodeOptions::default();
             opts.interleave_mode = mode;
             opts.near = near;
@@ -1555,6 +1583,24 @@ fn public_single_channel_rle() {
         let reference = fixture(&format!("{base}.dcm"));
         let ds = fixture(&format!("{compressed}.dcm"));
         assert_eq!(ds.number_of_frames() as usize, count);
+        if base == "MR_small" {
+            let frame = ds.pixel_data().unwrap().encapsulated_frame(0).unwrap();
+            let samples = reference.pixel_data().unwrap().native_frame(0).unwrap();
+            let (mut hi, mut lo) = ([0xaa; 40], [0x55; 40]);
+            jpegrle::decode_region_into(frame, 64, 64, 9..17, 13..17, 10, &mut [&mut hi, &mut lo])
+                .unwrap();
+            for y in 0..4 {
+                for x in 0..8 {
+                    let i = y * 10 + x;
+                    assert_eq!(
+                        u16::from_be_bytes([hi[i], lo[i]]),
+                        samples[(13 + y) * 64 + 9 + x]
+                    );
+                }
+                assert_eq!(&hi[y * 10 + 8..y * 10 + 10], &[0xaa; 2]);
+                assert_eq!(&lo[y * 10 + 8..y * 10 + 10], &[0x55; 2]);
+            }
+        }
         let mut native = ds.clone();
         native.decompress_rle().unwrap();
         assert!(
@@ -2534,6 +2580,7 @@ fn public_jpeg_xl() {
                     modified.extend_from_slice(&id.to_be_bytes());
                     modified.extend_from_slice(payload);
                 }
+                assert!(dicos::reconstruct_jpeg_from_jpeg_xl(&modified).unwrap() == jpeg);
                 ds.insert(Element::new(
                     tag::PIXEL_DATA,
                     Vr::OB,
@@ -2751,13 +2798,17 @@ fn public_jpeg_xl_reconstruction() {
     ] {
         let gray = photo == Some("MONOCHROME2");
         let jpeg = read(&format!("{name}.jpg"));
-        let mut ds = encapsulated_dataset(
-            read(&format!("{name}.jxl")),
-            transfer::JPEG_XL_JPEG_RECOMPRESSION,
-            w,
-            h,
-            if gray { "MONOCHROME2" } else { "XYB" },
-        );
+        let source = read(&format!("{name}.jxl"));
+        let parts = dicos::with_jpeg_xl_parts(&source, 4093).unwrap();
+        let joined = dicos::with_jpeg_xl_codestream_box(&parts).unwrap();
+        let color = if gray { "MONOCHROME2" } else { "XYB" };
+        for framed in [parts, joined] {
+            let image =
+                encapsulated_dataset(framed, transfer::JPEG_XL_JPEG_RECOMPRESSION, w, h, color);
+            assert!(image.reconstruct_jpeg_frame(0).unwrap() == jpeg, "{name}");
+        }
+        let mut ds =
+            encapsulated_dataset(source, transfer::JPEG_XL_JPEG_RECOMPRESSION, w, h, color);
         ds.set_dicos_identity(dicos::DicosStorage::Ct, "2.25.11", "2.25.12")
             .unwrap();
         ds.validate_dicos_file()
@@ -3397,9 +3448,10 @@ fn standalone_jpeg_xl() {
     assert_eq!(animation.duration_ticks(60), None);
     let bytes = reference("animation_spline.npy");
     assert_eq!(bytes.len(), 60 * 320 * 320 * 3 * 4);
-    for (i, expected) in bytes.chunks_exact(320 * 320 * 3 * 4).enumerate() {
-        assert_eq!(animation.duration_ticks(i), Some(2));
-        let frame = animation.rgba_frame(i).unwrap();
+    let check_frame = |i: usize, frame: dicos::img::Image<[f32; 4]>| {
+        let stride = 320 * 320 * 3 * 4;
+        let expected = &bytes[i * stride..(i + 1) * stride];
+        assert_eq!((frame.width(), frame.height()), (320, 320));
         assert!(frame.data().iter().all(|p| p[3] == 1.));
         let (peak, rms) = errors(
             frame.data().iter().flat_map(|p| p[..3].iter().copied()),
@@ -3409,6 +3461,24 @@ fn standalone_jpeg_xl() {
             peak <= 0.004 && rms <= 0.0001,
             "frame {i}, peak {peak}, RMS {rms}"
         );
+    };
+    for i in 0..60 {
+        assert_eq!(animation.duration_ticks(i), Some(2));
+        check_frame(i, animation.rgba_frame(i).unwrap());
+    }
+
+    #[cfg(feature = "jpeg-xl-reference")]
+    {
+        let source = read("animation_spline.jxl");
+        let mut index = dicos::JpegXlFrameIndex::new(&source).unwrap();
+        assert_eq!(index.len(), 60);
+        assert_eq!(index.dimensions(), (320, 320));
+        // A stride coprime to 60 visits every frame, repeatedly seeking backward.
+        for step in 0..60 {
+            let i = (59 + 23 * step) % 60;
+            assert_eq!(index.duration_ticks(i), Some(2));
+            check_frame(i, index.rgba_frame(i).unwrap());
+        }
     }
 }
 
@@ -4401,6 +4471,13 @@ fn public_jpeg_icc_segments() {
     };
     let ds = frame("icc_profile_big.jpg", transfer::JPEG_FULL_PROGRESSION);
     let profile = ds.jpeg_icc_profile(0).unwrap().unwrap();
+    let bytes = ds.pixel_data().unwrap().encapsulated_frame(0).unwrap();
+    assert_eq!(
+        dicos::jpeg_markers::read_icc_profile(bytes)
+            .unwrap()
+            .unwrap(),
+        profile
+    );
     assert_eq!(profile.len(), 399788);
     assert_eq!(&profile[36..40], b"acsp");
     let hash = profile.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &v| {

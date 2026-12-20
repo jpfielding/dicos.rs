@@ -732,3 +732,77 @@ fn wide_matrix_sign_preserves_endpoint_offsets_across_tile_overrides() {
         }
     }
 }
+
+#[test]
+fn spatial_lifting_can_fit_both_38_bit_endpoints() {
+    let mut opts = jpeg2k::Jpeg2kOptions::default();
+    opts.precision = 38;
+    opts.num_decomp_levels = 1;
+    for signed in [true, false] {
+        opts.signed = signed;
+        let half = 1i64 << 37;
+        let shift = if signed { 0 } else { half };
+        let samples = [-half, 1, half - 1, 0, 0].map(|v| (v + shift) as u64);
+        let mut part1 = vec![];
+        jpeg2k::encode_gray64(&samples, 5, 1, &opts, &mut part1).unwrap();
+        let mut part2 = vec![];
+        jpeg2k::encode_component_planes(
+            vec![samples.iter().map(|&v| v as i64).collect()],
+            5,
+            1,
+            1,
+            &opts,
+            &mut part2,
+        )
+        .unwrap();
+        for stream in [part1, part2] {
+            let decoded = jpeg2k::decode_planar64(&stream, Default::default()).unwrap();
+            assert_eq!(decoded.components[0].samples, samples);
+        }
+    }
+}
+
+#[test]
+fn wide_collection_minima_have_independent_offsets() {
+    use jpeg2k::ComponentTransform::*;
+    let mut opts = jpeg2k::Jpeg2kOptions::default();
+    opts.precision = 38;
+    opts.num_decomp_levels = 0;
+    opts.tile_width = 2;
+    for (transform, frames) in [
+        (PreviousFrame, 2),
+        (PreviousFrame, 257),
+        (Wavelet, 3),
+        (
+            MultilevelWavelet {
+                levels: 2,
+                origin: 1,
+            },
+            7,
+        ),
+        (
+            MultilevelWavelet {
+                levels: 2,
+                origin: 0,
+            },
+            5,
+        ),
+    ] {
+        opts.part2_transform = transform;
+        for signed in [true, false] {
+            opts.signed = signed;
+            let lo = if signed { -(1i64 << 37) } else { 0 };
+            let hi = lo + (1i64 << 38) - 1;
+            let planes: Vec<_> = (0..frames)
+                .flat_map(|i| [vec![lo, lo + i, hi, hi - i], vec![hi, hi - i, lo, lo + i]])
+                .collect();
+            let mut bytes = vec![];
+            jpeg2k::encode_component_planes(planes.clone(), 4, 1, 2, &opts, &mut bytes).unwrap();
+            let image = jpeg2k::decode_planar64(&bytes, Default::default()).unwrap();
+            assert_eq!(image.components.len(), planes.len());
+            for (component, expected) in image.components.iter().zip(planes) {
+                assert!(component.samples.iter().map(|&v| v as i64).eq(expected));
+            }
+        }
+    }
+}

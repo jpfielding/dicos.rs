@@ -354,7 +354,7 @@ fn reject_invalid_expansions_and_quantizers() {
         let encode = |steps: &[u8], correction| {
             encode_hierarchical_planes_with_expansions(&planes, 8, 70, p.uid, steps, correction)
         };
-        for steps in [&[][..], &[0x12], &[0; 32]] {
+        for steps in [&[][..], &[0x12], &[0; 255]] {
             assert!(encode(steps, false).is_err());
         }
         if p.hierarchical_lossless() {
@@ -368,5 +368,37 @@ fn reject_invalid_expansions_and_quantizers() {
             stream.extend(&bytes[2..]);
             assert!(decode_hierarchical_planes(&stream, 7, 5).is_err());
         }
+    }
+}
+
+#[test]
+fn metadata_precedes_dhp_once_across_levels() {
+    let mut metadata = Metadata::new();
+    metadata.add_marker(0xfe, b"levels").unwrap();
+    metadata.add_icc_profile(&vec![17; 65536]).unwrap();
+    let planes = [crate::GrayImage::new(17, 13, 32)];
+    let chroma = crate::GrayImage::new(9, 7, 80);
+    let ybr = [&planes[0], &chroma, &chroma];
+    let uid = transfer::JPEG_LOSSLESS_HIERARCHICAL;
+    let exp = &[0x11, 0x11];
+    let color = Color::Ycbcr420;
+    for (plain, annotated) in [
+        (
+            encode_hierarchical_planes_with_expansions(&planes, 8, 0, uid, exp, false),
+            encode_hierarchical_planes_with_metadata(&planes, 8, 0, uid, exp, false, &metadata),
+        ),
+        (
+            encode_hierarchical_ybr_with_expansions(ybr, 8, 0, color, uid, exp, false),
+            encode_hierarchical_ybr_with_metadata(ybr, 8, 0, color, uid, exp, false, &metadata),
+        ),
+    ] {
+        let plain = plain.unwrap();
+        let mut expected = plain[..2].to_vec();
+        assert_eq!(&plain[2..4], &[255, 0xde]);
+        for (code, body) in metadata.segments() {
+            put(&mut expected, code, body);
+        }
+        expected.extend_from_slice(&plain[2..]);
+        assert_eq!(annotated.unwrap(), expected);
     }
 }

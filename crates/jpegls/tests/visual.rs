@@ -1,3 +1,4 @@
+mod annex_i;
 use jpegls::{decode_image, encode_image, EncodeOptions};
 
 #[test]
@@ -18,6 +19,7 @@ fn itu_visual_quantization() {
     opts.visual_threshold = Some(7);
     let mut out = vec![];
     encode_image(&samples, 256, 256, 1, &opts, &mut out).unwrap();
+    annex_i::check_incremental(&samples, &opts, &out);
     assert!(
         out == data,
         "first difference {:?}",
@@ -140,6 +142,7 @@ fn visual_scan_annex_i_reset() {
     }
     let mut encoded = Vec::new();
     encode_image(&samples, 256, 256, 3, &opts, &mut encoded).unwrap();
+    annex_i::check_incremental(&samples, &opts, &encoded);
     let mut rest = &encoded[..];
     for payload in payloads {
         let start = rest.windows(2).position(|s| s == [255, 218]).unwrap() + 10;

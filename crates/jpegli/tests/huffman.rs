@@ -145,7 +145,29 @@ fn abbreviated_scans_use_external_then_inline_tables() {
         let mut decoder = HuffmanTables::default();
         decoder.install(&tables).unwrap();
         let initial = decoder.clone();
+        let marked = jpegli::write_marker(&image, 0xfe, b"preserve").unwrap();
+        let joined = decoder.join_image(&marked, 64, 64).unwrap();
+        assert_eq!(decoder, initial);
+        assert!(HuffmanTables::default()
+            .join_image(&marked, 64, 64)
+            .is_err());
+        assert!(decoder
+            .join_image(&marked[..marked.len() - 2], 64, 64)
+            .is_err());
+        assert!(decoder.join_image(&marked, 64, 65).is_err());
+        let offset = marked.windows(8).position(|w| w == b"preserve").unwrap() + 8;
+        assert!(joined.starts_with(&marked[..offset]));
+        assert!(joined.ends_with(&marked[offset..]));
+        assert_eq!(decoder.join_image(&joined, 64, 64).unwrap(), joined);
         let (decoded, history) = decoder.decode_image_with_history(&image, 64, 64).unwrap();
+        assert_eq!(decode_image(&joined, 64, 64).unwrap(), decoded);
+        let mut strict = initial.clone();
+        let (sv1, snapshots) = strict
+            .decode_image_sv1_with_history(&image, 64, 64)
+            .unwrap();
+        assert_eq!(sv1, decoded);
+        assert_eq!(snapshots, history);
+        assert_eq!(strict, decoder);
         assert_eq!(
             initial.clone().decode_image_sv1(&image, 64, 64).unwrap(),
             decoded
@@ -167,6 +189,11 @@ fn abbreviated_scans_use_external_then_inline_tables() {
             bad[sos + 7] = 2;
             let mut strict = initial.clone();
             let err = strict.decode_image_sv1(&bad, 64, 64).unwrap_err();
+            assert!(err.to_string().contains("scan 4"));
+            assert_eq!(strict, initial);
+            let err = strict
+                .decode_image_sv1_with_history(&bad, 64, 64)
+                .unwrap_err();
             assert!(err.to_string().contains("scan 4"));
             assert_eq!(strict, initial);
             assert!(strict.decode_image(&bad, 64, 64).is_ok());

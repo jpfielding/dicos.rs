@@ -10,14 +10,12 @@ mod refinement;
 
 // The 64-bit block decoder reads at most 57 MagSgn bits per sample.
 // A cleanup can consume missing_msbs + 2, including the sign bit.
-fn check_width(mb: u32) -> Result<(), CodecError> {
-    if mb > 56 {
-        return Err(CodecError::Unsupported(
-            "HT magnitude budget exceeds 56 bits after Maxshift".into(),
-        ));
-    }
-    Ok(())
-}
+// Strip unused leading zero planes only from the backend word layout.
+// Shifting the input and the cleanup binary point by the same amount
+// leaves every quantized magnitude unchanged. Packet tags keep the
+// original subband budget. On decode the reduced missing_msbs also
+// bounds U_q before the backend fetches any MagSgn bits for the quad.
+const MAX_MAGNITUDE_BITS: u32 = 56;
 
 fn invalid() -> CodecError {
     CodecError::InvalidData("invalid HT code-block".into())
@@ -28,14 +26,55 @@ pub(crate) fn encode(
     w: usize,
     h: usize,
     mb: u32,
-    previews: &[u8],
+    options: &crate::Jpeg2kOptions,
     vertical_causal: bool,
 ) -> Result<Option<CodedBlock>, CodecError> {
-    if coeffs.iter().all(|&v| v == 0) {
+    let attempt = |refine| encode_set(coeffs, w, h, mb, options, vertical_causal, refine);
+    match attempt(options.ht_single_layer_refinement) {
+        // Move the low bit into a separate refinement segment when the
+        // cleanup scratch buffer fills. Keep split preview schedules intact.
+        Err(CodecError::HtBlockCapacity(_))
+            if !options.ht_single_layer_refinement
+                && (options.preview_layers.is_empty() || options.whole_blocks()) =>
+        {
+            attempt(true)
+        }
+        result => result,
+    }
+}
+
+fn encode_set(
+    coeffs: &[i128],
+    w: usize,
+    h: usize,
+    mb: u32,
+    options: &crate::Jpeg2kOptions,
+    vertical_causal: bool,
+    single_layer_refinement: bool,
+) -> Result<Option<CodedBlock>, CodecError> {
+    let peak = coeffs.iter().map(|v| v.unsigned_abs()).max().unwrap_or(0);
+    if peak == 0 {
         return Ok(None);
     }
-    check_width(mb)?;
-    if mb < 2 {
+    if peak >> MAX_MAGNITUDE_BITS != 0 {
+        return Err(CodecError::Unsupported(
+            "HT coefficient exceeds 56 bits after Maxshift".into(),
+        ));
+    }
+    // Schedule by the actual coefficient peak. A single HT cleanup can
+    // represent many magnitude planes regardless of its pass count.
+    let whole_layer = options.whole_blocks().then(|| {
+        options
+            .preview_layers
+            .partition_point(|&skip| peak >> skip == 0)
+    });
+    let previews = if whole_layer.is_some() {
+        &[][..]
+    } else {
+        &options.preview_layers
+    };
+    let mb = mb.min(MAX_MAGNITUDE_BITS);
+    if mb == 0 {
         return Err(invalid());
     }
     // gather has checked magnitudes against Mb. Bit 63 holds the sign.
@@ -45,21 +84,28 @@ pub(crate) fn encode(
         .collect();
     let mut data = Vec::new();
     // Empty intervening sets advance S_blk without adding body bytes.
-    let peak = coeffs.iter().map(|v| v.unsigned_abs()).max().unwrap();
+
+    // For a single packet, omit the coarse cleanup entirely when isolated
+    // low bits would require a second cleanup. Some readers support one set only.
+    let mut refinement = if peak >= 2 && (single_layer_refinement || previews.last() == Some(&1)) {
+        refinement::encode(coeffs, w, h, vertical_causal)
+    } else {
+        None
+    };
     let top = previews
         .iter()
         .copied()
         .map(u32::from)
         .find(|&skip| peak >> skip != 0)
-        .unwrap_or(0);
+        .unwrap_or(u32::from(single_layer_refinement && refinement.is_some()));
     let mut segments = Vec::new();
     let mut plane_ends = Vec::new();
     let mut num_passes = 3 * top + 1;
     for skip in (0..=top).rev() {
         // When the last preview omitted just the low bit, finish its HT
         // set with SigProp and MagRef instead of repeating the cleanup.
-        if skip == 0 && top > 0 && previews.last() == Some(&1) {
-            if let Some(bytes) = refinement::encode(coeffs, w, h, vertical_causal) {
+        if skip == 0 && top > 0 {
+            if let Some(bytes) = refinement.take() {
                 segments.push((2, bytes.len()));
                 data.extend(bytes);
                 num_passes -= 1;
@@ -70,7 +116,7 @@ pub(crate) fn encode(
             segments.push((2, 0));
         }
         let before = data.len();
-        if skip == 0 || previews.contains(&(skip as u8)) {
+        if skip == top || skip == 0 || previews.contains(&(skip as u8)) {
             encode_codeblock64(
                 &words,
                 mb - 1 - skip,
@@ -82,9 +128,7 @@ pub(crate) fn encode(
             )
             .map_err(|e| match e.code() {
                 // Fixed MEL, VLC and MagSgn buffer capacities.
-                0x00020001..=0x00020006 => {
-                    CodecError::Unsupported(format!("HT block capacity: {e}"))
-                }
+                0x00020001..=0x00020006 => CodecError::HtBlockCapacity(e.to_string()),
                 _ => CodecError::InvalidData(format!("HT block encoding: {e}")),
             })?;
         }
@@ -92,6 +136,7 @@ pub(crate) fn encode(
         plane_ends.push(data.len());
     }
     Ok(Some(CodedBlock {
+        whole_layer,
         mixed_ht: false,
         data,
         segments,
@@ -106,26 +151,24 @@ pub(crate) fn encode(
 pub(crate) fn choose_mixed(
     ht: Result<Option<CodedBlock>, CodecError>,
     mq: impl FnOnce() -> CodedBlock,
-    previews: &[u8],
+    mq_limit: u8,
 ) -> Result<Option<CodedBlock>, CodecError> {
+    let mq_limit = u32::from(mq_limit);
     let mut ht = match ht {
         Ok(None) => return Ok(None),
         Ok(Some(block)) => block,
         // The HT backend has fixed precision and scratch buffer limits.
-        Err(CodecError::Unsupported(_)) => return Ok(Some(mq())),
+        Err(e @ (CodecError::Unsupported(_) | CodecError::HtBlockCapacity(_))) => {
+            let mq = mq();
+            if mq.num_bitplanes > mq_limit {
+                return Err(e);
+            }
+            return Ok(Some(mq));
+        }
         Err(e) => return Err(e),
     };
     let mq = mq();
-    // T.800 B.10.6 allows at most 164 passes per packet. A high
-    // Maxshift can put more than that in the first populated MQ layer.
-    let first_skip = previews
-        .iter()
-        .copied()
-        .map(u32::from)
-        .find(|&skip| skip < mq.num_bitplanes)
-        .unwrap_or(0);
-    let first_passes = 3 * (mq.num_bitplanes - first_skip) - 2;
-    if !mq.data.is_empty() && mq.data.len() < ht.data.len() && first_passes <= 164 {
+    if !mq.data.is_empty() && mq.data.len() < ht.data.len() && mq.num_bitplanes <= mq_limit {
         return Ok(Some(mq));
     }
     ht.mixed_ht = true;
@@ -140,7 +183,7 @@ pub(crate) fn decode<T: Default + Copy>(
     magnitude_bits: u32,
     reconstruct: impl Fn(i64, bool) -> T,
 ) -> Result<Vec<T>, CodecError> {
-    check_width(mb)?;
+    let mb = mb.min(MAX_MAGNITUDE_BITS);
     if mb == 0 || !(1..=mb).contains(&block.planes) || block.roi > 37 {
         return Err(invalid());
     }
@@ -193,6 +236,10 @@ pub(crate) fn decode<T: Default + Copy>(
         w as u32,
         block.style.vertical_causal,
     ) {
+        if let Some(count) = block.concealed_blocks {
+            count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Ok(vec![T::default(); w * h]);
+        }
         return Err(invalid());
     }
     words
@@ -220,3 +267,16 @@ pub(crate) fn decode<T: Default + Copy>(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[test]
+fn normalized_cleanup_matches_full_width_backend() {
+    let coeffs = [1i128 << 55, -(1 << 54), 17, -1];
+    let words = coeffs.map(|v| ((v < 0) as u64) << 63 | (v.unsigned_abs() as u64) << 2);
+    let mut original = Vec::new();
+    encode_codeblock64(&words, 60, 1, 2, 2, 2, &mut original).unwrap();
+    let normalized = encode(&coeffs, 2, 2, 61, &Default::default(), false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(normalized.data, original);
+}

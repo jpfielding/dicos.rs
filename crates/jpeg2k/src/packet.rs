@@ -310,6 +310,13 @@ impl Layer<'_> {
     }
 
     fn prefix(&self, block: &CodedBlock, layer: usize) -> (u32, usize) {
+        if let Some(first) = block.whole_layer {
+            return if layer < first {
+                (0, 0)
+            } else {
+                (block.num_passes, block.data.len())
+            };
+        }
         let Some(&skip) = self.previews.get(layer) else {
             return (block.num_passes, block.data.len());
         };
@@ -324,6 +331,9 @@ impl Layer<'_> {
 /// Write one packet (one layer of a precinct) for the given
 /// `bands`, appending header then bodies to `out`.
 ///
+/// With packed headers, the caller receives the header separately and adds
+/// EPH after assigning the packet to a tile-part.
+///
 /// `states[i]`, `blocks[i]` and `mb_per_band[i]` all correspond to `bands[i]`;
 /// `blocks[i]` holds one `Option<CodedBlock>` per code-block in raster order
 /// (`None`/empty ⇒ not included). Bodies are appended in the same band-then-
@@ -334,7 +344,7 @@ pub fn write_packet(
     blocks: &[&[Option<CodedBlock>]],
     mb_per_band: &[u32],
     layer: Layer<'_>,
-    packed: Option<&mut crate::packed::Writer>,
+    packed: Option<&mut Vec<u8>>,
     out: &mut Vec<u8>,
 ) -> Result<(), CodecError> {
     debug_assert_eq!(states.len(), bands.len());
@@ -345,23 +355,15 @@ pub fn write_packet(
         .iter()
         .flat_map(|band_blocks| band_blocks.iter())
         .flatten()
-        .any(|b| {
-            b.num_bitplanes > u32::from(layer.previews.get(layer.index).copied().unwrap_or(0))
+        .any(|b| match b.whole_layer {
+            Some(first) => first == layer.index,
+            None => {
+                b.num_bitplanes > u32::from(layer.previews.get(layer.index).copied().unwrap_or(0))
+            }
         });
 
     let mut bw = PacketBitWriter::new();
 
-    let emit_header = |bytes: &[u8]| -> Result<(), CodecError> {
-        if let Some(writer) = packed {
-            writer.push(bytes, layer.eph)
-        } else {
-            out.extend_from_slice(bytes);
-            if layer.eph {
-                out.extend_from_slice(&[0xff, 0x92]);
-            }
-            Ok(())
-        }
-    };
     let mut bodies = Vec::new();
 
     // Non-empty packet indicator.
@@ -383,14 +385,13 @@ pub fn write_packet(
             for cy in 0..gh {
                 for cx in 0..gw {
                     let k = (cy * gw + cx) as usize;
-                    let nb = match &band_blocks[k] {
-                        Some(c) => c.num_bitplanes,
-                        None => 0,
-                    };
-                    let first = if nb == 0 {
-                        layer.previews.len() + 1
-                    } else {
-                        layer.first(nb)
+                    let (nb, first) = match &band_blocks[k] {
+                        Some(b) if b.num_bitplanes != 0 => (
+                            b.num_bitplanes,
+                            b.whole_layer
+                                .unwrap_or_else(|| layer.first(b.num_bitplanes)),
+                        ),
+                        _ => (0, layer.previews.len() + 1),
                     };
                     st.incl.set(cx, cy, first as u32);
                     // Every block has a zero-bit-plane count; unincluded blocks are
@@ -490,10 +491,23 @@ pub fn write_packet(
         }
     }
 
-    if !any_included {
-        return emit_header(&[0]);
+    if let Some(buffer) = packed {
+        if any_included {
+            *buffer = bw.finish();
+        } else {
+            buffer.clear();
+            buffer.push(0);
+        }
+    } else {
+        if any_included {
+            out.extend_from_slice(&bw.finish());
+        } else {
+            out.push(0);
+        }
+        if layer.eph {
+            out.extend_from_slice(&[0xff, 0x92]);
+        }
     }
-    emit_header(&bw.finish())?;
     for body in bodies {
         out.extend_from_slice(body);
     }
@@ -791,12 +805,55 @@ mod tests {
     /// Deterministic synthetic coded block.
     fn synth(num_bitplanes: u32, num_passes: u32, len: usize, fill: u8) -> CodedBlock {
         CodedBlock {
+            whole_layer: None,
             mixed_ht: false,
             data: vec![fill; len],
             plane_ends: Vec::new(),
             segments: vec![(num_passes, len)],
             num_passes,
             num_bitplanes,
+        }
+    }
+
+    #[test]
+    fn whole_blocks_skip_empty_layers_and_never_repeat() {
+        let bands = [ll_band(32, 16, 0, 4, 4)];
+        let blocks = [1, 3].map(|i| {
+            let mut block = synth(1, 1, 5, i as u8);
+            block.whole_layer = Some(i);
+            Some(block)
+        });
+        let mut encoder = [PrecinctState::new(2, 1)];
+        let mut decoder = [PrecinctState::new(2, 1)];
+        encoder[0].coding = BlockCoding::Ht;
+        decoder[0].coding = BlockCoding::Ht;
+        for index in 0..=4 {
+            let mut packet = Vec::new();
+            let layer = Layer {
+                index,
+                previews: &[4, 3, 2, 1],
+                eph: false,
+            };
+            write_packet(
+                &mut encoder,
+                &bands,
+                &[&blocks],
+                &[8],
+                layer,
+                None,
+                &mut packet,
+            )
+            .unwrap();
+            let (decoded, used) =
+                read_packet(index as u32, &mut decoder, &bands, &[8], &packet).unwrap();
+            if index % 2 == 0 {
+                assert_eq!(packet, [0]);
+            } else {
+                assert_eq!(&packet[used..], &[index as u8; 5]);
+            }
+            for (k, block) in decoded[0].iter().enumerate() {
+                assert_eq!(block.is_some(), index == 2 * k + 1);
+            }
         }
     }
 

@@ -610,13 +610,39 @@ fn rejects_invalid_fractional_arrays() {
         },
         IrreversibleMatrix {
             frames: 2,
-            analysis: vec![1.; 514],
-            synthesis: vec![1.; 514],
+            analysis: vec![1.; 2 * 16385],
+            synthesis: vec![1.; 2 * 16385],
         },
     ] {
         opts.part2_transform = transform;
         assert!(ds.set_jpeg2k_mc_gray_frames(&frames, &opts).is_err());
         assert!(ds.pixel_data().is_none());
+    }
+
+    // A rectangular array may cross the one-byte index boundary in
+    // coded space alone. Put the second sample in coded component 256.
+    opts.signed = true;
+    opts.num_decomp_levels = 0;
+    opts.quantization = Jpeg2kQuantization::ScalarDerived(Jpeg2kQuantizationStep {
+        exponent: 17,
+        mantissa: 0,
+    });
+    let frames = [37u16, 91].map(|v| GrayImage::new(1, 1, v));
+    let mut analysis = vec![0.; 514];
+    let mut synthesis = analysis.clone();
+    analysis[0] = 1.;
+    analysis[513] = 1.;
+    synthesis[0] = 1.;
+    synthesis[513] = 1.;
+    opts.part2_transform = IrreversibleMatrix {
+        frames: 2,
+        analysis,
+        synthesis,
+    };
+    ds.set_jpeg2k_mc_gray_frames(&frames, &opts).unwrap();
+    let parsed = fragmented(&ds, 4096);
+    for (i, frame) in frames.iter().enumerate() {
+        assert_eq!(parsed.gray_frame(i).unwrap().data(), frame.data());
     }
 }
 
@@ -1372,5 +1398,26 @@ fn scalar_quantization_above_32_bits() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn fixed_dependency_crosses_one_byte_component_boundary() {
+    use dicos::{GrayImage, Jpeg2kComponentTransform, Jpeg2kOptions};
+    let frames: Vec<_> = (0..257u16).map(|v| GrayImage::new(1, 1, v)).collect();
+    let mut weights = Vec::new();
+    for n in 1..frames.len() {
+        weights.extend(vec![0; n]);
+        weights.push(1);
+    }
+    let mut opts = Jpeg2kOptions::default();
+    opts.precision = 10;
+    opts.num_decomp_levels = 0;
+    opts.part2_transform = Jpeg2kComponentTransform::ReversibleDependency(weights);
+    let mut ds = Dataset::new();
+    ds.set_jpeg2k_mc_gray_frames(&frames, &opts).unwrap();
+    let parsed = fragmented(&ds, 4096);
+    for i in [0, 255, 256] {
+        assert_eq!(parsed.gray_frame(i).unwrap().data(), frames[i].data());
     }
 }

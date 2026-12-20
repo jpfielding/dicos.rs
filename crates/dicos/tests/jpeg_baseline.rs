@@ -95,13 +95,20 @@ fn restart_markers_and_optimized_tables() {
         for layout in 0..4 {
             let mut expected = None;
             let mut standard_size = 0;
-            for (restart, optimize) in [(0, false), (1, true), (3, false), (0, true)] {
+            for (restart, optimize, rows) in [
+                (0, false, 0),
+                (1, true, 0),
+                (3, false, 0),
+                (0, true, 0),
+                (if layout < 2 { 5 } else { 3 }, true, 1),
+            ] {
                 let mut ds = Dataset::new();
                 ds.set_dicos_identity(DicosStorage::Ct, "2.25.12", "2.25.13")
                     .unwrap();
                 let mut opts = JpegBaselineOptions::new(quality);
                 opts.optimize_huffman = optimize;
-                opts.restart_interval = restart;
+                opts.restart_interval = if rows == 0 { restart } else { 0 };
+                opts.restart_rows = rows;
                 match layout {
                     0 => ds.set_jpeg_baseline_frames_with_options(&gray, &opts),
                     1 => ds.set_jpeg_baseline_rgb_frames_with_options(
@@ -217,6 +224,9 @@ fn encoder_sampling_factors() {
         (S420, 0x22),
         (S440, 0x12),
         (S411, 0x41),
+        (S441, 0x14),
+        (S410, 0x42),
+        (S24, 0x24),
     ] {
         let mut opts = JpegBaselineOptions::new(90);
         opts.sampling = sampling;
@@ -274,4 +284,113 @@ fn quality_changes_quantization_and_reconstruction() {
     let low = measure(10);
     let high = measure(95);
     assert!(low.0 > high.0 && low.1 > high.1);
+}
+
+#[test]
+fn explicit_quantizers_are_verbatim_in_zigzag_order() {
+    use dicos::JpegBaselineOptions;
+    let luma = std::array::from_fn(|i| i as u8 + 1);
+    let chroma = [255; 64];
+    let gray = [GrayImage::new(9, 7, 42)];
+    let color = [RgbImage::new(9, 7, [42, 119, 233])];
+    for layout in 0..4 {
+        let encode = |quality| {
+            let mut opts = JpegBaselineOptions::new(quality);
+            opts.quant_tables = Some([luma, chroma]);
+            let mut ds = Dataset::new();
+            match layout {
+                0 => ds.set_jpeg_baseline_frames_with_options(&gray, &opts),
+                1 => ds.set_jpeg_baseline_rgb_frames_with_options(
+                    &color,
+                    JpegBaselineColor::Rgb,
+                    &opts,
+                ),
+                2 => ds.set_jpeg_baseline_rgb_frames_with_options(
+                    &color,
+                    JpegBaselineColor::YbrFull422,
+                    &opts,
+                ),
+                _ => ds.set_jpeg_baseline_ybr_frames_with_options(&color, &opts),
+            }
+            .unwrap();
+            assert_baseline(&ds, quality);
+            if layout == 0 {
+                assert_eq!(ds.gray_frame(0).unwrap().num_pixels(), 63);
+            } else {
+                assert_eq!(ds.rgb_frame(0).unwrap().num_pixels(), 63);
+            }
+            ds.pixel_data()
+                .unwrap()
+                .encapsulated_frame(0)
+                .unwrap()
+                .to_vec()
+        };
+        let data = encode(1);
+        assert_eq!(data, encode(100));
+        let dqt = data.windows(2).position(|p| p == [255, 219]).unwrap();
+        assert_eq!(&data[dqt + 4..dqt + 11], &[0, 1, 2, 9, 17, 10, 3]);
+        assert_eq!(
+            data.windows(65).any(|p| p[0] == 1 && p[1..] == chroma),
+            layout >= 2
+        );
+    }
+}
+
+#[test]
+fn invalid_explicit_quantizers_and_quality_are_rejected() {
+    let gray = [GrayImage::new(8, 8, 42)];
+    for (quality, invalid_slot) in [(90, Some(0usize)), (90, Some(1)), (0, None), (101, None)] {
+        let mut opts = dicos::JpegBaselineOptions::new(quality);
+        let mut tables = [[1; 64]; 2];
+        if let Some(slot) = invalid_slot {
+            tables[slot][63] = 0;
+        }
+        opts.quant_tables = Some(tables);
+        let mut ds = Dataset::new();
+        assert!(ds
+            .set_jpeg_baseline_frames_with_options(&gray, &opts)
+            .is_err());
+        assert!(ds.pixel_data().is_none());
+    }
+}
+
+#[test]
+fn metadata_is_written_to_every_baseline_frame() {
+    let opts = dicos::JpegBaselineOptions::default();
+    let mut metadata = dicos::jpeg_markers::Metadata::new();
+    metadata.add_marker(0xfe, b"frame comment").unwrap();
+    let profile = vec![42; 70000];
+    metadata.add_icc_profile(&profile).unwrap();
+    let mut ds = Dataset::new();
+    let check = |ds: &Dataset| {
+        for i in 0..2 {
+            assert_eq!(
+                ds.jpeg_icc_profile(i).unwrap().as_deref(),
+                Some(profile.as_slice())
+            );
+            let data = ds.pixel_data().unwrap().encapsulated_frame(i).unwrap();
+            let mut comments = vec![];
+            dicos::jpeg_markers::visit_markers(data, |code, body| {
+                if code == 0xfe {
+                    comments.push(body);
+                }
+            })
+            .unwrap();
+            assert_eq!(comments, [b"frame comment"]);
+        }
+    };
+    let gray = [GrayImage::new(8, 8, 22), GrayImage::new(8, 8, 77)];
+    ds.set_jpeg_baseline_frames_with_metadata(&gray, &opts, &metadata)
+        .unwrap();
+    check(&ds);
+    let rgb = [
+        RgbImage::new(8, 8, [22, 33, 44]),
+        RgbImage::new(8, 8, [77, 88, 99]),
+    ];
+    ds.set_jpeg_baseline_rgb_frames_with_metadata(&rgb, JpegBaselineColor::Rgb, &opts, &metadata)
+        .unwrap();
+    check(&ds);
+    ds.set_jpeg_baseline_ybr_frames_with_metadata(&rgb, &opts, &metadata)
+        .unwrap();
+    check(&ds);
 }

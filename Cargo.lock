@@ -172,6 +172,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "array-init"
+version = "2.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3d62b7694a562cdf5a74227903507c56ab2cc8bdd1f781ed5cb4cf9c9f810bfc"
+
+[[package]]
 name = "arrayref"
 version = "0.3.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -447,6 +453,17 @@ dependencies = [
  "futures-io",
  "futures-lite",
  "piper",
+]
+
+[[package]]
+name = "brotli"
+version = "8.0.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5cc91aac060a7a1e25823bdccbfb6af1875b88f17c6daac97894eed8207166b3"
+dependencies = [
+ "alloc-no-stdlib",
+ "alloc-stdlib",
+ "brotli-decompressor",
 ]
 
 [[package]]
@@ -792,8 +809,9 @@ checksum = "f27ae1dd37df86211c42e150270f82743308803d90a6f6e6651cd730d5e1732f"
 
 [[package]]
 name = "dicos"
-version = "3.1.0"
+version = "4.0.0"
 dependencies = [
+ "brotli",
  "bytemuck",
  "byteorder",
  "clap",
@@ -803,6 +821,14 @@ dependencies = [
  "half",
  "htj2k",
  "jixel",
+ "jxl",
+ "jxl-bitstream",
+ "jxl-coding",
+ "jxl-color",
+ "jxl-frame",
+ "jxl-modular",
+ "jxl-oxide-common",
+ "jxl-vardct",
  "log",
  "malmal-jxl-oxide",
  "oxiarc-jpeg",
@@ -1694,6 +1720,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "jxl"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b8379fc83d79477900c9aed78cb8370a556d834081bebcb771c6010381c4e230"
+dependencies = [
+ "array-init",
+ "byteorder",
+ "jxl_macros",
+ "jxl_simd",
+ "jxl_transforms",
+ "num-derive",
+ "num-traits",
+ "thiserror 2.0.18",
+]
+
+[[package]]
 name = "jxl-bitstream"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1810,6 +1852,32 @@ dependencies = [
  "jxl-oxide-common",
  "jxl-threadpool",
  "tracing",
+]
+
+[[package]]
+name = "jxl_macros"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eeb27c06a9957bd9c8e65d0aeea0db6a555a9e1c85597e284f8304015c410c87"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn",
+]
+
+[[package]]
+name = "jxl_simd"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a645451b4d34b4017caf24110a14eb737e275b5d3d121bc754e67727ee65af0e"
+
+[[package]]
+name = "jxl_transforms"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "21c4b7f8957f5ba578b2e28cd5ebbc97dad58a3ad5ff26765da61e8dab8f1cad"
+dependencies = [
+ "jxl_simd",
 ]
 
 [[package]]
@@ -2100,6 +2168,17 @@ name = "nohash-hasher"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2bf50223579dc7cdcfb3bfcacf7069ff68243f8c363f62ffa99cf000a6b9c451"
+
+[[package]]
+name = "num-derive"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ed3955f1a9c7c0c15e092f9c887db08b1fc683305fdf6eb6684f22555355e202"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn",
+]
 
 [[package]]
 name = "num-traits"
@@ -2699,18 +2778,19 @@ dependencies = [
 
 [[package]]
 name = "pure_jpeg2k"
-version = "3.1.0"
+version = "4.0.0"
 dependencies = [
  "half",
  "htj2k",
  "proptest",
  "rusty_icc",
  "thiserror 2.0.18",
+ "tiff",
 ]
 
 [[package]]
 name = "pure_jpegli"
-version = "3.1.0"
+version = "4.0.0"
 dependencies = [
  "proptest",
  "thiserror 2.0.18",
@@ -2718,7 +2798,7 @@ dependencies = [
 
 [[package]]
 name = "pure_jpegls"
-version = "3.1.0"
+version = "4.0.0"
 dependencies = [
  "proptest",
  "thiserror 2.0.18",
@@ -2726,7 +2806,7 @@ dependencies = [
 
 [[package]]
 name = "pure_jpegrle"
-version = "3.1.0"
+version = "4.0.0"
 dependencies = [
  "proptest",
  "thiserror 2.0.18",
@@ -2938,7 +3018,7 @@ dependencies = [
 
 [[package]]
 name = "roxel"
-version = "3.1.0"
+version = "4.0.0"
 dependencies = [
  "bytemuck",
  "console_error_panic_hook",

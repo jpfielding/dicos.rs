@@ -62,9 +62,18 @@ impl MappingTable {
         Ok(())
     }
 
-    pub(crate) fn write(&self, w: &mut dyn Write) -> Result<(), CodecError> {
+    fn segment_capacity(&self) -> usize {
         let width = usize::from(self.width);
-        let limit = MAX_PAYLOAD / width * width;
+        MAX_PAYLOAD / width * width
+    }
+
+    pub(crate) fn encoded_len(&self) -> usize {
+        // Each segment carries a marker, length, type, table ID and entry width.
+        self.bytes.len() + 7 * self.bytes.len().div_ceil(self.segment_capacity())
+    }
+
+    pub(crate) fn write(&self, w: &mut dyn Write) -> Result<(), CodecError> {
+        let limit = self.segment_capacity();
         for (n, chunk) in self.bytes.chunks(limit).enumerate() {
             w.write_all(&[0xff, 0xf8])?;
             w.write_all(&((chunk.len() + 5) as u16).to_be_bytes())?;
@@ -134,11 +143,29 @@ pub(crate) fn unique<'a>(
 
 /// Write a standalone abbreviated table stream (T.87 C.4).
 pub fn encode_mapping_tables(tables: &[MappingTable], w: &mut dyn Write) -> Result<(), CodecError> {
+    encode_mapping_tables_with_metadata(tables, &[], w)
+}
+
+/// Write APP and COM segments after SOI in a standalone table stream.
+/// Validate all segments and table definitions before writing any bytes.
+pub fn encode_mapping_tables_with_metadata(
+    tables: &[MappingTable],
+    segments: &[crate::MetadataSegment<'_>],
+    w: &mut dyn Write,
+) -> Result<(), CodecError> {
+    for &segment in segments {
+        segment.encoder_parts()?;
+    }
     let tables = unique(tables.iter())?;
     if tables.is_empty() {
         return Err(CodecError::InvalidData("empty JPEG-LS table stream".into()));
     }
     w.write_all(&[0xff, 0xd8])?;
+    for &segment in segments {
+        let (header, bytes) = segment.encoder_parts()?;
+        w.write_all(&header)?;
+        w.write_all(bytes)?;
+    }
     for table in tables.values() {
         table.write(w)?;
     }

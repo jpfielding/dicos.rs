@@ -20,7 +20,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        rust: ["1.85.0", "1.88.0"]
+        rust: ["1.85.0", "1.88.0", "1.89.0"]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
@@ -33,8 +33,11 @@ jobs:
       - if: matrix.rust == '1.88.0'
         run: |
           cargo check --locked -p dicos --features jpeg-xl
+          cargo test --locked -p dicos --features jpeg-xl-compression --test jxl_boxes
           cargo check --locked -p dicos --features all-codecs
           cargo check --locked -p dicos --features cli
+      - if: matrix.rust == '1.89.0'
+        run: cargo check --locked -p dicos --features jpeg-xl-reference
 
   test:
     name: fmt / clippy / test
@@ -122,8 +125,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       # Provides opj_compress / opj_decompress for the jpeg2k round-trip.
-      - name: Install OpenJPEG and JPEG XL CLI tools
-        run: sudo apt-get update && sudo apt-get install -y libopenjp2-tools libjxl-tools
+      - name: Install OpenJPEG, DCMTK and JPEG XL CLI tools
+        run: sudo apt-get update && sudo apt-get install -y libopenjp2-tools libjxl-tools brotli dcmtk
+
+      - name: DCMTK dataset DEFLATE, RLE, JPEG and JPEG-LS
+        run: cargo test --locked -p dicos --features rle,jpegli,jpegls,color-jpeg,jpeg-extended --test dcmtk -- --ignored
 
       - name: Arithmetic and hierarchical JPEG against JPEG XT 1.70
         run: |
@@ -168,6 +174,21 @@ jobs:
             curl -fsSL --retry 3 "https://raw.githubusercontent.com/malaterre/GDCMData/9b38ac7a8baee4e943505ab3c56fb7d19d54754f/$file.dcm" -o "$RUNNER_TEMP/fixtures/gdcm/$file.dcm"
           done
           mkdir -p "$RUNNER_TEMP/fixtures/jxl"
+          export JXL_PREVIEW="$RUNNER_TEMP/fixtures/jxl/with_preview.jxl"
+          curl -fsSL --retry 3 https://raw.githubusercontent.com/libjxl/jxl-rs/9a08ca643fd2d01f803dd0be6a5bebc9cc11e597/jxl/resources/test/with_preview.jxl -o "$JXL_PREVIEW"
+          echo "2366ff19fda931a3b46558285630213175c4cce81d0588b02771f1b3d1c7f73d  $JXL_PREVIEW" | sha256sum -c -
+          cargo test --release -p dicos --features all-codecs,jpeg-xl-encode,jpeg-xl-reference --lib -- jxl::encode:: jxl::gain_ jxl::modular::
+          cargo test --release -p dicos --features all-codecs,jpeg-xl-encode,jpeg-xl-reference,jpeg-xl-compression --test jxl_planar_icc --test jxl_animation_icc --test jxl_modular_orientation --test jxl_modular_color --test jxl_modular_preview --test jxl_extended_float --test jxl_gray_float --test jxl_hlg_vardct --test jxl_gain_map --test jxl_gain_render --test jxl_gain_reference --test jxl_controls --test jxl_transform --test jxl_perceptual_icc --test jxl_encoder_patches --test jxl_encoder_splines --test jxl_encoder_upsampling --test jxl_hdr --test jxl_grain --test jxl_encoder_tools --test jxl_perceptual_metadata --test jxl_brotli_effort --test jxl_alpha_output --test jxl_lf_modular --test jxl_resampled --test jxl_resampled_extras --test jxl_resampled_animation --test jxl_nearest_animation --test jxl_nearest_layers --test jxl_half_output --test jxl_extra_integer --test jxl_resampled_layers --test jxl_depth_blend --test jxl_extra_over --test jxl_no_extras --test jxl_transcode --test jxl_parts --test jxl_parts_restore --test jxl_progressive --test jxl_progressive_output --test jxl_progressive_preview --test jxl_reset --test jxl_seek --test jxl_seek_oversized --test jxl_seek_spot_oversized --test jxl_incremental_oversized --test jxl_seek_channels --test jxl_seek_alpha --test jxl_profiles --test jxl_replay_output --test jxl_clamped_alpha --test jxl_noise --test jxl_patch --test jxl_reference_writer --test jxl_resampled_reference --test jxl_spline --test jxl_preview
+          while read -r file sha; do
+            dest="$RUNNER_TEMP/fixtures/jxl/${file##*/}.jxl"
+            curl -fsSL --retry 3 "https://raw.githubusercontent.com/libjxl/jxl-rs/9a08ca643fd2d01f803dd0be6a5bebc9cc11e597/jxl/resources/test/$file.jxl" -o "$dest"
+            echo "$sha  $dest" | sha256sum -c -
+          done <<'JXL_PROGRESSIVE'
+          multiple_lf_420 50a232faefaccccc5a0617a0a5d59a2c233652c66fe818cae12a2acb61b02881
+          progressive_ac c6368bdf1d8d5c4a81566a30cb5e8df7ba310462d694fb114f20a147c4d3b1ab
+          conformance_test_images/progressive bb4722ab780dce609a7b007fe7fe235962b351691f60ffb2cde7b4808c8601e1
+          grayscale_patches_modular fef4f3870d7f3c77104d81ad4b03e5970cae165650bd9ffa63fd1d8ed0a5c3f0
+          JXL_PROGRESSIVE
           for file in grayscale grayscale_jpeg delta_palette bicycles bike animation_spline alpha_triangles spot cmyk_layers; do
             curl -fsSL --retry 3 "https://raw.githubusercontent.com/libjxl/conformance/b1d0f990b03e57bf6d137c365cd5dc8b470b9191/testcases/$file/input.jxl" -o "$RUNNER_TEMP/fixtures/jxl/$file.jxl"
           done
@@ -175,6 +196,7 @@ jobs:
             curl -fsSL --retry 3 "https://storage.googleapis.com/jxl-conformance/objects/$sha" -o "$RUNNER_TEMP/fixtures/jxl/$file.npy"
             echo "$sha  $RUNNER_TEMP/fixtures/jxl/$file.npy" | sha256sum -c -
           done <<'JXL_REFERENCES'
+          progressive 5a9d25412e2393ee11632942b4b683cda3f838dd72ab2550cfffc8f34d69c852
           alpha_triangles 1d8471e3b7f0768f408b5e5bf5fee0de49ad6886d846712b1aaa702379722e2b
           animation_spline a571c5cbba58affeeb43c44c13f81e2b1962727eb9d4e017e4f25d95c7388f10
           spot 82de72e756db992792b8e3eb5eac5194ef83e9ab4dc03e846492fbedde7b58da
@@ -214,19 +236,36 @@ jobs:
             banny.ppm banny-hp1.jls banny-hp2.jls banny-hp3.jls; do
             curl -fsSL --retry 3 "https://raw.githubusercontent.com/team-charls/charls/71019a64997c74654b2f5f6100a5ebb4ae270c69/test/data/$file" -o "$RUNNER_TEMP/fixtures/charls/${file##*/}"
           done
-          PYDICOM_FIXTURES="$RUNNER_TEMP/fixtures" \
-            cargo test --release -p dicos --features all-codecs,jpeg-xl-encode --test pydicom --test jxl --test jxl_encode -- --ignored
+          export PYDICOM_FIXTURES="$RUNNER_TEMP/fixtures"
+          cargo test --release -p dicos --features all-codecs,jpeg-xl-encode,jpeg-xl-reference --lib public_curves_in_modular_layers -- --ignored
+          cargo test --release -p dicos --features all-codecs,jpeg-xl-encode,jpeg-xl-reference --test pydicom --test jxl --test jxl_encode --test jxl_reference --test jxl_cmyk_mul --test jxl_planar_icc --test jxl_target_icc --test jxl_animation_icc --test jxl_preview --test jxl_info --test jxl_region --test jxl_extra_region --test jxl_progressive_public --test jxl_transcode_public -- --ignored
+
+      - name: JPEG 2000 quantization and native color against OpenJPH 0.33.0
+        run: |
+          dir="$RUNNER_TEMP/openjph"
+          mkdir -p "$dir"
+          curl -fsSL --retry 3 https://codeload.github.com/aous72/OpenJPH/tar.gz/refs/tags/0.33.0 -o "$dir/src.tar.gz"
+          echo "3437f296ff8531b35558650b0ed7fde45cad39394329eef4064a3d4900cf101f  $dir/src.tar.gz" | sha256sum -c -
+          tar xzf "$dir/src.tar.gz" -C "$dir" --strip-components=1
+          cmake -S "$dir" -B "$dir/build" -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DOJPH_ENABLE_TIFF_SUPPORT=OFF -DOJPH_DISABLE_SIMD=ON -DCMAKE_RUNTIME_OUTPUT_DIRECTORY="$dir/bin"
+          cmake --build "$dir/build" --parallel 3 --target ojph_compress ojph_expand
+          export PATH="$dir/bin:$PATH"
+          DICOS_OPENJPH_INTEROP=1 DICOS_INTEROP=1 cargo test --locked -p pure_jpeg2k --features htj2k --test ht_profile --test ht_profile_interop --test quality_ycbcr --test ht_conceal --test ht_packet_recovery --test skip_resolution_openjph --test quantization_openjph --test nlt --test atk
 
       - name: HTJ2K progressive encoder interoperability
         run: |
           DICOS_INTEROP=1 cargo test --locked -p dicos --features htj2k,jpeg2k --test htj2k
-          DICOS_INTEROP=1 cargo test --locked -p pure_jpeg2k --features htj2k --test htwide
+          DICOS_INTEROP=1 cargo test --locked -p pure_jpeg2k --features htj2k --test component_styles --test htwide --test rate_component_interop --test quantization --test quantization_compat --test comments --test ht_refinement --test ht_whole_openjpeg --test ht_resolution_openjpeg --test resolution_openjpeg --test ht_one_plane --test jpx_openjpeg
+          DICOS_INTEROP=1 cargo test --locked -p pure_jpeg2k --features htj2k --test profile_openjpeg --test ht_sequence -- --include-ignored
+
+      - name: jpeg2k wide precision, HT and JPX composition against jpeg2000-decoder
+        run: cargo test --locked --manifest-path crates/jpeg2k/tests/interop_wide/Cargo.toml
 
       # jpeg2k: both directions. With libopenjp2-tools present, DICOS_INTEROP=1
       # runs decode_openjpeg_fixtures (checked-in .j2k) AND the encode round-trip
       # through opj_decompress.
       - name: jpeg2k interop (decode + encode via opj_decompress)
-        run: DICOS_INTEROP=1 cargo test -p pure_jpeg2k --test interop --test wide -- --nocapture
+        run: DICOS_INTEROP=1 cargo test -p pure_jpeg2k --test interop --test openjpeg_color --test jp2_metadata_interop --test lab_interop --test wide --test precision_tiles --test selected_interop --test partial_interop --test partial_tile_interop --test parallel_interop --test tile_interop --test header_interop --test plm --test plt_interop --test plt_recovery_interop --test tile_parts_interop --test tile_poc --test guard_bits_interop --test precision_interop --test psnr_interop --test ratio_interop --test rate_planar --test upsample_interop --test profile --test imf_limits --test imf_planar --test tile_part_index --test jpip_index --test jpip_read_interop --test packed_index -- --nocapture
 
       - name: JPEG Baseline, Extended and Lossless against libjpeg-turbo
         run: |
@@ -236,18 +275,28 @@ jobs:
           echo "6f5819c51649bce2571a23b1b0cd41eae2f57fc3f8908c7ec9e7047efb65ca13  $jpeg/source.tgz" | sha256sum -c -
           tar -xzf "$jpeg/source.tgz" --strip-components=1 -C "$jpeg"
           cmake -S "$jpeg" -B "$jpeg/build" -DENABLE_SHARED=OFF -DWITH_SIMD=OFF -DWITH_TESTS=OFF
-          cmake --build "$jpeg/build" --target cjpeg-static djpeg-static -j2
-          for tool in cjpeg djpeg; do
+          cmake --build "$jpeg/build" --target cjpeg-static djpeg-static jpegtran-static turbojpeg-static -j2
+          for tool in cjpeg djpeg jpegtran; do
             ln -s "$jpeg/build/$tool-static" "$jpeg/$tool"
             "$jpeg/$tool" -version
           done
           export PATH="$jpeg:$PATH" DICOS_INTEROP=1
-          cargo test --locked -p pure_jpegli --test interop
-          cargo test --locked -p dicos --features color-jpeg,jpeg-extended --test jpeg_baseline --test jpeg_extended
+          export CPLUS_INCLUDE_PATH="$jpeg/src:$jpeg/build" LIBRARY_PATH="$jpeg/build"
+          cargo test --locked -p pure_jpegli --test interop --test limits_interop
+          cargo test --locked -p dicos --features color-jpeg,jpeg-extended --test jpeg_baseline --test jpeg_batch --test jpeg_extended --test jpeg_dct_metadata_interop --test jpeg_abbreviated --test jpeg_marker_interop --test jpeg_marker_copy --test jpeg_scan_interop --test jpeg_scan_limit --test jpeg_progressive_preview --test jpeg_tiny_upsampling --test jpeg_resource_limits --test jpeg_dac_decode --test jpeg_huffman_encode --test jpeg_eob_interop --test jpeg_scale --test jpeg_integer_scaled --test jpeg_scaled_scans --test jpeg_idct --test jpeg_fdct --test jpeg_direct_integer --test jpeg_partial_tables --test jpeg_native_encode --test jpeg_native_scaled --test jpeg_precision --test jpeg_precision_regions --test jpeg_packed_region --test jpeg_skip --test jpeg_scaled_peer --test jpeg_palette_peer --test jpegtran_edges --test jpeg_quality --test jpeg_smoothing --test jpeg_qslots --test jpeg_sequential --test jpeg_region --test jpeg_region_scans --test jpeg_region_memory --test jpeg_rgb565 --test jpeg_packed_interop --test jpeg_native_interop --test jpeg_palette --test jpeg_palette_one --test jpeg_palette_map --test jpeg_coefficients --test jpeg_transform --test jpeg_canvas --test jpeg_edit --test jpeg_coefficient_modes
           cargo test --locked -p dicos --features color-jpeg --test color baseline_direct_rgb_preserves_independent_channels -- --exact
 
       - name: Verify frame compression against zlib
         run: cargo test --locked -p dicos --test deflate zlib_decodes_rust_frame -- --ignored --exact
+
+      - name: Check oversized JPEG XL references against djxl
+        run: DICOS_JXL_INTEROP=1 cargo test --locked -p dicos --features jpeg-xl-reference --test jxl_oversized_reference
+
+      - name: Compare JPEG XL rendering and coefficient transcoding against djxl
+        run: cargo test --locked -p dicos --features jpeg-xl-encode,jpeg-extended,color-jpeg --test jxl_transform --test jxl_perceptual_icc_interop --test jxl_gray_float_interop --test jxl_resampled_interop --test jxl_coefficient_interop -- --ignored
+
+      - name: Verify JPEG XL metadata against Brotli
+        run: cargo test --locked -p dicos --features jpeg-xl-compression --test jxl_brotli_interop -- --ignored
 
       - name: JPEG-LS Part 1 conformance (ITU-T T.87 Annex E)
         run: |
@@ -268,11 +317,26 @@ jobs:
           unzip -q "$archive" 'Sofware/*' -d "$RUNNER_TEMP/t870"
           T870_FIXTURES="$RUNNER_TEMP/t870/Sofware" cargo test --locked --release -p pure_jpegls --test extended_scans --test lifting --test visual --test arithmetic -- --ignored
 
+      - name: Check JPEG-LS mixed scans and destination sizes against CharLS 3
+        run: |
+          dir="$RUNNER_TEMP/charls3"
+          mkdir -p "$dir"
+          (
+            cd "$dir"
+            curl -fsSL --retry 3 https://codeload.github.com/team-charls/charls/tar.gz/9c0a42b0d89432dbc4880b1e574711c9559198d8 -o source.tar.gz
+            echo '2bb532c00a72282f3695e5051c6cdb5b959deea0afb1a28183408a02108ab606  source.tar.gz' | sha256sum -c -
+            tar xzf source.tar.gz --strip-components=1
+            c++ -std=c++17 -DCHARLS_STATIC -Iinclude -c src/*.cpp
+            ar rcs libcharls.a *.o
+          )
+          CHARLS_TEST_DATA="$dir/test/data" cargo test --locked -p pure_jpegls --test interop charls_reference_grayscale -- --ignored --exact
+          CPLUS_INCLUDE_PATH="$dir/include" LIBRARY_PATH="$dir" cargo test --locked -p pure_jpegls --test incremental_charls --test mixed_charls --test destination_charls --test scan_tables_charls -- --ignored
+
       - name: Install CharLS reference decoder
         run: sudo apt-get install -y libcharls-dev
 
       - name: jpegls interop (RGB encode via CharLS and fixture decode)
-        run: DICOS_CHARLS_INTEROP=1 cargo test -p pure_jpegls --test charls_encode_interop --test interop -- --nocapture
+        run: DICOS_CHARLS_INTEROP=1 cargo test -p pure_jpegls --test charls_encode_interop --test incremental_stride --test incremental_layout --test interop -- --nocapture
 
   # Weekly (and on-demand) libFuzzer smoke run over every fuzz target. Gated to
   # schedule/workflow_dispatch: fuzzing is nightly-only and slow, so it MUST NOT

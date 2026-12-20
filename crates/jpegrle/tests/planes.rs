@@ -109,3 +109,35 @@ fn empty_dimensions_round_trip_only_in_compatibility_mode() {
         assert!(decode_byte_planes(&frame, w, h).is_err());
     }
 }
+
+#[test]
+fn tight_and_typed_writers_emit_one_row_at_a_time() {
+    #[derive(Default)]
+    struct Rows(Vec<u8>);
+    impl std::io::Write for Rows {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            assert!(bytes.len() <= 6);
+            self.0.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let pixels = [[0x01020304, 0x05060708, 0x090a0b0cu32]; 5 * 101];
+    let planes: Vec<_> = (1..=12u8).map(|b| vec![b; pixels.len()]).collect();
+    let mut expected = vec![0; 64];
+    expected[0] = 12;
+    for i in 0..12 {
+        let start = 4 + 4 * i;
+        let offset = expected.len() as u32;
+        expected[start..start + 4].copy_from_slice(&offset.to_le_bytes());
+        expected.extend([252, i as u8 + 1].repeat(101));
+    }
+    let mut rows = Rows::default();
+    jpegrle::encode_rgb32(&pixels, 5, 101, &mut rows).unwrap();
+    assert_eq!(rows.0, expected);
+    rows.0.clear();
+    jpegrle::encode_byte_planes(&planes, 5, 101, &mut rows).unwrap();
+    assert_eq!(rows.0, expected);
+}

@@ -21,19 +21,7 @@ Smiths HI-SCAN 6040 CTiX (common checkpoint scanner):
 
 All dimensions in meters (Blender default units). Place tray at origin, bottom at Z=0.
 
-```python
-# Standard flat tray (DEFAULT)
-TRAY_L = 0.660    # length (X)
-TRAY_W = 0.420    # width (Y)
-TRAY_H = 0.075    # height (Z)
-WALL   = 0.010    # wall thickness
-FLOOR  = 0.004    # floor thickness
-
-# Interior bounds (for placement validation)
-INTERIOR_X = (-0.320, 0.320)   # ±320mm
-INTERIOR_Y = (-0.200, 0.200)   # ±200mm
-FLOOR_Z    = 0.005              # items sit here (floor + 1mm gap)
-```
+Use a 660 × 420 × 75 mm tray with 10 mm walls and a 4 mm floor. Center the 640 × 400 mm interior on the origin and place items at Z = 5 mm.
 
 ### Construction Steps
 
@@ -43,23 +31,7 @@ FLOOR_Z    = 0.005              # items sit here (floor + 1mm gap)
 4. **Handle cutouts**: On both short ends (±TRAY_L/2 in X), add a cylinder `r=0.025, depth=WALL+0.004`, rotated 90° around Y, scaled `(1, 2.5, 1)` to make an oval slot. Located at `z=TRAY_H - 0.015`. Boolean DIFFERENCE from tray, delete cylinder. Repeat for other end.
 5. **Rolled rim lip**: Create a thin cube `(TRAY_L+0.006, TRAY_W+0.006, 0.003)` at `z=TRAY_H`. Boolean subtract a slightly smaller cube to leave only the 3mm edge flange. Join to tray.
 
-```python
-# Handle cutouts (both short ends)
-for x_sign in [-1, 1]:
-    bpy.ops.mesh.primitive_cylinder_add(
-        radius=0.025, depth=WALL + 0.004,
-        location=(x_sign * TRAY_L/2, 0, TRAY_H - 0.015),
-        rotation=(0, math.radians(90), 0))
-    slot = bpy.context.active_object
-    slot.scale = (1, 2.5, 1)  # oval
-    bpy.ops.object.transform_apply(scale=True)
-    # Boolean DIFFERENCE from tray, then delete slot
-
-# Rolled rim lip (3mm outward flange at top edge)
-# Outer rim cube (TRAY_L+6mm, TRAY_W+6mm, 3mm) at z=TRAY_H
-# Subtract inner cube (TRAY_L-2mm, TRAY_W-2mm, 6mm) to leave edge only
-# Join to tray
-```
+At both short ends subtract oval cylinders centered 15 mm below the rim. Use a 25 mm radius and 14 mm depth, rotate 90° about Y, scale along Y by 2.5 and apply the scale before subtraction.
 
 ## The Tray is Solid — Non-Penetration Rules
 
@@ -92,19 +64,7 @@ Every object must obey gravity and rest on a supporting surface:
 
 After placing all containers and loose items, run this validation:
 
-```python
-tray_interior_x = (-0.320, 0.320)
-tray_interior_y = (-0.200, 0.200)
-margin = 0.005  # 5mm wall clearance
-
-for obj in items:
-    bb = world_bounding_box(obj)
-    assert bb.x_min >= tray_interior_x[0] + margin
-    assert bb.x_max <= tray_interior_x[1] - margin
-    assert bb.y_min >= tray_interior_y[0] + margin
-    assert bb.y_max <= tray_interior_y[1] - margin
-    assert bb.z_min >= 0.004  # above tray floor
-```
+Check world bounds against ±315 mm in X and ±195 mm in Y for 5 mm clearance. Keep minimum Z at or above 4 mm.
 
 ## Tray Material
 

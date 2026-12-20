@@ -332,7 +332,7 @@ may differ by one level. Run from the workspace root to keep downloads under
 the ignored target directory.
 
 ```sh
-python3 -m pip install --no-deps --target target/fixtures pydicom==2.4.4 pydicom-data==1.0.0
+pip install --no-deps --target target/fixtures pydicom==2.4.4 pydicom-data==1.0.0
 for file in parametric_map_float parametric_map_double_float; do
   curl -fsSL --retry 3 "https://raw.githubusercontent.com/pydicom/pydicom-data/abc42b90985fb6cf385aa4af766d2c9c94a257a4/data_store/data/$file.dcm" -o "target/fixtures/data_store/data/$file.dcm"
 done

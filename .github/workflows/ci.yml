@@ -56,6 +56,15 @@ jobs:
       - name: Format
         run: cargo fmt --all --check
 
+      - name: Reject embedded Python in source, workflows and documentation
+        run: |
+          pattern='(^|[^[:alnum:]_])python[0-9.]*([[:space:]]+-c|["'\'']\))|^`{3}python|^[[:space:]]*(from [[:alnum:]_.]+ import |import (sys|zlib|pydicom)([, ]|$))'
+          if git grep -nIE "$pattern" -- '*.rs' '*.md' '*.yml' '*.yaml' '*.sh'; then
+            exit 1
+          else
+            test "$?" -eq 1
+          fi
+
       - name: Clippy
         run: cargo clippy --workspace --all-targets --all-features
 
@@ -142,7 +151,7 @@ jobs:
 
       - name: DICOM interop against public images
         run: |
-          python3 -m pip install --no-deps --target "$RUNNER_TEMP/fixtures" pydicom==2.4.4 pydicom-data==1.0.0
+          pip install --no-deps --target "$RUNNER_TEMP/fixtures" pydicom==2.4.4 pydicom-data==1.0.0
           for file in parametric_map_float parametric_map_double_float; do
             curl -fsSL --retry 3 "https://raw.githubusercontent.com/pydicom/pydicom-data/abc42b90985fb6cf385aa4af766d2c9c94a257a4/data_store/data/$file.dcm" -o "$RUNNER_TEMP/fixtures/data_store/data/$file.dcm"
           done
@@ -286,8 +295,8 @@ jobs:
           cargo test --locked -p dicos --features color-jpeg,jpeg-extended --test jpeg_baseline --test jpeg_batch --test jpeg_extended --test jpeg_dct_metadata_interop --test jpeg_abbreviated --test jpeg_marker_interop --test jpeg_marker_copy --test jpeg_scan_interop --test jpeg_scan_limit --test jpeg_progressive_preview --test jpeg_tiny_upsampling --test jpeg_resource_limits --test jpeg_dac_decode --test jpeg_huffman_encode --test jpeg_eob_interop --test jpeg_scale --test jpeg_integer_scaled --test jpeg_scaled_scans --test jpeg_idct --test jpeg_fdct --test jpeg_direct_integer --test jpeg_partial_tables --test jpeg_native_encode --test jpeg_native_scaled --test jpeg_precision --test jpeg_precision_regions --test jpeg_packed_region --test jpeg_skip --test jpeg_scaled_peer --test jpeg_palette_peer --test jpegtran_edges --test jpeg_quality --test jpeg_smoothing --test jpeg_qslots --test jpeg_sequential --test jpeg_region --test jpeg_region_scans --test jpeg_region_memory --test jpeg_rgb565 --test jpeg_packed_interop --test jpeg_native_interop --test jpeg_palette --test jpeg_palette_one --test jpeg_palette_map --test jpeg_coefficients --test jpeg_transform --test jpeg_canvas --test jpeg_edit --test jpeg_coefficient_modes
           cargo test --locked -p dicos --features color-jpeg --test color baseline_direct_rgb_preserves_independent_channels -- --exact
 
-      - name: Verify frame compression against zlib
-        run: cargo test --locked -p dicos --test deflate zlib_decodes_rust_frame -- --ignored --exact
+      - name: Verify frame compression against gzip
+        run: cargo test --locked -p dicos --test deflate gzip_decodes_rust_frame -- --ignored --exact
 
       - name: Check oversized JPEG XL references against djxl
         run: DICOS_JXL_INTEROP=1 cargo test --locked -p dicos --features jpeg-xl-reference --test jxl_oversized_reference

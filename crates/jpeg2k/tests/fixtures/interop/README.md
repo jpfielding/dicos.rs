@@ -31,31 +31,9 @@ present.
 
 ## Source images
 
-Generated deterministically by this Python snippet:
+Deterministic fixture generation
 
-```python
-import struct
-def wpgm(path, w, h, px):
-    with open(path, 'wb') as f:
-        f.write(f"P5\n{w} {h}\n65535\n".encode())
-        f.write(b''.join(struct.pack('>H', s & 0xffff) for s in px))
-
-# 16-bit gradient 64x64
-wpgm("gradient-64x64.pgm", 64, 64,
-     [(x*65535//64) ^ ((y*3) & 0xffff) for y in range(64) for x in range(64)])
-
-# odd dims 61x47
-wpgm("odd-61x47.pgm", 61, 47,
-     [(x*997 + y*131) & 0xffff for y in range(47) for x in range(61)])
-
-# random-seeded 32x32 (LCG)
-st = 0xABCDEF12
-def rnd():
-    global st
-    st = (st*6364136223846793005 + 1442695040888963407) & 0xffffffffffffffff
-    return (st >> 33) & 0xffff
-wpgm("random-32x32.pgm", 32, 32, [rnd() for _ in range(1024)])
-```
+For the 64 × 64 gradient XOR floor(65535x / 64) with 3y. For the 61 × 47 image take the low 16 bits of 997x + 131y. Seed the 32 × 32 random image with 0xABCDEF12. Write binary P5 in row order with big-endian 16-bit words or bytes for 8-bit samples. For random pixels multiply the state by 6364136223846793005 and add 1442695040888963407 modulo 2⁶⁴, then take bits 33 through 48 (zero-based).
 
 All PGMs are true 16-bit (maxval 65535). `opj_compress` writes `Ssiz = 0x0F`
 (16-bit unsigned), which is exactly the single-component precision our decoder's

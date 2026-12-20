@@ -222,9 +222,6 @@ Ok::<(), jpegrle::error::CodecError>(())
 
 ### Independent 32-bit checks
 
-With Python 3 and pydicom 2.4.4 installed, run
-`cargo test -p pure_jpegrle --test pydicom32 -- --ignored`.
-The tests compare both frames of the bundled `SC_rgb_rle_32bit_2frame.dcm`
-with pydicom's decoder and check synthetic grayscale and RGB in both
-directions. They use only local files. These checks cover the 32-bit
-compatibility extension and do not establish vendor interoperability.
+Run `cargo test -p dicos --features rle --test dcmtk wide_rle_both_directions -- --ignored`
+with DCMTK installed to check two-frame grayscale and RGB in both directions.
+The public fixture suite also compares 32-bit RGB against the 8-bit reference.

@@ -283,14 +283,8 @@ fn independent_frame_block_types_and_padding() {
         }
         result
     }
-    // Reproduce with Python 3 (zlib 1.2.12). The last stream keeps the
-    // dictionary across a sync flush, so the final block can refer back.
-    // import zlib as z
-    // for n, level, strategy in [(1,0,0), (10,6,z.Z_FIXED), (1000,6,0), (20,6,z.Z_FIXED)]:
-    //     c = z.compressobj(level, wbits=-15, strategy=strategy)
-    //     x = bytes(range(5)) * n
-    //     out = c.compress(x[:50]) + c.flush(z.Z_SYNC_FLUSH) if n == 20 else b""
-    //     print((out + c.compress(x[50:] if n == 20 else x) + c.flush()).hex())
+    // Raw zlib 1.2.12 streams. The last stream sync-flushes after 50 bytes
+    // and retains the dictionary across blocks.
     for (count, header, stream) in [
         (1, 0b001, &b"\x01\x05\x00\xfa\xff\x00\x01\x02\x03\x04"[..]),
         (10, 0b011, b"\x63\x60\x64\x62\x66\x61\x20\x85\x00\x00"),
@@ -339,46 +333,6 @@ fn independent_frame_block_types_and_padding() {
             assert_eq!(source, remaining);
         }
     }
-}
-
-#[test]
-#[ignore = "requires python3 with zlib"]
-fn zlib_decodes_rust_frame() {
-    use std::io::Write;
-    use std::process::{Command, Stdio};
-
-    let mut encoded = Vec::new();
-    dicos::deflate::encode_frame(&[0, 1, 2, 3, 4].repeat(1000), &mut encoded).unwrap();
-    let mut encoder = dicos::deflate::FrameEncoder::new(6).unwrap();
-    let mut buf = vec![0; 8192];
-    for count in [0, 1000, 17] {
-        let size = encoder
-            .encode_into(&[0, 1, 2, 3, 4].repeat(count), &mut buf)
-            .unwrap();
-        encoded.extend_from_slice(&buf[..size]);
-    }
-    let mut child = Command::new("python3")
-        .args([
-            "-I",
-            "-c",
-            r#"
-import sys, zlib
-remaining = sys.stdin.buffer.read()
-for count in [1000, 0, 1000, 17]:
-    decoder = zlib.decompressobj(wbits=-15)
-    pixels = decoder.decompress(remaining)
-    if not decoder.eof or pixels != bytes(range(5)) * count:
-        sys.exit("expected an independent raw DEFLATE frame")
-    remaining = decoder.unused_data
-if remaining:
-    sys.exit("unexpected trailing bytes")
-"#,
-        ])
-        .stdin(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child.stdin.take().unwrap().write_all(&encoded).unwrap();
-    assert!(child.wait().unwrap().success());
 }
 
 #[test]
@@ -433,4 +387,42 @@ fn direct_frame_requires_exact_buffer() {
         }
     }
     assert!(decode_frame_into(&[], &mut []).is_err());
+}
+
+#[test]
+#[ignore = "requires gzip"]
+fn gzip_decodes_rust_frame() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let mut encoder = dicos::deflate::FrameEncoder::new(6).unwrap();
+    let mut buf = vec![0; 8192];
+    let mut members = Vec::new();
+    let mut expected = Vec::new();
+    for (i, count) in [1000, 0, 1000, 17].into_iter().enumerate() {
+        let pixels = [0, 1, 2, 3, 4].repeat(count);
+        // Wrap each raw stream in a separate gzip member to check frame boundaries.
+        members.extend([0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 255]);
+        if i == 0 {
+            dicos::deflate::encode_frame(&pixels, &mut members).unwrap();
+        } else {
+            let size = encoder.encode_into(&pixels, &mut buf).unwrap();
+            members.extend_from_slice(&buf[..size]);
+        }
+        let mut crc = flate2::Crc::new();
+        crc.update(&pixels);
+        members.extend(crc.sum().to_le_bytes());
+        members.extend((pixels.len() as u32).to_le_bytes());
+        expected.extend(pixels);
+    }
+    let mut child = Command::new("gzip")
+        .arg("-dc")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(&members).unwrap();
+    let result = child.wait_with_output().unwrap();
+    assert!(result.status.success());
+    assert_eq!(result.stdout, expected);
 }

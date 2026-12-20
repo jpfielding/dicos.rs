@@ -68,6 +68,8 @@ impl<'a, I: Iterator<Item = &'a [u8]>> MainHeaders<'a, I> {
         headers: &mut Headers<'a>,
         body: std::ops::Range<usize>,
     ) -> Result<(), CodecError> {
+        let part = headers.ppm_parts;
+        headers.ppm_parts += 1;
         let mut reader = ByteReader::new(self.current);
         let mut left = reader.read_u32()? as usize;
         if left == 0 && !body.is_empty() {
@@ -85,6 +87,7 @@ impl<'a, I: Iterator<Item = &'a [u8]>> MainHeaders<'a, I> {
             let (chunk, rest) = self.current.split_at(n);
             left -= n;
             headers.chunks.push(Chunk {
+                part,
                 bytes: chunk,
                 start: body.start,
                 end: (left == 0).then_some(body.end),
@@ -110,6 +113,7 @@ impl<'a, I: Iterator<Item = &'a [u8]>> MainHeaders<'a, I> {
 }
 
 struct Chunk<'a> {
+    part: usize,
     bytes: &'a [u8],
     // PPT may precede the corresponding tile-part, never follow it.
     start: usize,
@@ -120,11 +124,16 @@ struct Chunk<'a> {
 #[derive(Default)]
 pub(crate) struct Headers<'a> {
     chunks: Vec<Chunk<'a>>,
+    ppm_parts: usize,
 }
 
 impl<'a> Headers<'a> {
-    pub fn push_ppt(&mut self, chunk: &'a [u8], start: usize) {
+    pub fn index_chunks(&self) -> impl Iterator<Item = (&'a [u8], usize)> + '_ {
+        self.chunks.iter().map(|chunk| (chunk.bytes, chunk.part))
+    }
+    pub fn push_ppt(&mut self, chunk: &'a [u8], start: usize, part: usize) {
         self.chunks.push(Chunk {
+            part,
             bytes: chunk,
             start,
             end: None,
@@ -139,6 +148,7 @@ impl<'a> Headers<'a> {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct Cursor<'a> {
     chunks: &'a [Chunk<'a>],
     current: &'a [u8],
@@ -151,6 +161,26 @@ impl<'a> Cursor<'a> {
             .iter()
             .map(|chunk| chunk.bytes.len() as u64)
             .sum()
+    }
+
+    /// Preflight the entire tile before using EPH as a recovery boundary.
+    /// Header bit stuffing prevents an uncorrupted header from containing FF92.
+    pub(crate) fn bounded_headers(&self, lengths: &[u32]) -> Option<Vec<&'a [u8]>> {
+        let mut cursor = self.clone();
+        let mut consumed = 0usize;
+        let mut headers = Vec::with_capacity(lengths.len());
+        for &length in lengths {
+            let bytes = cursor.next(consumed).ok()?;
+            let end = bytes.windows(2).position(|m| m == [0xff, 0x92])?;
+            if end == 0 {
+                return None;
+            }
+            let (header, tail) = bytes.split_at(end + 2);
+            headers.push(header);
+            *bytes = tail;
+            consumed = consumed.checked_add(length as usize)?;
+        }
+        (cursor.next(consumed).ok()?.is_empty() && cursor.chunks.is_empty()).then_some(headers)
     }
 
     pub fn next(&mut self, consumed: usize) -> Result<&mut &'a [u8], CodecError> {
@@ -213,6 +243,16 @@ impl Writer {
         Ok(())
     }
 
+    /// PPM accumulates one record per part. PPT segment numbering is local
+    /// to a tile-part, so emit its markers and restart from index zero.
+    pub fn end_tile_part(&mut self) -> Result<Vec<u8>, CodecError> {
+        if self.marker == MARKER_PPT {
+            return std::mem::replace(self, Self::new(MARKER_PPT)).finish();
+        }
+        self.finish_part();
+        Ok(Vec::new())
+    }
+
     pub fn finish_part(&mut self) {
         if self.marker == MARKER_PPM {
             if self.part == self.bytes.len() {
@@ -223,6 +263,22 @@ impl Writer {
             self.bytes[self.part..self.part + 4].copy_from_slice(&len.to_be_bytes());
             self.part = self.bytes.len();
         }
+    }
+
+    /// Join complete PPM records before choosing marker boundaries globally.
+    pub fn append_tile(&mut self, tile: Self) -> Result<(), CodecError> {
+        debug_assert_eq!(self.marker, MARKER_PPM);
+        debug_assert_eq!(tile.marker, MARKER_PPM);
+        debug_assert_eq!(tile.part, tile.bytes.len());
+        if self.bytes.len() + tile.bytes.len() > 256 * Self::LIMIT {
+            return Err(CodecError::Unsupported(
+                "packed packet headers exceed marker capacity".into(),
+            ));
+        }
+        self.bytes.extend(tile.bytes);
+        self.lengths.extend(tile.lengths);
+        self.part = self.bytes.len();
+        Ok(())
     }
 
     pub fn finish(self) -> Result<Vec<u8>, CodecError> {
@@ -287,6 +343,64 @@ impl Writer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ppt_restarts_index_after_split_part() {
+        let mut writer = Writer::new(MARKER_PPT);
+        writer.push(&vec![1; Writer::LIMIT], false).unwrap();
+        writer.push(&[2], true).unwrap();
+        let first = writer.end_tile_part().unwrap();
+        assert_eq!(&first[..5], &[0xff, 0x61, 255, 255, 0]);
+        assert_eq!(
+            &first[5 + Writer::LIMIT..],
+            &[0xff, 0x61, 0, 6, 1, 2, 0xff, 0x92]
+        );
+        writer.push(&[3], false).unwrap();
+        assert_eq!(writer.end_tile_part().unwrap(), [0xff, 0x61, 0, 4, 0, 3]);
+        assert!(writer.finish().unwrap().is_empty());
+    }
+
+    #[test]
+    fn tile_local_ppm_preserves_global_marker_boundaries() {
+        let mut serial = Writer::new(MARKER_PPM);
+        let mut joined = Writer::new(MARKER_PPM);
+        for size in [10, Writer::LIMIT - 17, 3, 120] {
+            let mut tile = Writer::new(MARKER_PPM);
+            for writer in [&mut serial, &mut tile] {
+                writer.push(&vec![1; size], true).unwrap();
+                writer.end_tile_part().unwrap();
+                writer.end_tile_part().unwrap();
+            }
+            joined.append_tile(tile).unwrap();
+        }
+        assert_eq!(joined.finish().unwrap(), serial.finish().unwrap());
+    }
+
+    #[test]
+    fn ppm_preserves_empty_records_between_parts() {
+        let mut writer = Writer::new(MARKER_PPM);
+        writer.push(&vec![1; Writer::LIMIT - 4], false).unwrap();
+        assert!(writer.end_tile_part().unwrap().is_empty());
+        assert!(writer.end_tile_part().unwrap().is_empty());
+        writer.push(&[2], true).unwrap();
+        assert!(writer.end_tile_part().unwrap().is_empty());
+        let bytes = writer.finish().unwrap();
+        let mut reader = ByteReader::new(&bytes);
+        let mut segments = Segments::default();
+        for _ in 0..2 {
+            assert_eq!(reader.read_u16().unwrap(), MARKER_PPM);
+            segments.read(&mut reader, MARKER_PPM).unwrap();
+        }
+        assert_eq!(reader.remaining(), 0);
+        let mut main = MainHeaders::new(segments.ordered().unwrap()).unwrap();
+        let mut headers = Headers::default();
+        main.take_part(&mut headers, 0..3).unwrap();
+        main.take_part(&mut headers, 3..3).unwrap();
+        main.take_part(&mut headers, 3..7).unwrap();
+        main.finish().unwrap();
+        assert_eq!(headers.chunks.len(), 2);
+        assert_eq!(headers.chunks[1].bytes, [2, 0xff, 0x92]);
+    }
 
     #[test]
     fn ppm_rejects_an_unavoidable_short_continuation() {

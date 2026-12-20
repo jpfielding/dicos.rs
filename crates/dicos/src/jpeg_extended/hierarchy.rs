@@ -3,7 +3,7 @@ pub(super) mod dct;
 use super::{
     backend, jpeg_dimensions, process, read_samples, Color, Process, LOSSLESS, LOSSLESS_ARITHMETIC,
 };
-use crate::{transfer, CodecError};
+use crate::{jpeg_markers::Metadata, transfer, CodecError};
 use oxiarc_jpeg::{ColorSpace, EncodeOptions, EncodeProcess, InputColor, Subsampling};
 
 fn invalid() -> CodecError {
@@ -52,13 +52,16 @@ pub(super) fn ybr_precision(data: &[u8]) -> Result<Option<u16>> {
     }
 }
 
-fn sampling(color: Color) -> Result<(usize, usize)> {
+pub(super) fn sampling(color: Color) -> Result<(usize, usize)> {
     Ok(match color {
         Color::Ycbcr444 => (1, 1),
         Color::Ycbcr422 => (2, 1),
         Color::Ycbcr420 => (2, 2),
         Color::Ycbcr440 => (1, 2),
         Color::Ycbcr411 => (4, 1),
+        Color::Ycbcr441 => (1, 4),
+        Color::Ycbcr410 => (4, 2),
+        Color::Ycbcr24 => (2, 4),
         Color::Rgb => return Err(invalid()),
     })
 }
@@ -77,7 +80,7 @@ pub fn encode_hierarchical_planes(
     encode_hierarchical_planes_with_levels(planes, bits, quality, uid, 2)
 }
 
-/// Encode native component planes with 2–32 levels, including the full image.
+/// Encode native component planes with 2–255 levels, including the full image.
 /// Each coarser level halves both dimensions, rounding up. Once both reach
 /// one, additional levels refine the same grid. The decoder's scan and memory
 /// limits also apply. See [`encode_hierarchical_planes`] for sample constraints.
@@ -88,7 +91,7 @@ pub fn encode_hierarchical_planes_with_levels(
     uid: &str,
     levels: u8,
 ) -> Result<Vec<u8>> {
-    if !(2..=32).contains(&levels) || planes.len() > 255 {
+    if levels < 2 || planes.len() > 255 {
         return Err(invalid());
     }
     let all: Vec<_> = (0..planes.len()).collect();
@@ -103,7 +106,7 @@ pub fn encode_hierarchical_planes_with_levels(
 
 /// Encode full-resolution planes using an explicit sequence of JPEG frames.
 /// Each frame lists zero-based plane indices in scan order. Each plane occurs
-/// 1–32 times, first in a base frame and then in differential frames. A frame
+/// 1–255 times, first in a base frame and then in differential frames. A frame
 /// cannot mix base and differential components. Grouped components must have
 /// the same number of levels remaining, including the current frame.
 ///
@@ -146,7 +149,7 @@ pub fn encode_hierarchical_ybr_with_levels(
     uid: &str,
     levels: u8,
 ) -> Result<Vec<u8>> {
-    if !(2..=32).contains(&levels) {
+    if levels < 2 {
         return Err(invalid());
     }
     encode_hierarchical_ybr_with_schedule(
@@ -195,7 +198,7 @@ pub fn encode_hierarchical_lossless_ybr(
     encode_hierarchical_ybr(planes, bits, 0, color, uid)
 }
 
-/// Encode a base frame followed by 1–31 differential frames, each containing
+/// Encode a base frame followed by 1–254 differential frames, each containing
 /// all planes. EXP values in decoding order are 0 (same resolution), 0x10
 /// (horizontal), 0x01 (vertical), or 0x11 (both). The final grid is the input
 /// size. For DCT processes, `correction` makes the last step predictive, using
@@ -208,14 +211,43 @@ pub fn encode_hierarchical_planes_with_expansions(
     expansions: &[u8],
     correction: bool,
 ) -> Result<Vec<u8>> {
+    encode_hierarchical_planes_with_metadata(
+        planes,
+        bits,
+        quality,
+        uid,
+        expansions,
+        correction,
+        &Metadata::new(),
+    )
+}
+
+/// Like [`encode_hierarchical_planes_with_expansions`], with metadata emitted once before DHP.
+pub fn encode_hierarchical_planes_with_metadata(
+    planes: &[crate::GrayImage<u16>],
+    bits: u8,
+    quality: u8,
+    uid: &str,
+    expansions: &[u8],
+    correction: bool,
+    metadata: &Metadata,
+) -> Result<Vec<u8>> {
+    if metadata.density().is_some() && planes.len() != 1 {
+        return Err(CodecError::InvalidData(
+            "use the YCbCr hierarchy writer for JFIF color".into(),
+        ));
+    }
     encode_expansions(
         planes.iter(),
         bits,
         quality,
         uid,
         (1, 1),
-        expansions,
-        correction,
+        Steps {
+            expansions,
+            correction,
+            metadata,
+        },
     )
 }
 
@@ -230,15 +262,49 @@ pub fn encode_hierarchical_ybr_with_expansions(
     expansions: &[u8],
     correction: bool,
 ) -> Result<Vec<u8>> {
+    encode_hierarchical_ybr_with_metadata(
+        planes,
+        bits,
+        quality,
+        color,
+        uid,
+        expansions,
+        correction,
+        &Metadata::new(),
+    )
+}
+
+/// Like [`encode_hierarchical_ybr_with_expansions`], with metadata emitted once before DHP.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_hierarchical_ybr_with_metadata(
+    planes: [&crate::GrayImage<u16>; 3],
+    bits: u8,
+    quality: u8,
+    color: Color,
+    uid: &str,
+    expansions: &[u8],
+    correction: bool,
+    metadata: &Metadata,
+) -> Result<Vec<u8>> {
     encode_expansions(
         planes.into_iter(),
         bits,
         quality,
         uid,
         sampling(color)?,
-        expansions,
-        correction,
+        Steps {
+            expansions,
+            correction,
+            metadata,
+        },
     )
+}
+
+#[derive(Clone, Copy)]
+struct Steps<'a> {
+    expansions: &'a [u8],
+    correction: bool,
+    metadata: &'a Metadata,
 }
 
 fn encode_expansions<'a>(
@@ -247,10 +313,10 @@ fn encode_expansions<'a>(
     quality: u8,
     uid: &str,
     sampling: (usize, usize),
-    expansions: &[u8],
-    correction: bool,
+    steps: Steps<'_>,
 ) -> Result<Vec<u8>> {
-    if !(1..32).contains(&expansions.len())
+    let expansions = steps.expansions;
+    if !(1..255).contains(&expansions.len())
         || expansions.iter().any(|&v| v & !0x11 != 0)
         || planes.len() > 255
     {
@@ -264,7 +330,7 @@ fn encode_expansions<'a>(
         uid,
         sampling,
         &vec![&all[..]; expansions.len() + 1],
-        Some((expansions, correction)),
+        Some(steps),
     )
 }
 
@@ -275,7 +341,7 @@ fn encode_planes<'a>(
     uid: &str,
     (sx, sy): (usize, usize),
     schedule: &[&[usize]],
-    steps: Option<(&[u8], bool)>,
+    steps: Option<Steps<'_>>,
 ) -> Result<Vec<u8>> {
     let p = process(uid)
         .filter(|p| p.hierarchical_dct() || p.hierarchical_lossless())
@@ -299,7 +365,12 @@ fn encode_planes<'a>(
         return Err(invalid());
     }
     let mut schedule = Schedule::new(schedule, n, size, (sx, sy))?;
-    if let Some((expansions, correction)) = steps {
+    if let Some(Steps {
+        expansions,
+        correction,
+        ..
+    }) = steps
+    {
         if correction && !p.hierarchical_dct() {
             return Err(invalid());
         }
@@ -331,17 +402,26 @@ fn encode_planes<'a>(
             remaining = remaining.checked_sub(count).ok_or_else(invalid)?;
         }
     }
-    if p.hierarchical_dct()
-        && schedule
-            .depths
-            .iter()
-            .copied()
-            .map(usize::from)
-            .sum::<usize>()
-            > 1024
-    {
+    let levels = schedule
+        .depths
+        .iter()
+        .copied()
+        .map(usize::from)
+        .sum::<usize>();
+    if p.hierarchical_dct() && levels > 1024 {
         return Err(invalid());
     }
+    // Full progression normally uses six scans per component frame.
+    // A terminal predictive correction uses only one.
+    let corrections = schedule
+        .frames
+        .iter()
+        .filter(|f| f.correction)
+        .map(|f| f.components.len())
+        .sum::<usize>();
+    let compact = matches!(p.sof, 0xc6 | 0xce)
+        && !p.spectral()
+        && (levels - corrections) * 6 + corrections > 1024;
     let streams = planes
         .enumerate()
         .map(|(c, img)| {
@@ -356,9 +436,10 @@ fn encode_planes<'a>(
             {
                 return Err(invalid());
             }
-            let default = [0x11; 31];
-            let (expansions, correction) =
-                steps.unwrap_or((&default[..usize::from(schedule.depths[c] - 1)], false));
+            let default = [0x11; 254];
+            let (expansions, correction) = steps
+                .map(|s| (s.expansions, s.correction))
+                .unwrap_or((&default[..usize::from(schedule.depths[c] - 1)], false));
             if p.hierarchical_dct() {
                 dct::encode_levels(
                     p,
@@ -367,14 +448,22 @@ fn encode_planes<'a>(
                     bits,
                     quality,
                     None,
-                    (expansions, correction),
+                    (expansions, correction, compact),
                 )
             } else {
                 p.encode_lossless_levels(img.data(), Size { w, h }, bits, false, expansions)
             }
         })
         .collect::<Result<Vec<_>>>()?;
-    combine(p, size, bits, (sx, sy), &streams, &schedule.frames)
+    combine(
+        p,
+        size,
+        bits,
+        (sx, sy),
+        &streams,
+        &schedule.frames,
+        steps.map(|s| s.metadata),
+    )
 }
 
 struct ScheduledFrame<'a> {
@@ -392,7 +481,7 @@ struct Schedule<'a> {
 
 impl<'a> Schedule<'a> {
     fn new(groups: &[&'a [usize]], n: usize, size: Size, (sx, sy): (usize, usize)) -> Result<Self> {
-        if groups.len() > 32 * n {
+        if groups.len() > 255 * n {
             return Err(invalid());
         }
         let mut depths = vec![0; n];
@@ -402,7 +491,9 @@ impl<'a> Schedule<'a> {
             let differential = *depths.get(first).ok_or_else(invalid)? != 0;
             for (slot, &c) in components.iter().enumerate() {
                 let depth = depths.get_mut(c).ok_or_else(invalid)?;
-                if (*depth != 0) != differential || *depth >= 32 || components[..slot].contains(&c)
+                if (*depth != 0) != differential
+                    || *depth == u8::MAX
+                    || components[..slot].contains(&c)
                 {
                     return Err(invalid());
                 }
@@ -456,6 +547,7 @@ fn combine(
     (sx, sy): (usize, usize),
     streams: &[Vec<u8>],
     frames: &[ScheduledFrame<'_>],
+    metadata: Option<&Metadata>,
 ) -> Result<Vec<u8>> {
     let mut inputs: Vec<_> = streams.iter().map(|s| &s[2..]).collect();
     let mut out = vec![255, 216];
@@ -469,6 +561,14 @@ fn combine(
     let mut budget = 2usize << 28;
     header[1..3].copy_from_slice(&(size.h as u16).to_be_bytes());
     header[3..5].copy_from_slice(&(size.w as u16).to_be_bytes());
+    if let Some(metadata) = metadata {
+        if metadata.density().is_some() {
+            put(&mut out, 0xe0, &metadata.jfif_header());
+        }
+        for (code, body) in metadata.segments() {
+            put(&mut out, code, body);
+        }
+    }
     put(&mut out, 0xde, &header);
     let mut restart = false;
     for frame in frames {
@@ -1013,7 +1113,7 @@ impl<'a> Progression<'a> {
                 .position(|d| d[0] == c[0])
                 .ok_or_else(invalid)?;
             let target = self.grids[i].size;
-            if self.depth[i] >= 32
+            if self.depth[i] == u8::MAX
                 || self.planes[i].is_some() != differential
                 || grid.size.w > target.w
                 || grid.size.h > target.h
@@ -1029,7 +1129,11 @@ impl<'a> Progression<'a> {
                 previous.push(plane);
             }
             // A lossless correction after DCT must be terminal for this component.
-            self.depth[i] = if correction { 32 } else { self.depth[i] + 1 };
+            self.depth[i] = if correction {
+                u8::MAX
+            } else {
+                self.depth[i] + 1
+            };
             indices.push(i);
         }
         Ok(FrameInput {

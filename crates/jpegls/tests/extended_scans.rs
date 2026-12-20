@@ -1,3 +1,4 @@
+mod annex_i;
 use jpegls::{decode_image, encode_image, EncodeOptions};
 
 #[test]
@@ -30,6 +31,7 @@ fn annex_i_extended_scans() {
         }
         let mut encoded = Vec::new();
         encode_image(&samples, 256, 256, 1, &opts, &mut encoded).unwrap();
+        annex_i::check_incremental(&samples, &opts, &encoded);
         let mismatch = encoded.iter().zip(&source).position(|(a, b)| a != b);
         assert_eq!(
             mismatch,
@@ -558,6 +560,7 @@ fn mixed_scan_annex_i_payloads() {
     });
     let mut encoded = vec![];
     encode_image(&samples, 256, 256, 3, &opts, &mut encoded).unwrap();
+    annex_i::check_incremental(&samples, &opts, &encoded);
 
     // Retain the reference entropy data including all floating markers.
     let mut expected = vec![
@@ -845,5 +848,6 @@ fn prediction_transition_annex_i() {
     assert!(decoded.samples == samples);
     let mut encoded = vec![];
     encode_image(&samples, 256, 256, 3, &opts, &mut encoded).unwrap();
+    annex_i::check_incremental(&samples, &opts, &encoded);
     assert!(encoded == expected);
 }

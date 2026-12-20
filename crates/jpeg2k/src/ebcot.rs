@@ -61,6 +61,8 @@ impl CodeBlockStyle {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CodedBlock {
+    /// If set, contribute all passes in this layer instead of splitting by bit plane.
+    pub whole_layer: Option<usize>,
     pub mixed_ht: bool,
     pub data: Vec<u8>,
     /// (passes, bytes) for each codeword segment.
@@ -90,6 +92,7 @@ pub fn encode_code_block(
     let max_mag = coeffs.iter().map(|v| v.unsigned_abs()).max().unwrap_or(0);
     if max_mag == 0 {
         return CodedBlock {
+            whole_layer: None,
             mixed_ht: false,
             data: Vec::new(),
             segments: Vec::new(),
@@ -161,6 +164,7 @@ pub fn encode_code_block(
         }
     }
     CodedBlock {
+        whole_layer: None,
         mixed_ht: false,
         data,
         segments,
@@ -171,6 +175,7 @@ pub fn encode_code_block(
 }
 
 pub struct BlockInput<'a> {
+    pub concealed_blocks: Option<&'a std::sync::atomic::AtomicUsize>,
     /// HT cleanup needs the original band magnitude budget as well as the
     /// remaining planes after subtracting the zero-bit-plane tag.
     #[cfg(feature = "htj2k")]
@@ -239,6 +244,10 @@ pub fn decode_code_block_with<T: Default + Copy>(
         };
         for pass in done..done + count {
             if !t.pass(pass, nb) {
+                if let Some(count) = block.concealed_blocks {
+                    count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    return Ok(vec![T::default(); w * h]);
+                }
                 return Err(CodecError::InvalidData(
                     "invalid code-block segmentation symbol".into(),
                 ));
@@ -798,6 +807,7 @@ mod tests {
     ) -> Result<Vec<i32>, CodecError> {
         decode_code_block_with(
             &BlockInput {
+                concealed_blocks: None,
                 #[cfg(feature = "htj2k")]
                 ht_mb: None,
                 bytes: data.into(),
@@ -830,6 +840,7 @@ mod tests {
         let mut data = Vec::new();
         encoder.finish_encoder(&mut data);
         let block = BlockInput {
+            concealed_blocks: None,
             #[cfg(feature = "htj2k")]
             ht_mb: None,
             segments: vec![(1, data.len())],

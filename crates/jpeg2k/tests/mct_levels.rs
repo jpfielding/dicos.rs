@@ -96,3 +96,31 @@ fn invalid_geometry_writes_nothing() {
         assert!(bytes.is_empty());
     }
 }
+
+#[test]
+fn tile_transform_repeats_wide_coding_override() {
+    let mut opts = options(2, 0);
+    opts.tile_width = 4;
+    opts.tile_height = 1;
+    opts.part2_tile_transforms
+        .insert(1, jpeg2k::ComponentTransform::PreviousFrame);
+    let mut coding = opts.default_coding();
+    coding.cb_width_exp = 4;
+    opts.set_component_coding(256, Some(coding)).unwrap();
+    let bytes = round_trip(257, 1, 7, &opts);
+    // The changed tile COD requires the COC to be repeated at full width.
+    let tile = bytes
+        .windows(2)
+        .enumerate()
+        .filter(|(_, w)| *w == [0xff, 0x90])
+        .nth(1)
+        .unwrap()
+        .0;
+    assert_eq!(&bytes[tile + 12..tile + 14], &[0xff, 0x52]);
+    let start = tile
+        + bytes[tile..]
+            .windows(2)
+            .position(|m| m == [0xff, 0x53])
+            .unwrap();
+    assert_eq!(&bytes[start + 4..start + 6], &[1, 0]);
+}

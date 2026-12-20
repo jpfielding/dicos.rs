@@ -6,8 +6,13 @@
 
 use std::io::{self, Read, Write};
 
+#[path = "cornell.rs"]
+mod cornell;
+
+use crate::error::CodecError;
 use crate::huffman::{categorize, extend, HuffmanTable};
-use crate::{error::CodecError, Component};
+#[cfg(test)]
+use crate::Component;
 
 // ---------------------------------------------------------------------------
 // Bit reader (decoding)
@@ -130,6 +135,16 @@ impl<R: Read> BitReader<R> {
         // Resume: the next entropy segment follows immediately.
         self.eof = false;
         Ok(())
+    }
+
+    // Discard entropy only up to the first marker. Reuse fill so byte
+    // stuffing and marker fill bytes follow exactly the normal rules.
+    fn seek_restart(&mut self) -> io::Result<bool> {
+        while !self.eof {
+            self.bits = 0;
+            self.fill()?;
+        }
+        Ok(matches!(self.pending_marker, Some(0xd0..=0xd7)))
     }
 
     /// The marker byte `fill` last stopped at, if any (`0xFF Mn` -> `Mn`).
@@ -459,6 +474,7 @@ impl Layout {
         precision: u8,
         predictor: u8,
         restart_rows: usize,
+        predictor_overflow: bool,
         mut sample: impl FnMut(usize, usize, usize, bool, i32, Option<u8>) -> io::Result<i32>,
     ) -> io::Result<()> {
         let mut lines: Vec<_> = self
@@ -481,14 +497,27 @@ impl Layout {
                         let y = row * g.v + dy;
                         for dx in 0..g.h {
                             let x = col * g.h + dx;
-                            let pred = predict(
-                                &rows[dy + 1],
-                                &rows[dy],
-                                x,
-                                first && dy == 0,
-                                predictor,
-                                precision,
-                            );
+                            let pred = if predictor_overflow
+                                && matches!(predictor, 4..=7)
+                                && x != 0
+                                && !(first && dy == 0)
+                            {
+                                crate::legacy_predict::predict(
+                                    rows[dy + 1][x - 1] as u16,
+                                    rows[dy][x] as u16,
+                                    rows[dy][x - 1] as u16,
+                                    predictor,
+                                )
+                            } else {
+                                predict(
+                                    &rows[dy + 1],
+                                    &rows[dy],
+                                    x,
+                                    first && dy == 0,
+                                    predictor,
+                                    precision,
+                                )
+                            };
                             // Replicate the edge for encoding. Decoding consumes
                             // every padded sample but stores only the real ones.
                             let index = y.min(g.height - 1) * g.width + x.min(g.width - 1);
@@ -553,30 +582,67 @@ fn read_difference<R: Read>(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn decode_components<R: Read>(
     reader: R,
-    planes: &mut [Component],
+    mut store: impl FnMut(usize, usize, u16),
     tables: &[&HuffmanTable],
     layout: &Layout,
     precision: u8,
     predictor: u8,
     point_transform: u8,
     restart_interval: usize,
+    options: crate::DecodeOptions,
+    mut incomplete: Option<&mut bool>,
 ) -> io::Result<Option<u8>> {
     let p_prime = precision - point_transform;
     let max_val: i32 = (1i32 << p_prime) - 1;
     let mut br = BitReader::new(reader);
+    let restart_rows = restart_interval / layout.columns;
+    let mut restarts_left = (layout.rows - 1).checked_div(restart_rows).unwrap_or(0);
+    let mut skipping = false;
     layout.walk(
         p_prime,
         predictor,
-        restart_interval / layout.columns,
+        restart_rows,
+        options.predictor_overflow && p_prime == 16,
         |slot, channel, index, valid, pred, marker| {
             if let Some(rst) = marker {
+                // Ordering errors remain fatal even in preview mode.
                 br.read_restart(rst)?;
+                restarts_left -= 1;
+                skipping = false;
+            }
+            if skipping {
+                return Ok(0);
             }
             let ht = tables[slot];
-            let diff = read_difference(&mut br, ht, p_prime, predictor, restart_interval)?;
+            let diff = if options.cornell && p_prime == 16 {
+                cornell::read_difference(&mut br, ht, p_prime, predictor, restart_interval)
+            } else {
+                read_difference(&mut br, ht, p_prime, predictor, restart_interval)
+            };
+            let diff = match diff {
+                Ok(value) => value,
+                Err(error) => {
+                    if let Some(flag) = incomplete.as_deref_mut() {
+                        if restarts_left != 0
+                            && matches!(
+                                error.kind(),
+                                io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
+                            )
+                            && br.seek_restart()?
+                        {
+                            // Walk the remaining MCU slots without publishing
+                            // samples. The next restart resets prediction.
+                            *flag = true;
+                            skipping = true;
+                            return Ok(0);
+                        }
+                    }
+                    return Err(error);
+                }
+            };
             let val = (pred + diff) & max_val;
             if valid {
-                planes[channel].samples[index] = (val << point_transform) as u16;
+                store(channel, index, (val << point_transform) as u16);
             }
             Ok(val)
         },
@@ -620,6 +686,7 @@ fn differences(
         precision - opts.point_transform,
         opts.predictor,
         opts.restart_interval_rows as usize,
+        false,
         |slot, channel, index, _, pred, marker| {
             let val = i32::from(pixel(channel, index) >> opts.point_transform);
             // Annex H uses 16-bit modular differences even at lower precision.
@@ -744,13 +811,15 @@ mod tests {
         let layout = Layout::new(&grid, 0..1).unwrap();
         decode_components(
             r,
-            &mut planes,
+            |c, i, v| planes[c].samples[i] = v,
             &[ht],
             &layout,
             precision,
             predictor,
             pt,
             interval,
+            crate::DecodeOptions::default(),
+            None,
         )?;
         Ok(std::mem::take(&mut planes[0].samples))
     }

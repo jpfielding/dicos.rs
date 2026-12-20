@@ -1,0 +1,41 @@
+[package]
+name = "jpeg2k-interop-wide"
+version = "0.0.0"
+publish = false
+edition = "2021"
+rust-version = "1.88"
+
+# The independent verifier requires a newer compiler than pure_jpeg2k.
+[workspace]
+
+[dev-dependencies]
+jpeg2k = { path = "../..", package = "pure_jpeg2k", default-features = false, features = ["htj2k"] }
+jpeg2000-decoder = "=0.3.2"
+
+[[test]]
+name = "wide"
+path = "wide.rs"
+
+[[test]]
+name = "iso"
+path = "iso.rs"
+
+[[test]]
+name = "composition"
+path = "composition.rs"
+
+[[test]]
+name = "ht"
+path = "ht.rs"
+
+[[test]]
+name = "transform"
+path = "transform.rs"
+
+[[test]]
+name = "budgets"
+path = "budgets.rs"
+
+[[test]]
+name = "annex_j"
+path = "annex_j.rs"

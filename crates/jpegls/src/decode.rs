@@ -11,6 +11,11 @@ use crate::scan::Scan;
 use crate::{DecodeOptions, InterleaveMode, PresetParameters, Profile, ScanParameters, ScanSpec};
 
 use crate::legacy;
+mod format;
+mod window;
+pub(crate) use window::ScanOutput;
+type TableDefinition = (std::ops::Range<usize>, crate::MappingTable);
+pub use format::{read_stream_info, visit_mapping_tables, ScanInfo, StreamFormat, StreamInfo};
 
 // ---------------------------------------------------------------------------
 // JPEG-LS markers
@@ -51,7 +56,135 @@ struct ScanHeader {
 // Public API
 // ---------------------------------------------------------------------------
 
+fn metadata_segment(marker: u16, bytes: &[u8]) -> Option<crate::MetadataSegment<'_>> {
+    match marker {
+        0xfffe => Some(crate::MetadataSegment::Comment(bytes)),
+        0xffe0..=0xffef => Some(crate::MetadataSegment::Application(
+            (marker - 0xffe0) as u8,
+            bytes,
+        )),
+        _ => None,
+    }
+}
+
+/// Visit borrowed APP and COM payloads in wire order through the first EOI.
+/// The callback receives the number of preceding scans, zero for the image
+/// header and table-only streams. SPIFF APP8 segments include directory tags
+/// and the embedded SOI. Use [crate::visit_spiff_entries] for parsed entries.
+///
+/// No pixels are decoded. This checks marker framing, not image validity or
+/// SPIFF structure. A callback error stops the walk immediately. A malformed
+/// later marker can return an error after earlier callbacks succeeded.
+pub fn visit_metadata<'a>(
+    data: &'a [u8],
+    mut visit: impl FnMut(usize, crate::MetadataSegment<'a>) -> Result<(), CodecError>,
+) -> Result<(), CodecError> {
+    let mut reader = Decoder::new(data);
+    reader.expect_marker(MARKER_SOI)?;
+    let mut scans = 0;
+    loop {
+        let marker = reader.read_marker_code()?;
+        match marker {
+            MARKER_EOI => return Ok(()),
+            MARKER_SOF55 | 0xfff9 => reader.extended = marker == 0xfff9,
+            MARKER_SOS | MARKER_LSE | MARKER_DRI | MARKER_DNL | 0xffe0..=0xffef | 0xfffe => {}
+            _ => {
+                return Err(CodecError::InvalidData(format!(
+                    "unexpected JPEG-LS marker 0x{marker:04X}"
+                )))
+            }
+        }
+        let length = reader.payload_len()?;
+        let start = reader.pos;
+        reader.skip(length)?;
+        if let Some(segment) = metadata_segment(marker, &data[start..reader.pos]) {
+            visit(scans, segment)?;
+        }
+        if marker == MARKER_SOS {
+            reader.scan_end()?;
+            scans += 1;
+        }
+    }
+}
+
+/// Frame geometry and coding settings through the first SOS marker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageHeader<'a> {
+    pub width: u32,
+    pub height: u32,
+    pub bits_per_sample: u8,
+    /// Wire identifiers in frame order.
+    pub component_ids: Vec<u8>,
+    /// Native component geometry in frame order.
+    pub planes: Vec<crate::Plane>,
+    pub color_transform: crate::ColorTransform,
+    pub first_scan: ScanSpec,
+    pub parameters: ScanParameters,
+    pub coding: crate::EntropyCoding,
+    /// Mapping selectors in first-scan order. Zero denotes no mapping.
+    pub mapping_selectors: Vec<u8>,
+    /// APP and COM payloads preceding the first scan.
+    pub metadata: Vec<crate::MetadataSegment<'a>>,
+}
+
+/// Inspect a JPEG-LS frame without allocating pixel buffers or decoding entropy.
+/// A header through the first SOS suffices unless DNL supplies the height.
+/// Mapping selectors may refer to external tables. Later scans, mapped
+/// sample values and end-of-image framing are not validated.
+pub fn read_header(data: &[u8]) -> Result<ImageHeader<'_>, CodecError> {
+    let mut decoder = Decoder::new(data);
+    decoder.metadata = Some(Vec::new());
+    decoder.mappings = Some(MappingState::default());
+    let (frame, presets, scan) = decoder.read_headers()?;
+    presets.validate(frame.precision, scan.near)?;
+    decoder
+        .transform
+        .validate(frame.components, frame.precision, scan.near, scan.ilv as u8)?;
+    let planes = crate::sampling::layout(
+        frame.width,
+        frame.height,
+        &frame.sampling,
+        decoder.transform,
+    )?;
+    let first_scan = scan.spec(&frame)?;
+    first_scan.planes(&planes, &mut vec![false; frame.components])?;
+    Ok(ImageHeader {
+        width: frame.width as u32,
+        height: frame.height as u32,
+        bits_per_sample: frame.precision as u8,
+        component_ids: frame.component_ids,
+        planes,
+        color_transform: decoder.transform,
+        first_scan,
+        parameters: ScanParameters {
+            presets,
+            restart_interval_rows: decoder.restart_rows as u32,
+        },
+        coding: decoder.coding.unwrap_or_default(),
+        mapping_selectors: scan.selectors,
+        metadata: decoder.metadata.unwrap_or_default(),
+    })
+}
+
 impl ScanHeader {
+    fn spec(&self, frame: &FrameHeader) -> Result<ScanSpec, CodecError> {
+        let mut spec = ScanSpec {
+            point_transform: self.point_transform,
+            components: Vec::with_capacity(self.ids.len()),
+            interleave_mode: self.ilv,
+            near: self.near as u8,
+        };
+        for &id in &self.ids {
+            let index = frame
+                .component_ids
+                .iter()
+                .position(|&v| v == id)
+                .ok_or_else(|| CodecError::InvalidData("unknown SOS component selector".into()))?;
+            spec.components.push(index);
+        }
+        Ok(spec)
+    }
+
     fn restore(&self, samples: &mut [u16], precision: u32) -> Result<(), CodecError> {
         let pt = self.point_transform;
         if pt == 0 {
@@ -176,6 +309,258 @@ pub struct SampledImage {
     pub near: u8,
 }
 
+/// Decode to a full-resolution caller buffer in frame component order.
+///
+/// `stride` counts `u16` samples between row starts. For `Planar`, planes
+/// begin `stride * height` samples apart. For `Line`, each row contains
+/// consecutive component rows. For `Sample`, each pixel contains consecutive
+/// components. Output order is independent of the encoded scan layout.
+///
+/// Padding, including after the final row, is never written. Trailing padding
+/// may be omitted. Native planes are decoded into temporary storage under
+/// the default expanded sample budget, then expanded directly into the destination.
+/// On error the destination is unchanged.
+pub fn decode_into(
+    data: &[u8],
+    output: &mut [u16],
+    stride: usize,
+    layout: InterleaveMode,
+) -> Result<(), CodecError> {
+    DecodeImageOptions::default().decode_into(data, None, output, stride, layout)
+}
+
+/// Like [decode_into] for streams of at most eight bits. Stride counts
+/// bytes. Samples retain their scale and padding remains untouched.
+pub fn decode_into_u8(
+    data: &[u8],
+    output: &mut [u8],
+    stride: usize,
+    layout: InterleaveMode,
+) -> Result<(), CodecError> {
+    DecodeImageOptions::default().decode_into_u8(data, None, output, stride, layout)
+}
+
+/// Nonempty rectangle in the full-resolution frame grid, measured from
+/// the top-left pixel at (0, 0). The entire rectangle must be in bounds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Region {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Decode a rectangle using [decode_into] layout and padding rules, with
+/// the rectangle's width and height determining the output geometry.
+/// Decode and validate every scan, retaining only native samples needed
+/// for this rectangle under the 64 MiB sample limit. Predictor rows span
+/// the full scan width. Lifted components share the bounding rectangle
+/// of their native crops.
+pub fn decode_region_into(
+    data: &[u8],
+    region: Region,
+    output: &mut [u16],
+    stride: usize,
+    layout: InterleaveMode,
+) -> Result<(), CodecError> {
+    DecodeImageOptions::default().decode_into(data, Some(region), output, stride, layout)
+}
+
+/// Like [decode_region_into] for streams of at most eight bits. The
+/// stride counts bytes and samples retain their original scale.
+pub fn decode_region_into_u8(
+    data: &[u8],
+    region: Region,
+    output: &mut [u8],
+    stride: usize,
+    layout: InterleaveMode,
+) -> Result<(), CodecError> {
+    DecodeImageOptions::default().decode_into_u8(data, Some(region), output, stride, layout)
+}
+
+impl DecodeImageOptions {
+    /// Decode tightly packed scans in codestream order, as in CharLS 3.
+    /// Equal-size components are packed together per pixel. Line scans with
+    /// unequal planes instead store native rows in scan component order,
+    /// repeating each component’s vertical sampling count of rows per MCU
+    /// and omitting final padding. Samples occupy one byte through 8 bits and two
+    /// native-endian bytes above 8 bits. Returns the number of bytes written.
+    /// Errors leave the output untouched.
+    pub fn decode_scan_order_into(
+        &self,
+        data: &[u8],
+        output: &mut [u8],
+    ) -> Result<usize, CodecError> {
+        let image = decode_sampled_image_with_options(data, self)?;
+        let bytes = usize::from(image.bits_per_sample.div_ceil(8));
+        let required = image.samples.len() * bytes;
+        if output.len() < required {
+            return Err(CodecError::InvalidData(
+                "short JPEG-LS scan destination".into(),
+            ));
+        }
+        let mut pos = 0;
+        let mut write = |value: u16| {
+            if bytes == 1 {
+                output[pos] = value as u8;
+            } else {
+                output[pos..pos + 2].copy_from_slice(&value.to_ne_bytes());
+            }
+            pos += bytes;
+        };
+        for scan in &image.scans {
+            let first = image.planes[scan.components[0]];
+            if scan.components.iter().any(|&i| {
+                let p = image.planes[i];
+                (p.width, p.height) != (first.width, first.height)
+            }) {
+                // Only line interleave permits unequal planes (T.87 B.4).
+                for mcu in 0..first.height.div_ceil(usize::from(first.sampling.1)) {
+                    for &component in &scan.components {
+                        let p = image.planes[component];
+                        let count = usize::from(p.sampling.1) * p.width;
+                        let start = p.offset + mcu * count;
+                        for &value in &image.samples[start..(start + count).min(p.end())] {
+                            write(value);
+                        }
+                    }
+                }
+            } else {
+                for pixel in 0..first.width * first.height {
+                    for &component in &scan.components {
+                        write(image.samples[image.planes[component].offset + pixel]);
+                    }
+                }
+            }
+        }
+        Ok(pos)
+    }
+
+    /// Decode a full frame or a rectangle with [decode_into] layout rules.
+    /// The byte limit counts expanded samples for a full frame and retained
+    /// native samples for a rectangle, at two bytes each. Errors leave the
+    /// destination unchanged.
+    pub fn decode_into(
+        &self,
+        data: &[u8],
+        region: Option<Region>,
+        output: &mut [u16],
+        stride: usize,
+        layout: InterleaveMode,
+    ) -> Result<(), CodecError> {
+        self.decode_strided(Decoder::new(data), region, output, stride, layout, |v| v)
+    }
+
+    /// Like [Self::decode_into] for up to eight bits. The temporary sample
+    /// buffer still uses two bytes per sample.
+    pub fn decode_into_u8(
+        &self,
+        data: &[u8],
+        region: Option<Region>,
+        output: &mut [u8],
+        stride: usize,
+        layout: InterleaveMode,
+    ) -> Result<(), CodecError> {
+        self.decode_strided(Decoder::new(data), region, output, stride, layout, |v| {
+            v as u8
+        })
+    }
+
+    /// Like [Self::decode_into], rejecting nonzero NEAR or point transforms
+    /// in any scan, even outside the selected rectangle.
+    pub fn decode_lossless_into(
+        &self,
+        data: &[u8],
+        region: Option<Region>,
+        output: &mut [u16],
+        stride: usize,
+        layout: InterleaveMode,
+    ) -> Result<(), CodecError> {
+        let mut decoder = Decoder::new(data);
+        decoder.require_lossless = true;
+        self.decode_strided(decoder, region, output, stride, layout, |v| v)
+    }
+
+    /// Like [Self::decode_lossless_into] for up to eight bits.
+    pub fn decode_lossless_into_u8(
+        &self,
+        data: &[u8],
+        region: Option<Region>,
+        output: &mut [u8],
+        stride: usize,
+        layout: InterleaveMode,
+    ) -> Result<(), CodecError> {
+        let mut decoder = Decoder::new(data);
+        decoder.require_lossless = true;
+        self.decode_strided(decoder, region, output, stride, layout, |v| v as u8)
+    }
+
+    fn decode_strided<T>(
+        &self,
+        mut decoder: Decoder<'_>,
+        region: Option<Region>,
+        output: &mut [T],
+        stride: usize,
+        layout: InterleaveMode,
+        convert: impl Fn(u16) -> T,
+    ) -> Result<(), CodecError> {
+        let max_bits = (size_of::<T>() * 8) as u32;
+        let (frame, presets, scan) = decoder.read_headers()?;
+        if frame.precision > max_bits {
+            return Err(CodecError::InvalidData(
+                "JPEG-LS precision exceeds destination word".into(),
+            ));
+        }
+        let n = frame.components;
+        let (left, top, w, h) = match region {
+            None => (0, 0, frame.width, frame.height),
+            Some(r) => {
+                r.validate(frame.width, frame.height)?;
+                (
+                    r.x as usize,
+                    r.y as usize,
+                    r.width as usize,
+                    r.height as usize,
+                )
+            }
+        };
+        layout.validate_stride(w, h, n, stride, output.len())?;
+        let mut windows = Vec::new();
+        let image = decoder.decode_frame_planes(
+            frame,
+            presets,
+            scan,
+            self,
+            region.is_none(),
+            region.map(|r| (r, &mut windows)),
+        )?;
+        let (mx, my) = image.planes.iter().fold((1, 1), |(x, y), p| {
+            (x.max(p.sampling.0), y.max(p.sampling.1))
+        });
+        for (c, p) in image.planes.iter().enumerate() {
+            let (sx, sy) = p.sampling;
+            let (x0, y0) = windows.get(c).map_or((0, 0), |w| (w.left, w.top));
+            for y in 0..h {
+                let src = p.offset + ((top + y) * usize::from(sy) / usize::from(my) - y0) * p.width;
+                let (start, step) = layout.row(w, h, n, stride, c, y);
+                let row = &image.samples[src..src + p.width];
+                if step == 1 && sx == mx {
+                    for (dest, &value) in output[start..start + w].iter_mut().zip(&row[left - x0..])
+                    {
+                        *dest = convert(value);
+                    }
+                } else {
+                    for x in 0..w {
+                        output[start + x * step] =
+                            convert(row[(left + x) * usize::from(sx) / usize::from(mx) - x0]);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Decode native planes with the default 64 MiB sample buffer limit.
 pub fn decode_sampled_image(data: &[u8]) -> Result<SampledImage, CodecError> {
     decode_sampled_image_with_options(data, &DecodeImageOptions::default())
@@ -201,9 +586,21 @@ pub fn decode_image(data: &[u8]) -> Result<DecodedImage, CodecError> {
     decode_image_with_options(data, &DecodeImageOptions::default())
 }
 
+/// Decode and borrow APPn and COM payloads in stream order, including
+/// recognized APP8 color transforms. The sample limit excludes metadata.
+pub fn decode_image_with_metadata<'a>(
+    data: &'a [u8],
+    opts: &DecodeImageOptions,
+) -> Result<(DecodedImage, Vec<crate::MetadataSegment<'a>>), CodecError> {
+    let mut decoder = Decoder::new(data);
+    decoder.metadata = Some(Vec::new());
+    let image = expand_image(decoder.decode_planes(opts, true)?)?;
+    Ok((image, decoder.metadata.unwrap_or_default()))
+}
+
 /// Limits for decoding images whose geometry comes from the stream.
-/// The limit counts all output samples, including every component, at two
-/// bytes per sample. It excludes input bytes, scan metadata and working buffers.
+/// The limit counts decoded samples at two bytes each. Region reads count
+/// only retained native samples. It excludes input bytes, scan metadata and working buffers.
 #[derive(Debug, Clone, Copy)]
 pub struct DecodeImageOptions {
     /// Maximum decoded sample-buffer size in bytes. Default: 64 MiB.
@@ -275,6 +672,10 @@ fn expand_image(mut img: SampledImage) -> Result<DecodedImage, CodecError> {
 
 #[derive(Default)]
 struct MappingState {
+    catalog: Option<Vec<TableDefinition>>,
+    allow_missing: bool,
+    selectors: Vec<u8>,
+    maxima: Vec<i32>,
     available: std::collections::BTreeMap<u8, crate::MappingTable>,
     selected: Vec<Option<crate::MappingTable>>,
 }
@@ -291,38 +692,137 @@ pub fn decode_mapped_image_with_options(
     opts: &DecodeImageOptions,
     external: &[crate::MappingTable],
 ) -> Result<crate::MappedImage, CodecError> {
+    let indexed = decode_indexed(data, opts, Some(external), None)?;
+    Ok(crate::MappedImage {
+        image: indexed.image,
+        tables: indexed.tables,
+    })
+}
+
+/// Native samples and mapping selections captured at each scan's start.
+/// Nonzero selectors denote indices even when no table has arrived yet.
+#[derive(Debug)]
+pub struct IndexedImage {
+    image: SampledImage,
+    selectors: Vec<u8>,
+    maxima: Vec<i32>,
+    tables: Vec<Option<crate::MappingTable>>,
+}
+
+impl IndexedImage {
+    /// Native planes in frame order, before lookup.
+    pub fn image(&self) -> &SampledImage {
+        &self.image
+    }
+
+    /// Table ID per component in frame order. Zero denotes an unmapped plane.
+    pub fn selectors(&self) -> &[u8] {
+        &self.selectors
+    }
+
+    /// Supply missing definitions without decoding entropy again. A table
+    /// embedded before a scan takes precedence for that scan only.
+    pub fn resolve(
+        mut self,
+        external: &[crate::MappingTable],
+    ) -> Result<crate::MappedImage, CodecError> {
+        let available = crate::mapping::unique(external.iter())?;
+        for (i, &id) in self.selectors.iter().enumerate() {
+            if id != 0 && self.tables[i].is_none() {
+                let table = *available.get(&id).ok_or_else(|| missing_table(id))?;
+                table.validate(self.maxima[i])?;
+                self.tables[i] = Some(table.clone());
+            }
+        }
+        Ok(crate::MappedImage {
+            image: self.image,
+            tables: self.tables,
+        })
+    }
+}
+
+fn missing_table(id: u8) -> CodecError {
+    CodecError::InvalidData(format!("undefined mapping table {id}"))
+}
+
+/// Decode indices before external mapping tables are available.
+pub fn decode_indices(data: &[u8]) -> Result<IndexedImage, CodecError> {
+    decode_indices_with_options(data, &DecodeImageOptions::default())
+}
+
+/// Decode native indices under a caller-supplied sample budget.
+pub fn decode_indices_with_options(
+    data: &[u8],
+    opts: &DecodeImageOptions,
+) -> Result<IndexedImage, CodecError> {
+    decode_indexed(data, opts, None, None)
+}
+
+pub(crate) fn mapping_ranges(data: &[u8]) -> Result<Vec<TableDefinition>, CodecError> {
+    let mut definitions = Vec::new();
+    decode_indexed(data, &Default::default(), Some(&[]), Some(&mut definitions))?;
+    Ok(definitions)
+}
+
+fn decode_indexed(
+    data: &[u8],
+    opts: &DecodeImageOptions,
+    external: Option<&[crate::MappingTable]>,
+    definitions: Option<&mut Vec<TableDefinition>>,
+) -> Result<IndexedImage, CodecError> {
     let mut decoder = Decoder::new(data);
-    let available = crate::mapping::unique(external.iter())?
+    let available = crate::mapping::unique(external.unwrap_or_default().iter())?
         .into_iter()
         .map(|(id, table)| (id, table.clone()))
         .collect();
     decoder.mappings = Some(MappingState {
         available,
-        selected: Vec::new(),
+        allow_missing: external.is_none(),
+        catalog: definitions.is_some().then(Vec::new),
+        ..Default::default()
     });
     let image = decoder.decode_planes(opts, false)?;
-    let tables = decoder.mappings.unwrap().selected;
-    for (plane, table) in image.planes.iter().zip(&tables) {
-        if let Some(table) = table {
-            if image.samples[plane.offset..plane.end()]
+    let state = decoder.mappings.unwrap();
+    // A later MAXVAL change cannot enlarge the table selected at scan start.
+    for (i, plane) in image.planes.iter().enumerate() {
+        if state.selectors[i] != 0
+            && image.samples[plane.offset..plane.end()]
                 .iter()
-                .any(|&index| table.entry(index).is_none())
-            {
-                return Err(CodecError::InvalidData("mapping index out of range".into()));
-            }
+                .any(|&index| i32::from(index) > state.maxima[i])
+        {
+            return Err(CodecError::InvalidData("mapping index out of range".into()));
         }
     }
-    Ok(crate::MappedImage { image, tables })
+    if let Some(out) = definitions {
+        *out = state.catalog.unwrap();
+    }
+    Ok(IndexedImage {
+        image,
+        selectors: state.selectors,
+        maxima: state.maxima,
+        tables: state.selected,
+    })
 }
 
 /// Read standalone mapping tables (T.87 C.4), sorted by table ID.
 pub fn decode_mapping_tables(data: &[u8]) -> Result<Vec<crate::MappingTable>, CodecError> {
+    let mut tables = std::collections::BTreeMap::new();
+    standalone_tables(data, |table| {
+        tables.insert(table.id(), table);
+    })?;
+    Ok(tables.into_values().collect())
+}
+
+fn standalone_tables(
+    data: &[u8],
+    mut visit: impl FnMut(crate::MappingTable),
+) -> Result<(), CodecError> {
     let mut decoder = Decoder::new(data);
     decoder.expect_marker(MARKER_SOI)?;
-    let mut tables = std::collections::BTreeMap::new();
+    let mut seen = false;
     loop {
         match decoder.read_marker_code()? {
-            MARKER_EOI if !tables.is_empty() => return Ok(tables.into_values().collect()),
+            MARKER_EOI if seen => return Ok(()),
             MARKER_LSE => {
                 let length = usize::from(decoder.read_u16be()?);
                 if length < 6 || decoder.read_byte()? != 2 {
@@ -331,15 +831,12 @@ pub fn decode_mapping_tables(data: &[u8]) -> Result<Vec<crate::MappingTable>, Co
                     ));
                 }
                 let table = decoder.read_mapping_table(length - 2)?;
-                tables.insert(table.id(), table);
+                visit(table);
+                seen = true;
             }
             0xffe0..=0xffef | 0xfffe => {
-                let length = usize::from(decoder.read_u16be()?);
-                decoder.skip(
-                    length
-                        .checked_sub(2)
-                        .ok_or_else(|| CodecError::InvalidData("invalid marker length".into()))?,
-                )?;
+                let payload = decoder.payload_len()?;
+                decoder.skip(payload)?;
             }
             _ => {
                 return Err(CodecError::InvalidData(
@@ -362,6 +859,7 @@ struct Decoder<'a> {
     data: &'a [u8],
     pos: usize,
     restart_rows: usize,
+    metadata: Option<Vec<crate::MetadataSegment<'a>>>,
     require_lossless: bool,
     mappings: Option<MappingState>,
     extended_dimensions: Option<(usize, usize)>,
@@ -383,6 +881,7 @@ impl<'a> Decoder<'a> {
             coding: None,
             fixed_start: false,
             lifting: None,
+            metadata: None,
             require_lossless: false,
             mappings: None,
             extended_dimensions: None,
@@ -447,13 +946,24 @@ impl<'a> Decoder<'a> {
         Ok(0xff00 | u16::from(b))
     }
 
+    fn payload_len(&mut self) -> Result<usize, CodecError> {
+        // The segment length includes its own two bytes.
+        usize::from(self.read_u16be()?)
+            .checked_sub(2)
+            .ok_or_else(|| CodecError::InvalidData("invalid marker length".into()))
+    }
+
     fn read_marker(&mut self) -> Result<(u16, usize), CodecError> {
         let marker = self.read_marker_code()?;
-        let length = self.read_u16be()? as usize;
-        // Length field includes its own 2 bytes.
-        let payload = length
-            .checked_sub(2)
-            .ok_or_else(|| CodecError::InvalidData("invalid marker length".into()))?;
+        let payload = self.payload_len()?;
+        if let Some(metadata) = &mut self.metadata {
+            let bytes = self.data[self.pos..]
+                .get(..payload)
+                .ok_or_else(|| CodecError::InvalidData("truncated marker payload".into()))?;
+            if let Some(segment) = metadata_segment(marker, bytes) {
+                metadata.push(segment);
+            }
+        }
         Ok((marker, payload))
     }
 
@@ -700,12 +1210,14 @@ impl<'a> Decoder<'a> {
                 Ok(())
             }
             2 if self.mappings.is_some() => {
+                // FF F8, two length bytes and the LSE identifier have been read.
+                let start = self.pos - 5;
                 let table = self.read_mapping_table(payload_len)?;
-                self.mappings
-                    .as_mut()
-                    .unwrap()
-                    .available
-                    .insert(table.id(), table);
+                let state = self.mappings.as_mut().unwrap();
+                if let Some(catalog) = &mut state.catalog {
+                    catalog.push((start..self.pos, table.clone()));
+                }
+                state.available.insert(table.id(), table);
                 Ok(())
             }
             3 => Err(CodecError::InvalidData(
@@ -822,65 +1334,77 @@ impl<'a> Decoder<'a> {
         Ok(())
     }
 
+    // Skip stuffed entropy bytes, restart markers and in-scan LSE changes.
+    fn scan_end(&mut self) -> Result<usize, CodecError> {
+        loop {
+            let Some(offset) = self.data[self.pos..].iter().position(|&v| v == 0xff) else {
+                return Err(CodecError::InvalidData(
+                    "missing JPEG-LS scan terminator".into(),
+                ));
+            };
+            self.pos += offset;
+            let start = self.pos;
+            match self.read_marker_code()? {
+                0xff00..=0xff7f | 0xffd0..=0xffd7 => continue,
+                MARKER_LSE
+                    if self.extended
+                        && matches!(self.data.get(self.pos..), Some([0, 9, 6, ..])) =>
+                {
+                    self.skip(9)?;
+                    let mut presets = BitReader::new(&self.data[self.pos..]);
+                    presets.near_presets()?;
+                    self.skip(presets.pos())?;
+                    continue;
+                }
+                MARKER_LSE
+                    if self.extended
+                        && matches!(self.data.get(self.pos..), Some([0, 7, 9 | 10, ..])) =>
+                {
+                    self.skip(7)?;
+                    continue;
+                }
+                _ => {
+                    self.pos = start;
+                    return Ok(start);
+                }
+            }
+        }
+    }
+
     /// Resolve a zero Y before allocating. JPEG-LS stuffs a zero high bit
     /// after entropy FF bytes. RST markers are part of the current scan.
     fn deferred_height(&mut self, width: usize) -> Result<usize, CodecError> {
         let mut reader = Self::new(self.data);
         reader.pos = self.pos;
-        loop {
-            let Some(offset) = self.data[reader.pos..].iter().position(|&v| v == 0xff) else {
+        reader.extended = self.extended;
+        let start = reader.scan_end()?;
+        let height = match reader.read_marker_code()? {
+            MARKER_DNL => {
+                let length = usize::from(reader.read_u16be()?);
+                if !(4..=6).contains(&length) {
+                    return Err(CodecError::InvalidData("invalid JPEG-LS DNL length".into()));
+                }
+                reader.read_unsigned(length - 2)?
+            }
+            MARKER_LSE => {
+                let length = usize::from(reader.read_u16be()?);
+                if length < 4 || reader.read_byte()? != 4 {
+                    return Err(CodecError::InvalidData("expected LSE dimensions".into()));
+                }
+                let (x, y) = reader.read_dimensions(length - 2)?;
+                if x != width {
+                    return Err(CodecError::InvalidData("LSE changes scan width".into()));
+                }
+                y
+            }
+            _ => {
                 return Err(CodecError::InvalidData(
-                    "missing JPEG-LS height marker".into(),
-                ));
-            };
-            reader.pos += offset;
-            let start = reader.pos;
-            let height = match reader.read_marker_code()? {
-                0xff00..=0xff7f | 0xffd0..=0xffd7 => continue,
-                MARKER_LSE
-                    if self.extended
-                        && matches!(reader.data.get(reader.pos..), Some([0, 9, 6, ..])) =>
-                {
-                    reader.skip(9)?;
-                    let mut presets = BitReader::new(&reader.data[reader.pos..]);
-                    presets.near_presets()?;
-                    reader.skip(presets.pos())?;
-                    continue;
-                }
-                MARKER_LSE
-                    if self.extended
-                        && matches!(reader.data.get(reader.pos..), Some([0, 7, 9 | 10, ..])) =>
-                {
-                    reader.skip(7)?;
-                    continue;
-                }
-                MARKER_DNL => {
-                    let length = usize::from(reader.read_u16be()?);
-                    if !(4..=6).contains(&length) {
-                        return Err(CodecError::InvalidData("invalid JPEG-LS DNL length".into()));
-                    }
-                    reader.read_unsigned(length - 2)?
-                }
-                MARKER_LSE => {
-                    let length = usize::from(reader.read_u16be()?);
-                    if length < 4 || reader.read_byte()? != 4 {
-                        return Err(CodecError::InvalidData("expected LSE dimensions".into()));
-                    }
-                    let (x, y) = reader.read_dimensions(length - 2)?;
-                    if x != width {
-                        return Err(CodecError::InvalidData("LSE changes scan width".into()));
-                    }
-                    y
-                }
-                _ => {
-                    return Err(CodecError::InvalidData(
-                        "expected DNL or LSE dimensions at end of first scan".into(),
-                    ))
-                }
-            };
-            self.height_marker = Some(start..reader.pos);
-            return Ok(height);
-        }
+                    "expected DNL or LSE dimensions at end of first scan".into(),
+                ))
+            }
+        };
+        self.height_marker = Some(start..reader.pos);
+        Ok(height)
     }
 
     fn finish_scan(&mut self, end: usize) -> Result<(), CodecError> {
@@ -929,6 +1453,21 @@ impl<'a> Decoder<'a> {
 
     fn read_headers(&mut self) -> Result<(FrameHeader, PresetParameters, ScanHeader), CodecError> {
         self.expect_marker(MARKER_SOI)?;
+        let spiff = crate::spiff::inspect(self.data)?;
+        if let Some((_, image)) = &spiff {
+            // The embedded SOI is part of the final APP8 segment. Preserve
+            // directory bytes for metadata callers without interpreting a
+            // directory tag such as "mrfx" as a color transform.
+            let end = self.data.len() - image.len() + 2;
+            if self.metadata.is_some() {
+                while self.pos < end {
+                    let (_, len) = self.read_marker()?;
+                    self.skip(len)?;
+                }
+            } else {
+                self.pos = end;
+            }
+        }
 
         let mut frame: Option<FrameHeader> = None;
         let mut presets = PresetParameters::default();
@@ -990,6 +1529,14 @@ impl<'a> Decoder<'a> {
         }
         crate::image_area(frame.width, frame.height)?;
 
+        if let Some((header, _)) = spiff {
+            header.validate(
+                frame.width as u32,
+                frame.height as u32,
+                frame.precision as u8,
+                frame.components,
+            )?;
+        }
         Ok((frame, presets, scan))
     }
 
@@ -1053,7 +1600,7 @@ impl<'a> Decoder<'a> {
             if width.is_some() && height.is_some() {
                 opts.max_decoded_bytes = frame.width * frame.height * size_of::<u16>();
             }
-            let image = self.decode_frame_planes(frame, presets, scan, &opts, true)?;
+            let image = self.decode_frame_planes(frame, presets, scan, &opts, true, None)?;
             return Ok((image.samples, image.width, image.height));
         }
 
@@ -1099,7 +1646,7 @@ impl<'a> Decoder<'a> {
         expand: bool,
     ) -> Result<SampledImage, CodecError> {
         let (frame, presets, first_scan) = self.read_headers()?;
-        self.decode_frame_planes(frame, presets, first_scan, opts, expand)
+        self.decode_frame_planes(frame, presets, first_scan, opts, expand, None)
     }
 
     fn decode_frame_planes(
@@ -1109,6 +1656,7 @@ impl<'a> Decoder<'a> {
         first_scan: ScanHeader,
         opts: &DecodeImageOptions,
         expand: bool,
+        region: Option<(Region, &mut Vec<window::Window>)>,
     ) -> Result<SampledImage, CodecError> {
         let mut near = first_scan.near;
         let mut max_val = presets.validate(frame.precision, near)?;
@@ -1119,7 +1667,23 @@ impl<'a> Decoder<'a> {
         self.transform
             .validate(components, frame.precision, near, first_scan.ilv as u8)?;
         let planes = crate::sampling::layout(w, h, &frame.sampling, self.transform)?;
-        let stored = planes[components - 1].end();
+        let mut empty = Vec::new();
+        let (crop, windows) = match region {
+            Some((r, windows)) => {
+                if windows.is_empty() {
+                    *windows = window::windows(&planes, r);
+                    if let Some(lifting) = &self.lifting {
+                        window::align_lifting(windows, &planes, &frame.component_ids, lifting)?;
+                    }
+                }
+                (Some(r), windows)
+            }
+            None => (None, &mut empty),
+        };
+        let late_lifting = self.lifting.is_none();
+        let stored = windows
+            .last()
+            .map_or_else(|| planes[components - 1].end(), |p| p.plane.end());
         let count = if expand {
             (w * h)
                 .checked_mul(components)
@@ -1143,8 +1707,11 @@ impl<'a> Decoder<'a> {
         samples.resize(stored, 0u16);
         if let Some(state) = &mut self.mappings {
             state.selected.resize(components, None);
+            state.selectors.resize(components, 0);
+            state.maxima.resize(components, 0);
         }
         let mut maxima = vec![0; components];
+        let mut peaks = vec![0u16; windows.len()];
         let mut seen = vec![false; components];
         let mut scan = first_scan;
 
@@ -1163,29 +1730,19 @@ impl<'a> Decoder<'a> {
                     .validate(components, frame.precision, scan.near, scan.ilv as u8)?;
                 near = near.max(scan.near);
             }
-            let mut spec = ScanSpec {
-                point_transform: scan.point_transform,
-                components: Vec::with_capacity(scan.ids.len()),
-                interleave_mode: scan.ilv,
-                near: scan.near as u8,
-            };
-            for (&id, &selector) in scan.ids.iter().zip(&scan.selectors) {
-                let index = frame
-                    .component_ids
-                    .iter()
-                    .position(|&v| v == id)
-                    .ok_or_else(|| {
-                        CodecError::InvalidData("unknown SOS component selector".into())
-                    })?;
+            let spec = scan.spec(&frame)?;
+            for (&index, &selector) in spec.components.iter().zip(&scan.selectors) {
                 if selector != 0 {
                     let state = self.mappings.as_mut().unwrap();
-                    let table = state.available.get(&selector).ok_or_else(|| {
-                        CodecError::InvalidData(format!("undefined mapping table {selector}"))
-                    })?;
-                    table.validate(max_val)?;
-                    state.selected[index] = Some(table.clone());
+                    state.selectors[index] = selector;
+                    state.maxima[index] = max_val;
+                    if let Some(table) = state.available.get(&selector) {
+                        table.validate(max_val)?;
+                        state.selected[index] = Some(table.clone());
+                    } else if !state.allow_missing {
+                        return Err(missing_table(selector));
+                    }
                 }
-                spec.components.push(index);
             }
             let order = spec.planes(&planes, &mut seen)?;
             scan_coding.push(self.coding.unwrap_or_default());
@@ -1209,10 +1766,15 @@ impl<'a> Decoder<'a> {
                 scan_extensions.last_mut()
             };
             let scan_start = self.pos;
+            let output = ScanOutput {
+                samples: &mut samples,
+                windows,
+                peaks: (self.extended || scan.point_transform != 0).then_some(&mut peaks),
+            };
             let (consumed, bound) = if ctx.arithmetic {
                 crate::arithmetic_scan::decode(
                     &self.data[scan_start..],
-                    &mut samples,
+                    output,
                     &order,
                     ctx,
                     scan.ilv as u8,
@@ -1221,7 +1783,7 @@ impl<'a> Decoder<'a> {
                 )?
             } else {
                 let mut br = BitReader::new(&self.data[scan_start..]);
-                let bound = Scan::Decode(&mut br, &mut samples)
+                let bound = Scan::Decode(&mut br, output)
                     .process(&order, ctx, scan.ilv as u8, self.restart_rows, metadata)
                     .map_err(|e| scan_error(e, scan_start + br.pos()))?;
                 (br.marker_pos(), bound)
@@ -1229,17 +1791,47 @@ impl<'a> Decoder<'a> {
             for &index in &spec.components {
                 maxima[index] = bound.max_val;
             }
-            scans.push(spec);
             scan.near = i32::from(bound.near);
             near = near.max(scan.near);
             self.finish_scan(scan_start + consumed)?;
-            for plane in &order {
+            for &index in &spec.components {
+                if let Some(peak) = peaks.get_mut(index) {
+                    scan.restore(std::slice::from_mut(peak), frame.precision)?;
+                    // Inverse lifting checks residuals against MAXTRANS. Include
+                    // discarded values even when LSE 13 arrives in a later scan.
+                    maxima[index] = maxima[index].max(i32::from(*peak));
+                }
+                let plane = windows.get(index).map_or(planes[index], |p| p.plane);
                 scan.restore(&mut samples[plane.offset..plane.end()], frame.precision)?;
             }
+            scans.push(spec);
             decoded += order.len();
         }
         self.expect_eoi()?;
 
+        // An LSE 13 may first appear between scans. Retry only if the
+        // transformed components need different crop origins.
+        if let (true, Some(r), Some(lifting)) = (late_lifting, crop, self.lifting.as_ref()) {
+            if window::align_lifting(windows, &planes, &frame.component_ids, lifting)? {
+                drop(samples);
+                let mut decoder = Decoder::new(self.data);
+                decoder.require_lossless = self.require_lossless;
+                let (frame, presets, scan) = decoder.read_headers()?;
+                return decoder.decode_frame_planes(
+                    frame,
+                    presets,
+                    scan,
+                    opts,
+                    false,
+                    Some((r, windows)),
+                );
+            }
+        }
+        let planes = if windows.is_empty() {
+            planes
+        } else {
+            windows.iter().map(|w| w.plane).collect()
+        };
         if let Some(lifting) = &self.lifting {
             if !self.extended || self.transform != crate::ColorTransform::None {
                 return Err(CodecError::InvalidData(
@@ -1316,6 +1908,118 @@ mod tests {
     use super::*;
     use crate::encode::{encode_image, encode_scan_t87, encode_with_options};
     use crate::{EncodeOptions, Profile};
+
+    #[test]
+    fn lifted_region_fits_one_pixel_budget_even_with_late_transform() {
+        let opts = EncodeOptions {
+            precision: Some(8),
+            lifting_transform: Some(crate::LiftingTransform {
+                maximum: 255,
+                steps: [2, 1]
+                    .map(|component| crate::LiftingStep {
+                        component,
+                        centered: true,
+                        shift: 1,
+                        weights: vec![1],
+                    })
+                    .into(),
+            }),
+            ..Default::default()
+        };
+        let mut bytes = Vec::new();
+        encode_image(&[1, 2, 3, 4, 5, 6, 7, 8], 2, 2, 2, &opts, &mut bytes).unwrap();
+        let marker = bytes
+            .windows(5)
+            .position(|w| w == [255, 248, 0, 14, 13])
+            .unwrap();
+        let transform: Vec<_> = bytes.drain(marker..marker + 16).collect();
+        let last = bytes.windows(2).rposition(|w| w == [255, 218]).unwrap();
+        bytes.splice(last..last, transform);
+        let budget = DecodeImageOptions {
+            max_decoded_bytes: 4,
+        };
+        assert!(Decoder::new(&bytes).decode_planes(&budget, false).is_err());
+        let mut decoder = Decoder::new(&bytes);
+        let (frame, presets, scan) = decoder.read_headers().unwrap();
+        let crop = decoder
+            .decode_frame_planes(
+                frame,
+                presets,
+                scan,
+                &budget,
+                false,
+                Some((
+                    Region {
+                        x: 1,
+                        y: 1,
+                        width: 1,
+                        height: 1,
+                    },
+                    &mut Vec::new(),
+                )),
+            )
+            .unwrap();
+        assert_eq!(crop.samples, [4, 8]);
+    }
+
+    #[test]
+    fn lifted_odd_grid_uses_shared_native_crop() {
+        let opts = EncodeOptions {
+            precision: Some(8),
+            lifting_transform: Some(crate::LiftingTransform {
+                maximum: 255,
+                steps: [2, 1]
+                    .map(|component| crate::LiftingStep {
+                        component,
+                        centered: true,
+                        shift: 1,
+                        weights: vec![1],
+                    })
+                    .into(),
+            }),
+            ..Default::default()
+        };
+        let samples: Vec<u16> = (0..18).map(|i| 7 * i).collect();
+        let mut bytes = Vec::new();
+        crate::encode_sampled_image(&samples, 3, 3, &[(4, 3), (3, 4)], &opts, &mut bytes).unwrap();
+        let region = Region {
+            x: 1,
+            y: 1,
+            width: 1,
+            height: 1,
+        };
+        let check = |bytes: &[u8]| {
+            let mut out = [0; 2];
+            decode_region_into(bytes, region, &mut out, 1, crate::InterleaveMode::Planar).unwrap();
+            assert_eq!(out, [samples[1], samples[12]]);
+            // Both components need the 2 x 2 bounding box, not the 3 x 3 frame.
+            for limit in [15, 16] {
+                let mut decoder = Decoder::new(bytes);
+                let (frame, presets, scan) = decoder.read_headers().unwrap();
+                let budget = DecodeImageOptions {
+                    max_decoded_bytes: limit,
+                };
+                let crop = decoder.decode_frame_planes(
+                    frame,
+                    presets,
+                    scan,
+                    &budget,
+                    false,
+                    Some((region, &mut Vec::new())),
+                );
+                assert_eq!(crop.is_ok(), limit == 16);
+            }
+        };
+        check(&bytes);
+        let marker = bytes
+            .windows(5)
+            .position(|w| w == [255, 248, 0, 14, 13])
+            .unwrap();
+        let transform: Vec<_> = bytes.drain(marker..marker + 16).collect();
+        let last = bytes.windows(2).rposition(|w| w == [255, 218]).unwrap();
+        bytes.splice(last..last, transform);
+        check(&bytes);
+    }
 
     fn roundtrip(pixels: &[u16], w: u32, h: u32) -> Vec<u16> {
         let mut buf = Vec::new();

@@ -1,6 +1,6 @@
 //! Full JPEG Lossless encoding pipeline.
 //!
-//! Writes a complete JPEG Lossless bitstream with SOI, APP0, SOF3, DHT, SOS,
+//! Writes a complete JPEG Lossless bitstream with SOI, optional color metadata, SOF3, DHT, SOS,
 //! entropy-coded scan data, and EOI markers.
 
 use std::io::Write;
@@ -20,6 +20,7 @@ const MARKER_SOF3: u16 = 0xFFC3;
 const MARKER_DHT: u16 = 0xFFC4;
 const MARKER_SOS: u16 = 0xFFDA;
 const MARKER_APP0: u16 = 0xFFE0;
+const MARKER_APP14: u16 = 0xFFEE;
 const MARKER_DNL: u16 = 0xFFDC;
 const MARKER_DRI: u16 = 0xFFDD;
 
@@ -38,6 +39,20 @@ pub struct ScanSpec {
     pub point_transform: u8,
     /// MCU rows per restart interval. Zero disables restarts.
     pub restart_interval_rows: u16,
+}
+
+/// Color metadata for a lossless JPEG image. No sample conversion is performed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ColorMarker {
+    /// Write JFIF 1.01 for grayscale and omit color markers for other inputs.
+    #[default]
+    Auto,
+    /// Omit both JFIF and Adobe markers.
+    None,
+    /// Label grayscale or YCbCr samples with a thumbnail-free JFIF APP0.
+    Jfif(crate::JfifHeader),
+    /// Label RGB, CMYK, YCbCr or YCCK samples with Adobe APP14.
+    Adobe(crate::AdobeHeader),
 }
 
 /// Options controlling JPEG Lossless (T.81 Annex H) encoding.
@@ -71,6 +86,10 @@ pub struct EncodeOptions {
     pub optimize_huffman: bool,
     /// Write the height in a DNL segment after the first scan instead of SOF3.
     pub defer_height: bool,
+    /// Select the APP0 or APP14 marker immediately following SOI.
+    pub color_marker: ColorMarker,
+    metadata: Vec<u8>,
+    has_icc: bool,
 }
 
 impl Default for EncodeOptions {
@@ -84,6 +103,9 @@ impl Default for EncodeOptions {
             scans: Vec::new(),
             optimize_huffman: false,
             defer_height: false,
+            color_marker: ColorMarker::Auto,
+            metadata: Vec::new(),
+            has_icc: false,
         }
     }
 }
@@ -91,6 +113,43 @@ impl Default for EncodeOptions {
 // ---------------------------------------------------------------------------
 // Public API
 // ---------------------------------------------------------------------------
+
+impl EncodeOptions {
+    /// Append an APP or comment segment after the color marker, in call order.
+    /// Pass the marker code without FF and at most 65,533 bytes of payload.
+    /// Configure JFIF and Adobe via [Self::color_marker] and ICC via
+    /// [Self::add_icc_profile] to avoid conflicting headers.
+    pub fn add_marker(&mut self, code: u8, payload: &[u8]) -> Result<(), CodecError> {
+        if (code == 0xe0 && payload.starts_with(b"JFIF\0"))
+            || (code == 0xee && payload.starts_with(b"Adobe"))
+            || (code == 0xe2 && payload.starts_with(crate::markers::ICC))
+        {
+            return Err(CodecError::InvalidData(
+                "reserved JPEG color metadata".into(),
+            ));
+        }
+        crate::markers::append_marker(&mut self.metadata, code, payload)
+    }
+
+    /// Embed one nonempty ICC profile in up to 255 numbered APP2 segments.
+    /// The bytes are stored as supplied, without transforming the samples.
+    pub fn add_icc_profile(&mut self, profile: &[u8]) -> Result<(), CodecError> {
+        if self.has_icc {
+            return Err(CodecError::InvalidData(
+                "JPEG already contains an ICC profile".into(),
+            ));
+        }
+        crate::markers::append_icc(&mut self.metadata, profile)?;
+        self.has_icc = true;
+        Ok(())
+    }
+
+    /// Remove added APP segments, comments and ICC data, keeping [Self::color_marker].
+    pub fn clear_metadata(&mut self) {
+        self.metadata.clear();
+        self.has_icc = false;
+    }
+}
 
 /// Encode a 16-bit grayscale image into JPEG Lossless format using default
 /// options (predictor 1, no point transform, 16-bit precision, no restarts).
@@ -131,8 +190,18 @@ pub fn encode_with_options(
     )
 }
 
-/// Write a full-resolution RGB SOF3 image. The component IDs
-/// specify RGB and no JPEG color transform is applied.
+fn triplet_ids(marker: ColorMarker) -> &'static [u8; 3] {
+    match marker {
+        ColorMarker::Jfif(_) | ColorMarker::Adobe(crate::AdobeHeader { transform: 1, .. }) => {
+            &[1, 2, 3]
+        }
+        _ => b"RGB",
+    }
+}
+
+/// Write full-resolution SOF3 triplets. Explicit YCbCr markers select
+/// numeric component IDs 1, 2, 3. Otherwise the IDs are R, G, B.
+/// Supply samples in the selected color space. No conversion is applied.
 pub fn encode_rgb(
     pixels: &[[u16; 3]],
     width: u32,
@@ -141,10 +210,137 @@ pub fn encode_rgb(
     w: &mut dyn Write,
 ) -> Result<(), CodecError> {
     encode_components(
-        b"RGB",
+        triplet_ids(opts.color_marker),
         &[(1, 1); 3],
         |_| pixels.len(),
         |c, i| pixels[i][c],
+        width,
+        height,
+        opts,
+        TableMode::Inline,
+        w,
+    )
+}
+
+/// Encode full-resolution interleaved samples without copying the input.
+/// Component IDs give the channel order within each pixel. Use `&[1]`
+/// for grayscale or `b"RGB"` to match [encode_rgb]. As in [crate::decode_into],
+/// `stride` counts u16 samples. Padding is ignored and optional on the last row.
+/// For more than four components use separate scans or a custom scan schedule.
+pub fn encode_strided(
+    pixels: &[u16],
+    width: u32,
+    height: u32,
+    component_ids: &[u8],
+    stride: usize,
+    opts: &EncodeOptions,
+    w: &mut dyn Write,
+) -> Result<(), CodecError> {
+    encode_rows(pixels, width, height, component_ids, stride, opts, w)
+}
+
+/// Like [encode_strided] for byte samples, with the stride in bytes.
+/// Set [EncodeOptions::precision] to 2 through 8. The default is 16.
+pub fn encode_strided_u8(
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    component_ids: &[u8],
+    stride: usize,
+    opts: &EncodeOptions,
+    w: &mut dyn Write,
+) -> Result<(), CodecError> {
+    check_byte_precision(opts)?;
+    encode_rows(pixels, width, height, component_ids, stride, opts, w)
+}
+
+fn check_byte_precision(opts: &EncodeOptions) -> Result<(), CodecError> {
+    if !(2..=8).contains(&opts.precision) {
+        return Err(CodecError::InvalidParameter {
+            name: "precision",
+            value: i64::from(opts.precision),
+            allowed: "2..=8 for byte buffers",
+        });
+    }
+    Ok(())
+}
+
+impl crate::PackedRgb {
+    /// Encode packed rows as three lossless RGB components in frame order.
+    /// Dimensions are (width, height). Alpha and row padding are ignored.
+    pub fn encode(
+        self,
+        pixels: &[u16],
+        dimensions: (u32, u32),
+        opts: &EncodeOptions,
+        w: &mut dyn Write,
+    ) -> Result<(), CodecError> {
+        self.encode_packed(pixels, dimensions, opts, w)
+    }
+
+    /// Like [Self::encode] for byte samples. Set [EncodeOptions::precision]
+    /// to 2 through 8.
+    pub fn encode_u8(
+        self,
+        pixels: &[u8],
+        dimensions: (u32, u32),
+        opts: &EncodeOptions,
+        w: &mut dyn Write,
+    ) -> Result<(), CodecError> {
+        check_byte_precision(opts)?;
+        self.encode_packed(pixels, dimensions, opts, w)
+    }
+
+    fn encode_packed<T: Copy + Into<u16>>(
+        self,
+        pixels: &[T],
+        (width, height): (u32, u32),
+        opts: &EncodeOptions,
+        w: &mut dyn Write,
+    ) -> Result<(), CodecError> {
+        let stride = self.checked_stride(width, height, pixels.len())?;
+        let (cols, rows) = (width as usize, height as usize);
+        let offsets = self.format.rgb_offsets();
+        let channels = self.format.channels();
+        encode_components(
+            triplet_ids(opts.color_marker),
+            &[(1, 1); 3],
+            |_| cols * rows,
+            |c, i| {
+                let row = self.row_start(i / cols, rows, stride);
+                pixels[row + (i % cols) * channels + offsets[c]].into()
+            },
+            width,
+            height,
+            opts,
+            TableMode::Inline,
+            w,
+        )
+    }
+}
+
+fn encode_rows<T: Copy + Into<u16>>(
+    pixels: &[T],
+    width: u32,
+    height: u32,
+    component_ids: &[u8],
+    stride: usize,
+    opts: &EncodeOptions,
+    w: &mut dyn Write,
+) -> Result<(), CodecError> {
+    let cols = width as usize;
+    let rows = height as usize;
+    let n = component_ids.len();
+    crate::strided_len(cols, rows, n, stride)
+        .filter(|&len| len <= pixels.len())
+        .ok_or_else(|| {
+            CodecError::InvalidData("invalid JPEG input dimensions, stride or buffer length".into())
+        })?;
+    encode_components(
+        component_ids,
+        &[(1, 1); 255][..n],
+        |_| cols * rows,
+        |c, i| pixels[i / cols * stride + (i % cols) * n + c].into(),
         width,
         height,
         opts,
@@ -420,10 +616,8 @@ fn encode_components(
 
     let mut tables = Vec::new();
 
-    write_marker(w, MARKER_SOI)?;
-    if ids.len() == 1 {
-        write_app0(w)?;
-    }
+    write_image_start(w, ids.len(), opts.color_marker)?;
+    w.write_all(&opts.metadata)?;
     write_sof3(
         w,
         width_usize,
@@ -494,19 +688,41 @@ fn write_marker(w: &mut dyn Write, marker: u16) -> Result<(), CodecError> {
     Ok(())
 }
 
-/// Write JFIF APP0 marker segment.
-fn write_app0(w: &mut dyn Write) -> Result<(), CodecError> {
-    write_marker(w, MARKER_APP0)?;
-    let data: [u8; 16] = [
-        0x00, 0x10, // Length = 16
-        0x4A, 0x46, 0x49, 0x46, 0x00, // "JFIF\0"
-        0x01, 0x01, // Version 1.1
-        0x00, // Units: no units
-        0x00, 0x01, // X density = 1
-        0x00, 0x01, // Y density = 1
-        0x00, 0x00, // No thumbnail
-    ];
-    w.write_all(&data)?;
+fn write_image_start(
+    w: &mut dyn Write,
+    components: usize,
+    marker: ColorMarker,
+) -> Result<(), CodecError> {
+    let jfif;
+    let adobe;
+    let segment: Option<(u16, &[u8])> = match marker {
+        ColorMarker::Auto if components == 1 => {
+            jfif = crate::JfifHeader::default().payload()?;
+            Some((MARKER_APP0, &jfif))
+        }
+        ColorMarker::Auto | ColorMarker::None => None,
+        ColorMarker::Jfif(header) if matches!(components, 1 | 3) => {
+            jfif = header.payload()?;
+            Some((MARKER_APP0, &jfif))
+        }
+        ColorMarker::Adobe(header)
+            if matches!((header.transform, components), (0, 3 | 4) | (1, 3) | (2, 4)) =>
+        {
+            adobe = header.payload();
+            Some((MARKER_APP14, &adobe))
+        }
+        _ => {
+            return Err(CodecError::InvalidData(
+                "invalid JPEG color marker for component count".into(),
+            ))
+        }
+    };
+    write_marker(w, MARKER_SOI)?;
+    if let Some((code, payload)) = segment {
+        write_marker(w, code)?;
+        w.write_all(&(payload.len() as u16 + 2).to_be_bytes())?;
+        w.write_all(payload)?;
+    }
     Ok(())
 }
 
@@ -541,7 +757,10 @@ fn write_table_stream(
 }
 
 /// Write DHT (Define Huffman Table) marker segment.
-fn write_dht(w: &mut dyn Write, tables: [Option<&HuffmanTable>; 4]) -> Result<(), CodecError> {
+pub(crate) fn write_dht(
+    w: &mut dyn Write,
+    tables: [Option<&HuffmanTable>; 4],
+) -> Result<(), CodecError> {
     write_marker(w, MARKER_DHT)?;
     // Each DC table has a selector byte, 16 code counts and the symbols.
     let length = 2 + tables
@@ -677,10 +896,7 @@ mod tests {
             point_transform,
             restart_interval_rows: 0,
             precision,
-            separate_scans: false,
-            scans: Vec::new(),
-            optimize_huffman: false,
-            defer_height: false,
+            ..EncodeOptions::default()
         }
     }
 
@@ -793,10 +1009,7 @@ mod tests {
             point_transform: 0,
             restart_interval_rows: 1,
             precision: 16,
-            separate_scans: false,
-            scans: Vec::new(),
-            optimize_huffman: false,
-            defer_height: false,
+            ..EncodeOptions::default()
         };
         encode_with_options(&pixels, 4, 4, &o, &mut buf).unwrap();
 
@@ -834,10 +1047,7 @@ mod tests {
             point_transform: 0,
             restart_interval_rows: 100,
             precision: 16,
-            separate_scans: false,
-            scans: Vec::new(),
-            optimize_huffman: false,
-            defer_height: false,
+            ..EncodeOptions::default()
         };
         assert!(matches!(
             encode_with_options(&pixels, 1000, 1, &o, &mut buf),

@@ -84,6 +84,9 @@ mod jpeg2k_header;
 #[cfg(feature = "jpeg2k")]
 mod jpeg2k_mc;
 mod jpeg_header;
+pub mod jpeg_markers;
+#[cfg(any(feature = "jpeg-extended", feature = "color-jpeg"))]
+mod jpeg_quality;
 mod jpip;
 mod jxl_header;
 mod rle_header;
@@ -109,16 +112,48 @@ pub mod img;
 pub mod jpeg_extended;
 #[cfg(feature = "jpeg-xl")]
 mod jxl;
+#[cfg(all(feature = "jpeg-xl-encode", feature = "jpeg-xl-compression"))]
+pub use jxl::recompress_jpeg_to_jpeg_xl_with_effort;
+#[cfg(feature = "jpeg-xl-reference")]
+pub use jxl::{
+    decode_jpeg_xl_extra_channel, decode_jpeg_xl_extra_channel_into, decode_jpeg_xl_frame,
+    decode_jpeg_xl_frames, decode_jpeg_xl_frames_with_selected_extra_channels,
+    decode_jpeg_xl_preview, decode_jpeg_xl_rgba, decode_jpeg_xl_rgba_into, JpegXlBasicInfo,
+    JpegXlFrame, JpegXlFrameIndex, JpegXlProgressiveDecoder,
+};
 #[cfg(feature = "jpeg-xl-encode")]
-pub use jxl::{encode_jpeg_xl_cmyk, JpegXlPerceptual};
+pub use jxl::{
+    decode_jpeg_xl_gain_map, encode_jpeg_xl_cmyk, encode_jpeg_xl_cmyk_with_convention,
+    encode_jpeg_xl_near_lossless, encode_jpeg_xl_with_upsampling, recompress_jpeg_to_jpeg_xl,
+    transcode_jpeg_to_jpeg_xl, JpegXlCodingTransform, JpegXlColorEncoding, JpegXlDecodingSpeed,
+    JpegXlGainMap, JpegXlGainMapFloats, JpegXlGainMapMetadata, JpegXlGainMapPixels, JpegXlGrain,
+    JpegXlGroupOrder, JpegXlInkConvention, JpegXlLossyModular, JpegXlOrientation, JpegXlPerceptual,
+    JpegXlQualityMetric, JpegXlSpeed,
+};
+/// Native JPEG XL color declarations for Modular images and gain maps.
+#[cfg(feature = "jpeg-xl")]
+pub mod jpeg_xl_color {
+    pub use jxl_color::{
+        ColourEncoding, ColourSpace, Customxy, EnumColourEncoding, Primaries, RenderingIntent,
+        TransferFunction, WhitePoint,
+    };
+}
+
 #[cfg(feature = "jpeg-xl")]
 pub use jxl::{
     encode_jpeg_xl_gray, encode_jpeg_xl_gray_alpha, encode_jpeg_xl_planar,
     encode_jpeg_xl_planar_f16, encode_jpeg_xl_planar_f32, encode_jpeg_xl_planar_float_bits,
-    encode_jpeg_xl_planar_with_metadata, encode_jpeg_xl_rgb, encode_jpeg_xl_rgba, JpegXlAnimation,
-    JpegXlBitDepth, JpegXlBlend, JpegXlDecoder, JpegXlExtraChannel, JpegXlExtraChannelType,
-    JpegXlFrameInfo, JpegXlLayer, JpegXlReferences,
+    encode_jpeg_xl_planar_with_icc, encode_jpeg_xl_planar_with_metadata, encode_jpeg_xl_rgb,
+    encode_jpeg_xl_rgba, encode_jpeg_xl_strided, jpeg_xl_boxes, jpeg_xl_gain_map,
+    reconstruct_jpeg_from_jpeg_xl, with_jpeg_xl_boxes, with_jpeg_xl_codestream_box,
+    with_jpeg_xl_gain_map, with_jpeg_xl_metadata, with_jpeg_xl_parts, JpegXlAlphaMode,
+    JpegXlAlternateColor, JpegXlAnimation, JpegXlBitDepth, JpegXlBlend, JpegXlBox, JpegXlDecoder,
+    JpegXlExtraChannel, JpegXlExtraChannelType, JpegXlFrameInfo, JpegXlGainMapBundle,
+    JpegXlHdrType, JpegXlLayer, JpegXlModularOptions, JpegXlReferences, JpegXlRegion,
+    JpegXlToneMapping,
 };
+#[cfg(feature = "jpeg-xl-compression")]
+pub use jxl::{with_jpeg_xl_compressed_boxes, with_jpeg_xl_compressed_metadata};
 #[cfg(any(
     feature = "jpeg-xl",
     feature = "htj2k",
@@ -163,13 +198,15 @@ pub use jpeg2k::{
     ComponentTransform as Jpeg2kComponentTransform, HtBlockCoding, Jpeg2kOptions,
     PacketHeaders as Jpeg2kPacketHeaders, ProgressionChange, ProgressionOrder,
     Quantization as Jpeg2kQuantization, QuantizationStep as Jpeg2kQuantizationStep,
-    RegionOfInterest as Jpeg2kRegionOfInterest,
+    RegionOfInterest as Jpeg2kRegionOfInterest, TileParts as Jpeg2kTileParts,
 };
 #[cfg(feature = "jpegli")]
 pub use jpegli::{
-    Component as JpegLosslessComponent, DecodedImage as JpegLosslessFrame,
-    EncodeOptions as JpegLosslessEncodeOptions, HuffmanTables as JpegLosslessHuffmanTables,
-    ScanSpec as JpegLosslessScanSpec,
+    AdobeHeader as JpegLosslessAdobeHeader, ColorMarker as JpegLosslessColorMarker,
+    Component as JpegLosslessComponent, DecodeOptions as JpegLosslessDecodeOptions,
+    DecodedImage as JpegLosslessFrame, EncodeOptions as JpegLosslessEncodeOptions,
+    HuffmanTables as JpegLosslessHuffmanTables, JfifHeader as JpegLosslessJfifHeader,
+    Preview as JpegLosslessPreview, ScanSpec as JpegLosslessScanSpec,
 };
 #[cfg(feature = "jpegls")]
 pub use jpegls::{

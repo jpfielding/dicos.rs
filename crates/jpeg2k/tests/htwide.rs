@@ -235,9 +235,12 @@ fn ht_maxshift() {
     }
     o.precision = 30;
     let mut data = Vec::new();
-    let err = encode_gray64(&[0, 1], 2, 1, &o, &mut data).unwrap_err();
-    assert!(err.to_string().contains("56 bits"));
-    assert!(data.is_empty());
+    encode_gray64(&[0, 1], 2, 1, &o, &mut data).unwrap();
+    assert_eq!(
+        decode_planar64(&data, options()).unwrap().components[0].samples,
+        [0, 1]
+    );
+    data.clear();
     // The HT precision bound applies to HT blocks only.
     o.ht_block_coding = HtBlockCoding::Mixed;
     o.preview_layers = vec![31];
@@ -449,5 +452,210 @@ fn component_offsets_mark_heterogeneous_tiles() {
         assert_eq!(data[53] & 8 != 0, second == max);
         let image = decode_planar64(&data, options()).unwrap();
         assert_eq!(image.components[0].samples, [0, second as u64]);
+    }
+}
+
+#[test]
+fn dense_maxshift_default_blocks_fit_cleanup_buffer() {
+    let mut o = Jpeg2kOptions::default();
+    o.high_throughput = true;
+    o.num_decomp_levels = 0;
+    o.precision = 27;
+    o.regions_of_interest.push(jpeg2k::RegionOfInterest {
+        x: 0..64,
+        y: 0..64,
+        component: None,
+    });
+    let samples = vec![0; 64 * 64];
+    let mut data = Vec::new();
+    encode_gray64(&samples, 64, 64, &o, &mut data).unwrap();
+    let mut limited = o.clone();
+    limited.limit_ht_block_sizes();
+    let mut expected = Vec::new();
+    encode_gray64(&samples, 64, 64, &limited, &mut expected).unwrap();
+    assert_eq!(data, expected);
+
+    // A sparse block at the same precision still fits the requested size.
+    let mut sparse = vec![1 << 26; 64 * 64];
+    sparse[0] = 0;
+    let mut original = Vec::new();
+    encode_gray64(&sparse, 64, 64, &o, &mut original).unwrap();
+    let cod = original.windows(2).position(|v| v == [255, 82]).unwrap();
+    assert_eq!(&original[cod + 10..cod + 12], &[4, 4]);
+    assert_eq!(
+        decode_planar64(&data, options()).unwrap().components[0].samples,
+        samples
+    );
+}
+
+#[test]
+fn maxshift_with_unused_high_planes() {
+    let mut o = Jpeg2kOptions::default();
+    o.high_throughput = true;
+    o.num_decomp_levels = 0;
+    o.signed = true;
+    o.precision = 38;
+    o.regions_of_interest.push(jpeg2k::RegionOfInterest {
+        x: 0..3,
+        y: 0..1,
+        component: None,
+    });
+    // 37 nominal planes plus 37 Maxshift planes, but only 56 used.
+    let samples = [1 << 18, (-262_145i64) as u64, 1, (1 << 36) + 1];
+    for previews in [vec![], vec![73, 40, 1]] {
+        o.preview_layers = previews;
+        let mut data = Vec::new();
+        encode_gray64(&samples, 4, 1, &o, &mut data).unwrap();
+        assert_eq!(
+            decode_planar64(&data, options()).unwrap().components[0].samples,
+            samples
+        );
+    }
+    let mut data = Vec::new();
+    o.tile_width = 1;
+    let adapted = [1, 0, 1 << 36, (1 << 19) - 1];
+    encode_gray64(&adapted, 4, 1, &o, &mut data).unwrap();
+    let rgn = data.windows(2).position(|v| v == [255, 94]).unwrap();
+    assert_eq!(data[rgn + 6], 19);
+    assert_eq!(
+        decode_planar64(&data, options()).unwrap().components[0].samples,
+        adapted
+    );
+    data.clear();
+    let err = encode_gray64(&[1, 0, 1 << 36, 1 << 19], 4, 1, &o, &mut data).unwrap_err();
+    assert!(err.to_string().contains("cannot separate background"));
+    assert!(data.is_empty());
+}
+
+#[test]
+fn adaptive_shift_with_wavelet_and_block_retry() {
+    let mut o = Jpeg2kOptions::default();
+    o.high_throughput = true;
+    o.signed = true;
+    o.precision = 38;
+    o.regions_of_interest.push(jpeg2k::RegionOfInterest {
+        x: 0..128,
+        y: 0..128,
+        component: None,
+    });
+    let samples = vec![1 << 36; 128 * 128];
+    for levels in [0, 1] {
+        o.num_decomp_levels = levels;
+        let mut data = Vec::new();
+        encode_gray64(&samples, 128, 128, &o, &mut data).unwrap();
+        assert_eq!(
+            decode_planar64(&data, options()).unwrap().components[0].samples,
+            samples
+        );
+    }
+}
+
+#[test]
+fn mixed_component_maxshift_with_precinct_override() {
+    use jpeg2k::{ComponentPlane, PacketHeaders::*, PlanarImage};
+    let mut o = Jpeg2kOptions::default();
+    o.high_throughput = true;
+    o.num_decomp_levels = 0;
+    o.tile_width = 64;
+    o.ht_block_coding = HtBlockCoding::Part1Components(vec![0]);
+    o.regions_of_interest.push(jpeg2k::RegionOfInterest {
+        x: 0..128,
+        y: 0..64,
+        component: Some(1),
+    });
+    let mut coding = o.default_coding();
+    coding.precinct_exponents = vec![(6, 6)];
+    o.component_coding[1] = Some(coding);
+    let image = PlanarImage {
+        width: 128,
+        height: 64,
+        origin: (0, 0),
+        components: vec![
+            ComponentPlane {
+                width: 128,
+                height: 64,
+                precision: 8,
+                signed: false,
+                sampling: (1, 1),
+                samples: (0..128 * 64).map(|x| x % 256).collect(),
+            },
+            ComponentPlane {
+                width: 128,
+                height: 64,
+                precision: 38,
+                signed: true,
+                sampling: (1, 1),
+                samples: vec![1 << 36; 128 * 64],
+            },
+        ],
+    };
+    for packing in [Inline, Main, TilePart] {
+        o.packet_headers = packing;
+        let mut data = Vec::new();
+        jpeg2k::encode_planar64(&image, &o, &mut data).unwrap();
+        assert_eq!(decode_planar64(&data, options()).unwrap(), image);
+    }
+}
+
+#[test]
+fn adaptive_shift_with_tile_transform_override() {
+    let mut o = Jpeg2kOptions::default();
+    o.precision = 38;
+    o.signed = true;
+    o.high_throughput = true;
+    o.num_decomp_levels = 1;
+    o.tile_width = 8;
+    o.precinct_exponents = vec![(2, 2), (3, 3)];
+    o.part2_tile_transforms
+        .insert(1, jpeg2k::ComponentTransform::PreviousFrame);
+    o.regions_of_interest.push(jpeg2k::RegionOfInterest {
+        x: 0..16,
+        y: 0..8,
+        component: None,
+    });
+    let planes = vec![vec![1i64 << 34; 128], vec![1i64 << 33; 128]];
+    let mut data = Vec::new();
+    jpeg2k::encode_component_planes(planes.clone(), 16, 8, 1, &o, &mut data).unwrap();
+    let image = decode_planar64(&data, options()).unwrap();
+    for (plane, component) in planes.iter().zip(image.components) {
+        assert!(plane
+            .iter()
+            .zip(component.samples)
+            .all(|(&a, b)| a as u64 == b));
+    }
+}
+
+#[test]
+fn mixed_maxshift_pass_budget_by_layer() {
+    let mut o = Jpeg2kOptions::default();
+    o.precision = 38;
+    o.signed = true;
+    o.high_throughput = true;
+    o.ht_block_coding = HtBlockCoding::Mixed;
+    o.num_decomp_levels = 0;
+    o.regions_of_interest.push(jpeg2k::RegionOfInterest {
+        x: 0..64,
+        y: 0..64,
+        component: None,
+    });
+    let samples = vec![1 << 36; 64 * 64];
+    for (layers, expected_shift) in [
+        (vec![], 19),
+        (vec![1], 19),
+        (vec![55], 18),
+        (vec![56], 19),
+        (vec![60, 5], 23),
+        (vec![60, 6], 37),
+        (vec![19], 37),
+    ] {
+        o.preview_layers = layers;
+        let mut data = Vec::new();
+        encode_gray64(&samples, 64, 64, &o, &mut data).unwrap();
+        let rgn = data.windows(2).position(|v| v == [255, 94]).unwrap();
+        assert_eq!(data[rgn + 6], expected_shift, "{:?}", o.preview_layers);
+        assert_eq!(
+            decode_planar64(&data, options()).unwrap().components[0].samples,
+            samples
+        );
     }
 }

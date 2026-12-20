@@ -935,3 +935,28 @@ fn embed_abbreviated_dct_tables_preserves_pixels() {
         }
     }
 }
+
+#[cfg(any(feature = "jpegli", feature = "jpegls"))]
+#[test]
+fn signed_lossless_full_words_use_stored_sign_bit() {
+    for uid in [
+        #[cfg(feature = "jpegli")]
+        transfer::JPEG_LOSSLESS_FIRST_ORDER,
+        #[cfg(feature = "jpegls")]
+        transfer::JPEG_LS_LOSSLESS,
+    ] {
+        let mut ds = Dataset::new();
+        let words = GrayImage::from_data(2, 2, vec![0x0800, 0x0fff, 0xf000, 0x07ff]).unwrap();
+        ds.set_gray_frames(std::slice::from_ref(&words), 16, uid)
+            .unwrap();
+        ds.put_u16(tag::BITS_STORED, Vr::US, 12);
+        ds.put_u16(tag::HIGH_BIT, Vr::US, 11);
+        assert_eq!(ds.gray_frame(0).unwrap(), words);
+        ds.put_u16(tag::PIXEL_REPRESENTATION, Vr::US, 1);
+        assert_eq!(
+            ds.gray_frame(0).unwrap().data(),
+            [0xf800, 0xffff, 0, 0x07ff],
+            "{uid}"
+        );
+    }
+}

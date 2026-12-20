@@ -43,16 +43,38 @@ pub mod error;
 mod decode;
 mod encode;
 mod huffman;
+mod legacy_predict;
+mod markers;
+mod packed;
+pub use packed::{PackedRgb, RgbFormat};
 mod scan;
+pub use markers::{
+    read_adobe_header, read_icc_profile, read_jfif_header, replace_icc_profile, split_jpeg_tables,
+    visit_markers, write_icc_profile, write_jfif_header, write_marker, AdobeHeader, JfifHeader,
+};
 
 pub use decode::{
-    decode, decode_image, decode_image_sv1, decode_planes, decode_planes_sv1, decode_rgb,
-    decode_rgb_sv1, decode_sv1, DecodedImage, HuffmanTables, ScanTables,
+    decode, decode_image, decode_image_sv1, decode_into, decode_into_u8, decode_planes,
+    decode_planes_sv1, decode_region_into, decode_region_into_u8, decode_rgb, decode_rgb_sv1,
+    decode_sv1, decode_sv1_into, decode_sv1_into_u8, decode_sv1_region_into,
+    decode_sv1_region_into_u8, read_header, DecodeOptions, DecodedImage, Header, HuffmanTables,
+    Preview, Region, ScanTables,
 };
 pub use encode::{
-    encode, encode_abbreviated, encode_planes, encode_rgb, encode_with_options, EncodeOptions,
-    ScanSpec,
+    encode, encode_abbreviated, encode_planes, encode_rgb, encode_strided, encode_strided_u8,
+    encode_with_options, ColorMarker, EncodeOptions, ScanSpec,
 };
+
+fn strided_len(width: usize, height: usize, components: usize, stride: usize) -> Option<usize> {
+    if width == 0 || height == 0 || !(1..=255).contains(&components) {
+        return None;
+    }
+    let row = width.checked_mul(components)?;
+    if stride < row {
+        return None;
+    }
+    stride.checked_mul(height - 1)?.checked_add(row)
+}
 
 /// DICOM Transfer Syntax UID for JPEG Lossless, Non-Hierarchical (Process 14, SV1).
 pub const TRANSFER_SYNTAX_UID: &str = "1.2.840.10008.1.2.4.70";

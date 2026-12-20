@@ -22,4 +22,13 @@ fuzz_target!(|data: &[u8]| {
     let _ = jpegli::decode(&data[4..], width, height);
     let _ = jpegli::decode_rgb(&data[4..], width, height);
     let _ = jpegli::decode_planes(&data[4..], width, height);
+    let mut options = jpegli::DecodeOptions::default();
+    options.max_pixels = 512 * 512;
+    options.max_samples = 4 * options.max_pixels;
+    let _ = options.decode_image(&data[4..], width, height);
+    if let Ok(preview) = options.decode_preview_sv1(&data[4..], width, height) {
+        assert!(preview.image.scans.iter().all(|s| s.predictor == 1));
+        let samples: usize = preview.image.planes.iter().map(|p| p.samples.len()).sum();
+        assert!(samples as u64 <= options.max_samples);
+    }
 });

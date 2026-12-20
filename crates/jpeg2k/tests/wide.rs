@@ -452,3 +452,47 @@ fn wide_preview_and_scalar_limits() {
     });
     assert!(opts.validate().is_err());
 }
+
+#[test]
+fn maxshift_adapts_to_first_and_later_packet_limits() {
+    let mut o = j2k::Jpeg2kOptions::default();
+    o.precision = 38;
+    o.signed = true;
+    o.num_decomp_levels = 0;
+    o.tile_width = 1;
+    o.regions_of_interest.push(j2k::RegionOfInterest {
+        x: 0..1,
+        y: 0..1,
+        component: None,
+    });
+    for (layers, expected_shift) in [
+        (vec![], 18),
+        (vec![1], 19),
+        (vec![55], 18),
+        (vec![56], 18),
+        (vec![60, 5], 23),
+        (vec![60, 6], 37),
+        (vec![19], 37),
+    ] {
+        o.preview_layers = layers;
+        let samples = [1 << 36, (1 << expected_shift) - 1];
+        let mut data = Vec::new();
+        j2k::encode_gray64(&samples, 2, 1, &o, &mut data).unwrap();
+        let rgn = data.windows(2).position(|v| v == [255, 94]).unwrap();
+        assert_eq!(data[rgn + 6], expected_shift, "{:?}", o.preview_layers);
+        assert_eq!(
+            j2k::decode_planar64(&data, Default::default())
+                .unwrap()
+                .components[0]
+                .samples,
+            samples
+        );
+        if expected_shift < 37 {
+            data.clear();
+            assert!(
+                j2k::encode_gray64(&[samples[0], samples[1] + 1], 2, 1, &o, &mut data).is_err()
+            );
+            assert!(data.is_empty());
+        }
+    }
+}

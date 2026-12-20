@@ -55,7 +55,7 @@ impl Volume {
         self.stored_sample(raw) * self.rescale_slope + self.rescale_intercept
     }
 
-    /// Compute the density-weighted center of mass in normalized [0,1] coordinates.
+    /// Compute the density-weighted center of mass in normalized `[0,1]` coordinates.
     ///
     /// Single linear pass: computes min/max for threshold, then accumulates
     /// weighted coordinates using flat-index arithmetic to avoid nested loops.

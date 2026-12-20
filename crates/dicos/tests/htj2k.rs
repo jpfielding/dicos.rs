@@ -994,3 +994,73 @@ fn sniff_iso_jph() {
         assert!(decode_frame_sniffed(&file, w, h).unwrap() == expected);
     }
 }
+
+#[test]
+fn tile_order_override_disables_rpcl_syntax() {
+    use dicos::{Jpeg2kOptions, ProgressionChange, ProgressionOrder};
+    let mut opts = Jpeg2kOptions::default();
+    opts.high_throughput = true;
+    opts.precision = 8;
+    opts.num_decomp_levels = 1;
+    opts.progression = ProgressionOrder::Rpcl;
+    opts.tile_width = 16;
+    opts.tile_height = 16;
+    opts.tlm = true;
+    opts.preview_layers = vec![2];
+    opts.tile_progression_changes.insert(
+        1,
+        vec![ProgressionChange {
+            resolutions: 0..2,
+            components: 0..1,
+            layer_end: 2,
+            order: ProgressionOrder::Lrcp,
+        }],
+    );
+    let frame = GrayImage::from_data(32, 16, (0..512).map(|i| i * 17 % 256).collect()).unwrap();
+    let mut ds = Dataset::new();
+    ds.set_jpeg2k_frames(std::slice::from_ref(&frame), &opts)
+        .unwrap();
+    assert_eq!(ds.transfer_syntax().uid(), HTJ2K_LOSSLESS);
+    assert_eq!(ds.gray_frame(0).unwrap(), frame);
+    let data = ds.pixel_data().unwrap().encapsulated_frame(0).unwrap();
+    assert!(codec_for_transfer_syntax(HTJ2K_LOSSLESS_RPCL)
+        .unwrap()
+        .decode(data, 32, 16)
+        .is_err());
+}
+
+#[test]
+fn position_split_follows_each_tiles_progression() {
+    use dicos::{Jpeg2kOptions, Jpeg2kTileParts, ProgressionChange, ProgressionOrder};
+    let mut opts = Jpeg2kOptions::default();
+    opts.high_throughput = true;
+    opts.precision = 8;
+    opts.num_decomp_levels = 1;
+    opts.tile_width = 16;
+    opts.tile_height = 16;
+    opts.progression = ProgressionOrder::Pcrl;
+    opts.preview_layers = vec![2];
+    opts.tile_parts = Jpeg2kTileParts::Position;
+    opts.plm = true;
+    opts.tile_progression_changes.insert(
+        1,
+        vec![ProgressionChange {
+            resolutions: 0..2,
+            components: 0..1,
+            layer_end: 2,
+            order: ProgressionOrder::Lrcp,
+        }],
+    );
+    let frame = GrayImage::from_data(32, 16, (0..512).map(|i| i * 31 % 256).collect()).unwrap();
+    let mut ds = Dataset::new();
+    ds.set_jpeg2k_frames(std::slice::from_ref(&frame), &opts)
+        .unwrap();
+    assert_eq!(ds.gray_frame(0).unwrap(), frame);
+    let data = ds.pixel_data().unwrap().encapsulated_frame(0).unwrap();
+    let mut decode = jpeg2k::DecodeOptions::default();
+    decode.high_throughput = true;
+    let parts = jpeg2k::tile_part_index(data, decode).unwrap();
+    // The same position groups both layers and resolutions only in PCRL.
+    let order: Vec<_> = parts.iter().map(|p| (p.tile, p.part)).collect();
+    assert_eq!(order, [(0, 0), (1, 0), (1, 1), (1, 2), (1, 3)]);
+}

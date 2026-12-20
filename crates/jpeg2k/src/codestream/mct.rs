@@ -550,9 +550,9 @@ pub(super) fn check_work(work: u64, area: u64) -> Result<(), CodecError> {
 }
 
 impl Pipeline {
-    pub(super) fn inverse<S: Sample>(
+    pub(super) fn inverse<S: Sample, C: super::Coefficient>(
         &self,
-        planes: &[Plane<S::Coeff>],
+        planes: &[Plane<C>],
         infos: &[ComponentInfo],
         tile: &super::Tile,
         main: &super::Overrides,
@@ -978,6 +978,15 @@ pub(super) fn flags(transform: &ComponentTransform) -> u8 {
 impl Encoding {
     pub fn check_work(&self, transform: &ComponentTransform, area: u64) -> Result<(), CodecError> {
         use ComponentTransform::*;
+        if self.tree_prediction(transform) {
+            // Each stage reads and writes all planes, with at most one
+            // coefficient and one divisor per pair, plus pipeline scratch.
+            let stages = self.prefix_stages().len() as u64;
+            return check_work(
+                (4 * stages + 1) * (self.channels * self.frames) as u64,
+                area,
+            );
+        }
         let len = match transform {
             ReversibleMatrix(a) | ReversibleDependency(a) => a.len(),
             IrreversibleMatrix { synthesis, .. } | IrreversibleDependency(synthesis) => {
@@ -991,7 +1000,9 @@ impl Encoding {
     }
 
     pub fn write_main(&self, header: &mut super::ByteWriter, transform: &ComponentTransform) {
-        header.write_bytes(&[0xff, 0x77, 0, 4, 1, 1]); // MCO, one stage
+        if !self.tree_prediction(transform) {
+            header.write_bytes(&[0xff, 0x77, 0, 4, 1, 1]); // MCO, one stage
+        }
         header.write_u16(0xff78);
         header.write_u16(5);
         header.write_u16(0x8000 | (self.channels * self.frames) as u16);
@@ -1005,9 +1016,6 @@ fn coded_frames(
     frames: usize,
     reversible: bool,
 ) -> Result<usize, CodecError> {
-    if matches!(transform, ComponentTransform::PreviousFrame) && frames > 256 {
-        return Err(invalid());
-    }
     let fixed = transform.frames_per_collection()?;
     let fractional = matches!(
         transform,
@@ -1158,12 +1166,123 @@ impl Encoding {
         tile != 0 && self.offsets.contains_key(&tile)
     }
 
+    fn tree_prediction(&self, transform: &ComponentTransform) -> bool {
+        self.frames > 256 && matches!(transform, ComponentTransform::PreviousFrame)
+    }
+
+    // Brent-Kung inclusive scan over the differences. Each stage adds
+    // frame j-stride to j for disjoint pairs, first accumulating subtree
+    // totals and then distributing the prefixes. No padding is needed.
+    fn prefix_stages(&self) -> Vec<(usize, usize)> {
+        let strides = (0..self.frames.ilog2()).map(|i| 1usize << i);
+        strides
+            .clone()
+            .map(|d| (d, 2 * d - 1))
+            .chain(
+                strides
+                    .rev()
+                    .filter(|d| 3 * d <= self.frames)
+                    .map(|d| (d, 3 * d - 1)),
+            )
+            .collect()
+    }
+
+    fn write_prefix(&self, header: &mut super::ByteWriter, tile: Option<u16>) {
+        let stages = self.prefix_stages();
+        header.write_u16(0xff77);
+        header.write_u16(3 + stages.len() as u16);
+        header.write_u8(stages.len() as u8);
+        for id in 1..=stages.len() {
+            header.write_u8(id as u8);
+        }
+        // All pairs share one two-frame J-13/J-15 dependency. The first
+        // pair of each channel restores the initial level shift exactly once.
+        write_prediction(header, 2, self.reversible);
+        let base = if self.signed {
+            0
+        } else {
+            1i64 << (self.bits - 1)
+        };
+        let shifts = tile
+            .and_then(|t| self.offsets.get(&t))
+            .or_else(|| self.offsets.get(&0));
+        for (id, shift) in [(1, base), (3, base - 1)] {
+            if id == 3 && !shifts.is_some_and(|values| values.contains(&shift)) {
+                continue;
+            }
+            let mut offsets = [0; 16];
+            offsets[..8].copy_from_slice(&(shift as f64).to_be_bytes());
+            write_segments(header, 0xff74, 0x0e00 | id, &offsets);
+        }
+        if !self.reversible {
+            // J-13 defaults to unity for an absent offset array.
+            write_segments(header, 0xff74, 0x0203, &[0; 4]);
+        }
+        let count = self.frames * self.channels;
+        for (stage, (stride, first)) in stages.into_iter().enumerate() {
+            let mut used = vec![false; count];
+            let mut data = super::ByteWriter::new();
+            let targets = (first..self.frames).step_by(2 * stride);
+            let pairs = targets.len() * self.channels;
+            data.write_u16((pairs + usize::from(2 * pairs < count)) as u16);
+            for j in targets {
+                for c in 0..self.channels {
+                    let left = (j - stride) * self.channels + c;
+                    let right = j * self.channels + c;
+                    used[left] = true;
+                    used[right] = true;
+                    data.write_u8(0);
+                    for _ in 0..2 {
+                        data.write_u16(0x8002);
+                        data.write_u16(left as u16);
+                        data.write_u16(right as u16);
+                    }
+                    let offset = if stage == 0 && j == 1 {
+                        if shifts.is_some_and(|values| values[c] != base) {
+                            3
+                        } else {
+                            1
+                        }
+                    } else if self.reversible {
+                        0
+                    } else {
+                        3
+                    };
+                    data.write_bytes(&[u8::from(self.reversible), offset, 2]);
+                }
+            }
+            if 2 * pairs < count {
+                // Identity for the remaining components: reversible
+                // dependency with no predictors, or irreversible identity.
+                data.write_u8(u8::from(!self.reversible));
+                for _ in 0..2 {
+                    data.write_u16(0x8000 | (count - 2 * pairs) as u16);
+                    for (index, &taken) in used.iter().enumerate() {
+                        if !taken {
+                            data.write_u16(index as u16);
+                        }
+                    }
+                }
+                data.write_bytes(&[u8::from(self.reversible), 0, 0]);
+            }
+            write_segments(header, 0xff75, stage as u16 + 1, &data.into_bytes());
+        }
+    }
+
     pub fn write_definition(
         &self,
         header: &mut super::ByteWriter,
         transform: &ComponentTransform,
         tile: Option<u16>,
     ) {
+        if self.tree_prediction(transform) {
+            self.write_prefix(header, tile);
+            return;
+        }
+        if tile.is_some() && self.frames > 256 {
+            // Override any multi-stage prediction inherited from the main header.
+            header.write_bytes(&[0xff, 0x77, 0, 4, 1, 1]);
+        }
         if let Some(custom) = self.kernels.get(&tile) {
             header.write_bytes(&custom.marker);
         }
@@ -1182,7 +1301,7 @@ impl Encoding {
         collections.write_u16(channels as u16);
         // Irreversible dependency defaults to an offset of one, so signal
         // explicit zero offsets even for signed samples.
-        // A one-frame 38-bit transform can use either of two adjacent
+        // A reversible 38-bit transform can use either of two adjacent
         // offsets per channel. Index 2 is reserved for the transform array.
         let local = tile
             .and_then(|t| self.offsets.get(&t))
@@ -1278,11 +1397,61 @@ fn place_tile<T: Copy>(output: &mut [T], input: &[T], bounds: Rect, tile: Rect) 
     }
 }
 
+fn adjust_wavelet_offsets(
+    coded: &mut [Plane<i64>],
+    transform: &ComponentTransform,
+    options: &super::Jpeg2kOptions,
+    offsets: &mut [i64],
+) -> Result<(), CodecError> {
+    let channels = offsets.len();
+    let frames = coded.len() / channels;
+    // A uniform integer shift passes through the reversible 5/3
+    // transform only in its lowest band. Adjust that band after
+    // analysis so detail coefficients and already valid tiles stay intact.
+    let low = match transform {
+        ComponentTransform::Wavelet => frames.div_ceil(2),
+        ComponentTransform::MultilevelWavelet { levels, origin } => {
+            let (n, phase) = wavelet_levels(*origin, frames, *levels)?[0];
+            (n + 1 - phase) / 2
+        }
+        _ => 0,
+    };
+    if frames > 1 && low > 0 {
+        for (c, value) in offsets.iter_mut().enumerate() {
+            let band = &mut coded[c..low * channels];
+            let mut needs_shift = false;
+            let mut fits = true;
+            for (i, plane) in band.iter().step_by(channels).enumerate() {
+                let Plane::Integer(samples) = plane else {
+                    return Err(invalid());
+                };
+                let levels = options
+                    .component_style(c + i * channels)
+                    .map_or(options.num_decomp_levels, |style| style.num_decomp_levels);
+                needs_shift |= levels == 0 && samples.contains(&-(1i64 << 37));
+                fits &= !samples.contains(&((1i64 << 37) - 1));
+            }
+            if needs_shift && fits {
+                *value -= 1;
+                for plane in band.iter_mut().step_by(channels) {
+                    let Plane::Integer(samples) = plane else {
+                        return Err(invalid());
+                    };
+                    for sample in samples {
+                        *sample += 1;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Encode 1–16384 frame-major planes with `options.part2_transform`.
 /// Each frame contains `channels` adjacent planes. Supply actual sample
 /// values using the precision and signedness specified in `options`.
 /// Scalar quantization uses floating-point coefficients, including above 32 bits.
-/// At 38 bits the reversible coefficients must fit 37 magnitude planes.
+/// At 38 bits the final reversible subband coefficients must fit 37 magnitude planes.
 pub fn encode_component_planes(
     planes: Vec<Vec<i64>>,
     width: u32,
@@ -1313,8 +1482,7 @@ pub fn encode_component_planes(
     if coded_count > 16384
         || area > super::MAX_IMAGE_AREA / coded_count as u64
         || options
-            .component_coding
-            .iter()
+            .component_styles()
             .skip(coded_count)
             .any(Option::is_some)
     {
@@ -1360,7 +1528,7 @@ pub fn encode_component_planes(
     } else {
         1i64 << (bits - 1)
     };
-    let wide_single = reversible && bits == 38 && frames == 1;
+    let wide = reversible && bits == 38;
     let mut encoding = Encoding {
         capabilities,
         kernels,
@@ -1385,18 +1553,22 @@ pub fn encode_component_planes(
             Some(local) => (Some(tile), local),
             None => (None, transform),
         };
-        if wide_single {
-            // Center before the transform so even a sign-reversing matrix
-            // never has to negate a centered minimum of -2^37.
-            let minimum = offset - (1 << 37);
-            for (value, samples) in offsets.iter_mut().zip(&input) {
-                *value = offset - i64::from(samples.contains(&minimum));
-            }
-            if encoding.offsets.get(&0) != Some(&offsets) {
-                encoding.offsets.insert(tile, offsets.clone());
+        if wide {
+            offsets.fill(offset);
+            // Only the first frame is centered for previous-frame prediction.
+            // Keep the ordinary center when both endpoints occur: spatial
+            // lifting may still bring the negative endpoint into range.
+            if frames == 1 || matches!(selected, ComponentTransform::PreviousFrame) {
+                let minimum = offset - (1 << 37);
+                let maximum = offset + (1 << 37) - 1;
+                for (value, samples) in offsets.iter_mut().zip(&input) {
+                    if samples.contains(&minimum) && !samples.contains(&maximum) {
+                        *value -= 1;
+                    }
+                }
             }
         }
-        let coded = analyze(
+        let mut coded = analyze(
             input,
             channels,
             selected,
@@ -1405,19 +1577,29 @@ pub fn encode_component_planes(
             encoding.kernels.get(&key),
             &offsets,
         )?;
-        if reversible && bits == 38 {
-            for plane in &coded {
+        if wide {
+            adjust_wavelet_offsets(&mut coded, selected, options, &mut offsets)?;
+            if encoding.offsets.get(&0) != Some(&offsets) {
+                encoding.offsets.insert(tile, offsets.clone());
+            }
+            for (index, plane) in coded.iter().enumerate() {
                 let Plane::Integer(samples) = plane else {
                     return Err(invalid());
                 };
-                if samples.iter().any(|v| v.unsigned_abs() >= 1 << 37) {
+                // A signed sample may be -2^37 before spatial lifting. Only
+                // the resulting subbands must fit 37 magnitude planes (gather).
+                let levels = options
+                    .component_style(index)
+                    .map_or(options.num_decomp_levels, |style| style.num_decomp_levels);
+                let min = -(1i64 << 37) + i64::from(levels == 0);
+                if samples.iter().any(|&v| !(min..1 << 37).contains(&v)) {
                     return Err(CodecError::CoefficientOverflow);
                 }
             }
         }
         Ok(coded)
     };
-    let planes = if !(wide_single && (options.tile_width != 0 || options.tile_height != 0))
+    let planes = if !(wide && (options.tile_width != 0 || options.tile_height != 0))
         && options.part2_tile_transforms.is_empty()
         && options.tile_point_transforms.is_empty()
     {
@@ -1467,13 +1649,7 @@ pub fn encode_component_planes(
         }
         result
     };
-    if precision
-        > match bits {
-            1..=16 => 17,
-            17..=32 => 33,
-            _ => 38,
-        }
-    {
+    if precision > 38 {
         return Err(CodecError::Unsupported(
             "Part 2 coefficients exceed transform headroom".into(),
         ));

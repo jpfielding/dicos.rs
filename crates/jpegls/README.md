@@ -3,6 +3,197 @@
 Pure Rust JPEG-LS encoder and decoder with T.87 baseline coding and
 [T.870 Part 2 extensions](#jpeg-ls-part-2-scan-extensions).
 
+Use `jpegls::read_header(data)?` to inspect frame dimensions, native sampling,
+first-scan settings and borrowed APP/COM markers without decoding pixels.
+The first scan header is sufficient unless the height is deferred to DNL.
+Use `visit_metadata(data, |preceding_scans, segment| { ... Ok(()) })` to
+inspect APP and COM payloads through EOI without decoding pixels or building
+a marker list. Payloads borrow the input. The callback can return an error to
+stop early. SPIFF directories appear as raw APP8 segments. For parsed tags
+and values, use `visit_spiff_entries(data, |entry| { ... })`, which returns
+the optional SPIFF header. Both visitors can report a later framing error
+after delivering earlier entries.
+
+Use `read_stream_info(data)?` to inspect all scan headers through EOI.
+It reports the component IDs, each scan’s settings and mapping selectors,
+and whether the stream is self-contained, requires external mapping tables,
+or supplies only tables. Entropy data, mid-scan changes and mapping indices
+still require full decoding for validation.
+
+`decode_into(data, &mut output, stride, layout)` fills a caller-owned
+`u16` buffer in planar, line or sample order. Stride counts samples, with
+one stride per component row for planar output or per whole row otherwise.
+Subsampled components expand directly from temporary native planes. Row
+padding stays untouched and decode failures leave the buffer unchanged.
+
+For mixed scans, `DecodeImageOptions::decode_scan_order_into(data, &mut bytes)`
+matches CharLS 3 tightly packed output. Scans follow codestream order.
+Equal-size components are packed together per pixel. Each sample
+uses one byte through 8 bits and two native-endian bytes above 8 bits.
+Line scans with unequal planes use native MCU order. Each component
+contributes its vertical sampling count of complete native rows per MCU,
+omitting padding in the last group.
+
+For a crop, pass a nonempty `Region { x, y, width, height }` in full-resolution
+coordinates to `decode_region_into(data, region, &mut output, stride, layout)`
+or `decode_region_into_u8`. Use
+`header.region_destination_len(region, layout, Some(stride))?` to size the
+output. For tight rows, pass the crop width as the planar stride or multiply
+it by the component count for line and sample layouts. The decoder validates every scan
+through EOI. It retains full-width predictor rows and stores only the native
+samples needed by the rectangle under the 64 MiB sample limit. Fractional
+sampling stays aligned to the frame origin. HP transforms operate on the
+crop. T.870 lifting retains the bounding rectangle of the participating
+native crops, even if different sampling factors project the same reference
+pixel to different positions. Per-component peaks validate discarded
+residuals. A transform first encountered between scans requires a second
+pass only when it enlarges a native crop.
+
+For a custom byte limit, call `DecodeImageOptions::decode_into` or
+`decode_into_u8` with `None` for the whole frame or `Some(region)` for a crop.
+The limit counts two bytes per expanded sample for whole frames and two per
+retained native sample for crops, even with byte output. It excludes predictor
+rows and the destination. Use `decode_lossless_into` or
+`decode_lossless_into_u8` on the same options to reject nonzero NEAR and
+point transforms throughout the stream. Errors leave the buffer untouched.
+
+`encode_from(samples, width, height, components, stride, layout, opts, output)`
+accepts the same full-resolution layouts. Padding is ignored. Input layout
+is independent of the encoded scan order. Packed planar input is borrowed.
+
+For 2–8 bit images, `encode_from_u8` and `decode_into_u8` use byte
+buffers with the same layouts. The encoder defaults to eight bits.
+Use `header.destination_len(layout, Some(stride))?` for the required
+number of samples, or pass `None` for tight rows. The calculation expands
+subsampled planes and omits padding after the final row.
+
+## SPIFF files
+
+For direct SPIFF output, call `EncodeOptions::set_spiff`. It copies the
+directory entries, so their source buffers can be reused immediately.
+The encoder checks the dimensions, component count and final precision
+before writing the frame. Set `precision` explicitly to prevent automatic
+precision selection from disagreeing with the directory. Image metadata
+follows the directory. `even_destination_size` counts the entire file.
+
+```rust
+use jpegls::{EncodeOptions, PlanarEncoder, SpiffEntry, SpiffHeader};
+let mut opts = EncodeOptions::default();
+opts.precision = Some(8);
+let header = SpiffHeader::from_dimensions(2, 1, 8, 1, 8)?;
+opts.set_spiff(header, &[SpiffEntry { tag: 6, data: b"Example" }])?;
+let mut file = Vec::new();
+let mut encoder = PlanarEncoder::new(2, 1, 1, &opts, &mut file)?;
+encoder.encode_plane(&[12, 34])?;
+let size = encoder.finish_with_size()?;
+assert_eq!(size, file.len() as u64);
+# Ok::<(), jpegls::CodecError>(())
+```
+
+`PlanarEncoder::bytes_written()` reports bytes accepted by the writer so far.
+Buffered scans contribute when emitted. `finish_with_size()` includes the
+final padding and EOI and excludes preexisting destination bytes.
+Use `opts.clear_spiff()` to reuse the options for bare JPEG-LS.
+
+Use `read_spiff` to borrow directory entries and the enclosed JPEG-LS
+stream. Ordinary JPEG-LS streams return `Ok(None)`. Header inspection and
+pixel decoding accept SPIFF directly and check its dimensions, precision,
+component count and color space against the frame. `write_with_metadata`
+places image markers after the directory.
+
+```rust
+let mut image = Vec::new();
+jpegls::encode(&[12, 34], 2, 1, &mut image)?;
+let header = jpegls::SpiffHeader::new(&jpegls::read_header(&image)?, 8)?;
+let title = jpegls::SpiffEntry { tag: 6, data: b"Example" };
+let mut file = Vec::new();
+jpegls::write_spiff(&image, &header, &[title], &mut file)?;
+assert_eq!(jpegls::read_spiff(&file)?.unwrap().image, image);
+# Ok::<(), jpegls::CodecError>(())
+```
+
+The writer uses SPIFF 2.0 and retains the original compressed bytes.
+The ordinary encoder still emits an unwrapped JPEG-LS stream.
+
+For incremental T.87 or T.870 encoding, set `EncodeOptions::precision` explicitly.
+Use `PlanarEncoder::new` for full-size planes or `new_sampled` for native
+sampling factors. Call `encode_scan` with consecutive row-major planes in
+scan order, then `finish` after the last scan. For a single-component scan,
+`encode_plane` also works. The encoder interleaves lines or samples internally.
+
+For padded rows, use `encode_scan_strided` with `u16` samples or
+`encode_scan_strided_u8` with byte samples at 2–8 bits. Supply one scan
+at a time in planar order. The stride counts samples between row starts,
+including the transition to the next plane. A zero stride packs each plane
+at its native width. Padding after the last row of a scan is optional.
+
+Use `encode_scan_from` or `encode_scan_from_u8` to choose the input layout
+per scan. Components follow scan order. Line and sample layouts require
+equal plane dimensions and count all components in each row. Planar input
+also supports unequal native grids. The input layout is independent of the
+encoded scan mode. For example, to encode packed RGB pixels as a line scan:
+
+```rust
+use jpegls::{EncodeOptions, InterleaveMode, PlanarEncoder};
+
+let mut options = EncodeOptions::default();
+options.precision = Some(8);
+options.interleave_mode = InterleaveMode::Line;
+let mut bytes = Vec::new();
+let mut encoder = PlanarEncoder::new(2, 1, 3, &options, &mut bytes)?;
+encoder.encode_scan_from_u8(&[255, 0, 0, 0, 255, 0], 0, InterleaveMode::Sample)?;
+encoder.finish()?;
+# Ok::<(), jpegls::CodecError>(())
+```
+
+Set `scans` to choose component order, NEAR and point transform per scan.
+Set `scan_parameters` to one entry per scan for independent presets and
+restart intervals. Component IDs and mapping tables stay in frame order.
+Tables can be embedded, external or mixed. Embedded table IDs may be
+redefined between scans.
+
+Independent scans stream directly, including arithmetic and extended Golomb
+coding, visual quantization, fixed-length rows and changes in NEAR. HP1–HP3
+require one lossless interleaved RGB scan at 8 or 16 bits. Lifting transforms
+and mappings combined with mid-scan preset changes can require the entire
+frame. The encoder retains these planes until the last scan and validates
+the restored indices before writing. A failed output write invalidates the
+encoder.
+
+Call `EncodeOptions::add_metadata(MetadataSegment::Comment(b"title"))?`
+or pass `MetadataSegment::Application(3, bytes)` before encoding. The
+encoder copies each payload and writes segments in order after SOI, before
+the optional version comment. This works with `PlanarEncoder` and counts
+toward even-length padding. Use `clear_metadata()` to reuse the options
+without those segments. Reserve APP8 mrfx and SPIFF headers for the color
+transform and SPIFF APIs. The legacy Go profile rejects added metadata.
+
+Use `opts.add_scan_metadata(1, MetadataSegment::Comment(b"second scan"))?`
+to place a marker before the second scan in transmission order. Scan
+indices start at zero. The encoder rejects missing scans before writing
+the header. With incremental input, `encoder.add_metadata(segment)?` queues
+a marker after the configured markers for the next scan. Retrying invalid
+samples preserves the queue. The size estimate includes markers configured
+on the options. Reserve additional space for markers queued at runtime.
+`clear_metadata()` removes both frame and scan markers from the options.
+
+Use `EncodeOptions::estimated_destination_size(width, height, components)`
+to reserve a growable output buffer. This CharLS-style estimate assumes
+full-resolution planes and 16 bits for automatic precision. It includes
+metadata, SPIFF and embedded tables, including continuation markers and
+redefinitions in scan order. The header allowance grows
+beyond 1024 bytes when needed for one scan per component. Actual output
+can be larger.
+
+Three optional `EncodeOptions` flags default to false. The legacy Go
+profile rejects them.
+
+- `even_destination_size` adds a fill byte before EOI when needed to make
+  the encoded frame length even. Later metadata edits can change the length.
+- `include_version` adds a COM segment after SOI with the crate name and version.
+- `jai_presets` writes explicit coding parameters above 12 bits for Java
+  Advanced Imaging readers. Explicit overrides still apply.
+
 ## Conformance scope
 
 The default T.87 mode supports LSE ID=1 presets
@@ -169,6 +360,10 @@ unless a later scan changes its definition. Components in a single
 scan must agree on the definition. For CharLS interoperability, use
 distinct IDs for different tables. Some readers reject redefinitions
 even across scans.
+Set `mapping_tables_at_scan` to emit selected embedded tables just before
+the first scan that uses them. Unselected extra tables stay in the frame
+header. The default writes initial definitions in the header.
+
 The encoder splits long tables on entry boundaries. Decoding also
 handles CharLS streams that split entries across full-length segments.
 
@@ -179,6 +374,41 @@ For a mix of embedded and external tables, leave `external_mapping_tables`
 false and list the external IDs in `external_mapping_table_ids`. For
 example, `vec![7]` omits only ID 7 from the image. Each external ID must
 have the same definition throughout the image.
+
+When only the external IDs are available, set `external_mapping_selectors`
+in frame order. For example, `vec![7, 0, 7]` assigns external ID 7 to the
+first and third components. Zero leaves the component's normal mapping
+unchanged. Keep these external IDs separate from supplied table IDs.
+The caller must provide compatible tables to the reader.
+
+Use `extra_mapping_tables` for embedded definitions that no component
+selects. These stay embedded even with `external_mapping_tables` enabled.
+For standalone tables, `encode_mapping_tables_with_metadata` writes APP
+and COM segments before the table definitions.
+
+Use `read_stream_info(image)?.external_mapping_table_ids` to find missing
+tables in first-use order. `visit_mapping_tables` reports each embedded
+definition with the number of preceding scans, including replacements
+and unused tables.
+
+If the tables arrive later, call `decode_indices` and inspect the native
+planes with `image()` and the frame-order table IDs with `selectors()`.
+Zero means no mapping. Once the tables arrive, `resolve(&tables)` consumes
+the indexed image and applies the table selection for each scan without
+decoding the pixels again.
+
+To produce a self-contained stream, use `join_mapping_tables(image, &tables)`.
+It decodes once under the default sample budget to validate the indices,
+then inserts only required tables while preserving SPIFF and compressed
+scan bytes.
+
+To send tables separately, call `split_mapping_tables(image)` on a
+self-contained image. It validates the samples under the default budget
+and returns the image bytes without table segments plus a list of tables
+in definition order. Identical definitions share an entry. Different
+definitions for one ID are rejected because an external table cannot
+change between scans. Joining again preserves the compressed scans,
+but may move table definitions and omit unused ones.
 
 The sample budget excludes the table bytes. Each table is limited to
 65,536 entries and shared across its referring components.
@@ -291,7 +521,16 @@ T870_FIXTURES=/path/to/Sofware cargo test --locked --release -p pure_jpegls --te
 ```
 
 Interop is verified against **CharLS** `.jls` fixtures (including an
-LSE-bearing stream).
+LSE-bearing stream). The mixed-scan tests require CharLS 3 and a C++17
+compiler. Both directions cover seven-component frames with line, planar and
+sample scans at 8, 12 and 16 bits, including different NEAR values per scan.
+The mapping-table test checks definitions between scans in both directions.
+Use `read_stream_info(data)?.component_scan(index)` to look up the scan and
+mapping selector by zero-based frame component index.
+
+```sh
+cargo test --locked -p pure_jpegls --test incremental_charls --test mixed_charls --test destination_charls --test scan_tables_charls -- --ignored
+```
 
 The optional Annex E test compares decoded samples against source planes
 and encoded bytes against all 12 reference streams from

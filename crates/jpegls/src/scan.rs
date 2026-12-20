@@ -10,7 +10,7 @@ use std::io::Write;
 
 pub(crate) enum Scan<'a, 'b> {
     Encode(&'a mut BitWriter<&'b mut dyn Write>, &'a [u16], u8),
-    Decode(&'a mut BitReader<'b>, &'a mut [u16]),
+    Decode(&'a mut BitReader<'b>, crate::decode::ScanOutput<'a>),
 }
 
 /// Capture all strips, including those decoded before a later LSE 13.
@@ -291,12 +291,7 @@ impl Scan<'_, '_> {
                         // source line. Decode the padding but never expose it.
                         if row.offset < row.end {
                             if let Self::Decode(_, output) = self {
-                                for (v, &sample) in output[row.offset..row.offset + width]
-                                    .iter_mut()
-                                    .zip(&row.cur[1..])
-                                {
-                                    *v = sample as u16;
-                                }
+                                output.write_row(row.offset, &row.cur[1..=width]);
                             }
                             row.offset += width;
                         }

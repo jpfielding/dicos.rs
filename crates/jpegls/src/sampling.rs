@@ -116,3 +116,116 @@ impl ScanSpec {
         Ok(order)
     }
 }
+
+impl crate::Region {
+    pub(crate) fn validate(self, width: usize, height: usize) -> Result<(), CodecError> {
+        if self.width == 0
+            || self.height == 0
+            || self
+                .x
+                .checked_add(self.width)
+                .is_none_or(|end| end as usize > width)
+            || self
+                .y
+                .checked_add(self.height)
+                .is_none_or(|end| end as usize > height)
+        {
+            return Err(CodecError::InvalidData(
+                "empty or out-of-bounds JPEG-LS region".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl crate::ImageHeader<'_> {
+    /// Minimum destination length in samples for a nonempty rectangle inside
+    /// this frame. As with [Self::destination_len], the final row needs no padding.
+    pub fn region_destination_len(
+        &self,
+        region: crate::Region,
+        layout: InterleaveMode,
+        stride: Option<usize>,
+    ) -> Result<usize, CodecError> {
+        region.validate(self.width as usize, self.height as usize)?;
+        layout.span(
+            region.width as usize,
+            region.height as usize,
+            self.component_ids.len(),
+            stride,
+        )
+    }
+
+    /// Minimum length in samples for a full-resolution strided destination.
+    /// Pass None for tightly packed rows. The final row needs no padding.
+    /// This computes the span only, independent of the decoder allocation limit.
+    pub fn destination_len(
+        &self,
+        layout: InterleaveMode,
+        stride: Option<usize>,
+    ) -> Result<usize, CodecError> {
+        layout.span(
+            self.width as usize,
+            self.height as usize,
+            self.component_ids.len(),
+            stride,
+        )
+    }
+}
+
+impl InterleaveMode {
+    pub(crate) fn validate_stride(
+        self,
+        w: usize,
+        h: usize,
+        n: usize,
+        stride: usize,
+        len: usize,
+    ) -> Result<(), CodecError> {
+        if len < self.span(w, h, n, Some(stride))? {
+            return Err(CodecError::InvalidData("short JPEG-LS buffer".into()));
+        }
+        Ok(())
+    }
+
+    fn span(
+        self,
+        w: usize,
+        h: usize,
+        n: usize,
+        stride: Option<usize>,
+    ) -> Result<usize, CodecError> {
+        let invalid = || CodecError::InvalidData("invalid JPEG-LS buffer stride or length".into());
+        let (rows, width) = if self == InterleaveMode::Planar {
+            (h.checked_mul(n).ok_or_else(invalid)?, w)
+        } else {
+            (h, w.checked_mul(n).ok_or_else(invalid)?)
+        };
+        let stride = stride.unwrap_or(width);
+        let required = rows
+            .checked_sub(1)
+            .ok_or_else(invalid)?
+            .checked_mul(stride)
+            .and_then(|s| s.checked_add(width))
+            .ok_or_else(invalid)?;
+        if width == 0 || !(1..=255).contains(&n) || stride < width {
+            return Err(invalid());
+        }
+        Ok(required)
+    }
+    pub(crate) fn row(
+        self,
+        w: usize,
+        h: usize,
+        n: usize,
+        stride: usize,
+        c: usize,
+        y: usize,
+    ) -> (usize, usize) {
+        match self {
+            InterleaveMode::Planar => ((c * h + y) * stride, 1),
+            InterleaveMode::Line => (y * stride + c * w, 1),
+            InterleaveMode::Sample => (y * stride + c, n),
+        }
+    }
+}

@@ -95,3 +95,45 @@ fn invalid_header_runs_and_padding() {
     assert!(jpegrle::decode_gray(&data, 2, 2, 1).is_err());
     assert_eq!(jpegrle::decode_gray(&data, 2, 2, 8).unwrap(), [2, 2, 0, 0]);
 }
+
+#[test]
+fn region_mutations_preserve_destination_or_match_strict_planes() {
+    use jpegrle::{decode_byte_planes_strict, SegmentOrder};
+
+    let mut data = base_stream();
+    let check = |bytes: &[u8]| {
+        let mut pixels = [0xdead; 16];
+        let result = SegmentOrder::MsbFirst.decode_gray_region_into(
+            bytes,
+            (W, H),
+            2..6,
+            1..4,
+            16,
+            6,
+            &mut pixels,
+        );
+        let mut expected = [0xdead; 16];
+        match decode_byte_planes_strict(bytes, W, H) {
+            Ok(planes) if planes.len() == 2 => {
+                result.unwrap();
+                for y in 0..3 {
+                    for x in 0..4 {
+                        let i = (y + 1) * W as usize + x + 2;
+                        expected[y * 6 + x] = u16::from_be_bytes([planes[0][i], planes[1][i]]);
+                    }
+                }
+            }
+            _ => assert!(result.is_err()),
+        }
+        assert_eq!(pixels, expected);
+    };
+    check(&data);
+    for i in 0..data.len() {
+        check(&data[..i]);
+        for bit in 0..8 {
+            data[i] ^= 1 << bit;
+            check(&data);
+            data[i] ^= 1 << bit;
+        }
+    }
+}

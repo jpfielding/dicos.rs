@@ -605,9 +605,29 @@ fn packed_headers_span_segments_without_splitting_packets() {
         let mut bad = bytes.clone();
         let first_len = u16::from_be_bytes([bad[first + 2], bad[first + 3]]);
         let second_len = u16::from_be_bytes([bad[second + 2], bad[second + 3]]);
+        // Physical order differs from Zppm/Zppt order. All bodies are
+        // empty, so sorting by body position must preserve the scan order.
+        let mut reordered = bytes.clone();
+        let end = second + usize::from(second_len) + 2;
+        reordered[first..end].rotate_left(second - first);
+        let packets = jpeg2k::packet_index(&reordered, Default::default()).unwrap();
+        assert_eq!(packets.len(), samples.len());
+        let first_header = first + 2 + usize::from(second_len) + if mode == Main { 9 } else { 5 };
+        let first_count = (second - first - if mode == Main { 9 } else { 5 }) / 3;
+        for (i, packet) in packets.iter().enumerate() {
+            let start = if i < first_count {
+                first_header + i * 3
+            } else {
+                first + 5 + (i - first_count) * 3
+            };
+            assert_eq!(packet.packed_header, Some(start..start + 3));
+            assert_eq!(packet.precinct as usize, i);
+            assert!(packet.range.is_empty());
+        }
         bad[first + 2..first + 4].copy_from_slice(&(first_len - 1).to_be_bytes());
         bad[second + 2..second + 4].copy_from_slice(&(second_len + 1).to_be_bytes());
         bad[second - 1..second + 5].rotate_left(1);
+        assert!(jpeg2k::packet_index(&bad, Default::default()).is_err());
         assert!(jpeg2k::decode(&bad, width, height).is_err());
         if mode == Main {
             let mut bad = bytes.clone();
@@ -1166,7 +1186,7 @@ fn invalid_scalar_steps_leave_output_untouched() {
     };
     for quantization in [
         ScalarDerived(QuantizationStep {
-            exponent: 31,
+            exponent: 32,
             ..step
         }),
         ScalarExpounded(vec![]),
@@ -1378,7 +1398,13 @@ fn maxshift_regions_cross_tiles_and_wavelet_boundaries() {
     let base = std::env::temp_dir().join(format!("dicos_maxshift_{}", std::process::id()));
     let input = base.with_extension("j2k");
     let output = base.with_extension("pgm");
-    for precision in [12, 16] {
+    // OpenJPEG 2.5.4 t1.c:2026 includes roishift in bpno_plus_one, but
+    // :2103 omits it from the lazy-mode threshold. This selects MQ for
+    // raw passes. Set DICOS_MAXSHIFT_BYPASS_DECODER to an opj_decompress
+    // executable with that threshold corrected to test all three layers.
+    let bypass_decoder = std::env::var_os("DICOS_MAXSHIFT_BYPASS_DECODER");
+    let mut mq_layers = Vec::new();
+    for (precision, bypass) in [(12, false), (12, true), (16, true)] {
         let pixels: Vec<u16> = (0..w * h)
             .map(|i: u32| (i * 3571 + i * i) as u16 >> (16 - precision))
             .collect();
@@ -1386,7 +1412,7 @@ fn maxshift_regions_cross_tiles_and_wavelet_boundaries() {
         opts.precision = precision;
         opts.signed = precision == 16;
         opts.regions_of_interest = regions.clone();
-        opts.code_block_style.bypass = precision == 16;
+        opts.code_block_style.bypass = bypass;
         opts.preview_layers = vec![precision + 3, 4];
         opts.num_decomp_levels = 3;
         opts.image_origin = (5, 3);
@@ -1418,9 +1444,19 @@ fn maxshift_regions_cross_tiles_and_wavelet_boundaries() {
             if count == 1 {
                 assert_ne!(actual[30], pixels[30]);
             }
-            if precision == 12 && std::env::var_os("DICOS_INTEROP").is_some() {
+            if precision == 16 {
+                continue;
+            }
+            let decoder = if bypass {
+                assert_eq!(actual, mq_layers[usize::from(count - 1)], "layer {count}");
+                bypass_decoder.clone()
+            } else {
+                mq_layers.push(actual.clone());
+                std::env::var_os("DICOS_INTEROP").map(|_| "opj_decompress".into())
+            };
+            if let Some(decoder) = decoder {
                 std::fs::write(&input, &bytes).unwrap();
-                let result = Command::new("opj_decompress")
+                let result = Command::new(decoder)
                     .arg("-i")
                     .arg(&input)
                     .arg("-o")

@@ -22,6 +22,15 @@ fuzz_target!(|data: &[u8]| {
     let mut opts = jpeg2k::DecodeOptions::default();
     opts.max_samples = Some(3 * 512 * 512);
     opts.max_layers = std::num::NonZeroU16::new(u16::from(data[0] % 5));
+    if let Ok(index) = jpeg2k::read_jp2_index(&data[4..]) {
+        let _ = index.verify_packets(opts);
+        let component = usize::from(data[0]);
+        let tile = usize::from(data[1]);
+        let ordinal = usize::from(u16::from_le_bytes([data[2], data[3]]));
+        let _ = index.tile_part_header(tile, ordinal);
+        let _ = index.packet(component, tile, ordinal);
+        let _ = index.packet_header(component, tile, ordinal);
+    }
     if let Ok(image) = jpeg2k::decode_planar(&data[4..], opts) {
         let mut total = 0;
         for plane in image.components {

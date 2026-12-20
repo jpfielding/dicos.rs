@@ -6,7 +6,7 @@
 //! expectation. When the directory holds no `.jls` files (the checked-in
 //! state), it skips with a note so a plain `cargo test` passes everywhere.
 //!
-//! CI, or a maintainer with charls/pillow-jpls, populates the directory using
+//! CI uses a pinned CharLS checkout. Maintainers can add local pairs using
 //! the recipes in `fixtures/interop/README.md`; the test then really runs.
 //!
 //! ## Fixture pairing
@@ -92,21 +92,42 @@ fn decode_charls_fixtures() {
     for jls in streams {
         let stem = jls.file_stem().unwrap().to_str().unwrap().to_string();
         let pgm = dir.join(format!("{stem}.pgm"));
-        let (w, h, expected) = read_pgm(&pgm);
-        let near = near_bound(&stem);
-        let bytes = std::fs::read(&jls).unwrap();
-        let (decoded, dw, dh) =
-            jpegls::decode(&bytes, w, h).unwrap_or_else(|e| panic!("{stem}: decode failed: {e}"));
-        assert_eq!((dw, dh), (w, h), "{stem}: dimensions");
-        assert_eq!(decoded.len(), expected.len(), "{stem}: sample count");
-        for (idx, (a, b)) in decoded.iter().zip(&expected).enumerate() {
-            let diff = (*a as i32 - *b as i32).abs();
-            assert!(
-                diff <= near,
-                "{stem}: sample {idx} diff {diff} exceeds near bound {near} \
+        check_pair(&jls, &pgm, near_bound(&stem));
+    }
+}
+
+#[test]
+#[ignore = "requires CHARLS_TEST_DATA from the pinned CharLS source"]
+fn charls_reference_grayscale() {
+    let root = PathBuf::from(std::env::var_os("CHARLS_TEST_DATA").unwrap());
+    for (stream, source, near) in [
+        (
+            "tulips-gray-8bit-512-512-hp-encoder.jls",
+            "tulips-gray-8bit-512-512.pgm",
+            0,
+        ),
+        ("test16_rm_5.jls", "conformance/test16.pgm", 0),
+        ("conformance/t16e3.jls", "conformance/test16.pgm", 3),
+    ] {
+        check_pair(&root.join(stream), &root.join(source), near);
+    }
+}
+
+fn check_pair(jls: &Path, pgm: &Path, near: i32) {
+    let stem = jls.display();
+    let (w, h, expected) = read_pgm(pgm);
+    let bytes = std::fs::read(jls).unwrap();
+    let (decoded, dw, dh) =
+        jpegls::decode(&bytes, w, h).unwrap_or_else(|e| panic!("{stem}: decode failed: {e}"));
+    assert_eq!((dw, dh), (w, h), "{stem}: dimensions");
+    assert_eq!(decoded.len(), expected.len(), "{stem}: sample count");
+    for (idx, (a, b)) in decoded.iter().zip(&expected).enumerate() {
+        let diff = (*a as i32 - *b as i32).abs();
+        assert!(
+            diff <= near,
+            "{stem}: sample {idx} diff {diff} exceeds near bound {near} \
                  (decoded {a}, expected {b})"
-            );
-        }
+        );
     }
 }
 
@@ -142,8 +163,60 @@ fn annex_e() {
         for near in [0, 3] {
             let name = format!("{stem}E{near}.JLS");
             let reference = std::fs::read(dir.join(&name)).unwrap();
+            let mut metadata = Vec::new();
+            jpegls::visit_metadata(&reference, |count, segment| {
+                assert_eq!(count, 0);
+                metadata.push(segment);
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(metadata, jpegls::read_header(&reference).unwrap().metadata);
+            let info = jpegls::read_stream_info(&reference).unwrap();
+            assert_eq!(info.format, jpegls::StreamFormat::Interchange);
+            assert_eq!(info.component_ids.len(), factors.len());
+            assert!(info
+                .scans
+                .iter()
+                .all(|s| s.spec.near == near && s.spec.interleave_mode == mode));
             let image = decode_sampled_image(&reference).unwrap();
             assert_eq!(image.near, near);
+            // Check an odd-origin crop against the original Annex E planes.
+            // T8SS stores green at quarter height and blue at half size.
+            let region = jpegls::Region {
+                x: 17,
+                y: 31,
+                width: 13,
+                height: 9,
+            };
+            let mut crop = vec![0; 13 * 9 * factors.len()];
+            jpegls::decode_region_into(&reference, region, &mut crop, 13 * factors.len(), Sample)
+                .unwrap();
+            let mut offset = 0;
+            for c in 0..factors.len() {
+                let (dx, dy) = match (stem, c) {
+                    ("T8SS", 1) => (1, 4),
+                    ("T8SS", 2) => (2, 2),
+                    _ => (1, 1),
+                };
+                let width = side as usize / dx;
+                for (i, pixel) in crop.chunks_exact(factors.len()).enumerate() {
+                    let index = offset + (31 + i / 13) / dy * width + (17 + i % 13) / dx;
+                    assert!(
+                        pixel[c].abs_diff(source[index]) <= u16::from(near),
+                        "{name} pixel {i} channel {c}"
+                    );
+                }
+                offset += width * (side as usize / dy);
+            }
+            if stem != "T16" && stem != "T8SS" {
+                let header = jpegls::read_header(&reference).unwrap();
+                let mut bytes = vec![0; header.destination_len(Planar, None).unwrap()];
+                jpegls::decode_into_u8(&reference, &mut bytes, side as usize, Planar).unwrap();
+                assert!(bytes
+                    .into_iter()
+                    .map(u16::from)
+                    .eq(image.samples.iter().copied()));
+            }
             assert_eq!(image.samples.len(), source.len());
             assert!(
                 image
@@ -171,6 +244,24 @@ fn annex_e() {
                 "{name} first mismatch {diff:?}, lengths {} vs {}",
                 encoded.len(),
                 reference.len()
+            );
+
+            opts.precision = Some(image.bits_per_sample);
+            let mut incremental = Vec::new();
+            let mut writer =
+                jpegls::PlanarEncoder::new_sampled(side, side, factors, &opts, &mut incremental)
+                    .unwrap();
+            if mode == Planar {
+                for plane in source.chunks_exact(source.len() / factors.len()) {
+                    writer.encode_plane(plane).unwrap();
+                }
+            } else {
+                writer.encode_scan(source).unwrap();
+            }
+            writer.finish().unwrap();
+            assert!(
+                incremental == reference,
+                "{name} incremental output differs"
             );
         }
     }

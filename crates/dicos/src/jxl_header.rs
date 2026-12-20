@@ -155,7 +155,7 @@ pub(crate) fn box_lengths(data: &[u8]) -> Option<(usize, usize)> {
     (header <= len && len <= data.len()).then_some((header, len))
 }
 
-fn container(frame: &[u8], prefix: &mut [u8], recompressed: bool) -> Option<usize> {
+pub(crate) fn container(frame: &[u8], prefix: &mut [u8], recompressed: bool) -> Option<usize> {
     let mut rest = frame.strip_prefix(b"\0\0\0\x0cJXL \r\n\x87\n")?;
     let (header, len) = box_lengths(rest)?;
     if &rest[4..8] != b"ftyp" || !rest[header..len].starts_with(b"jxl ") {

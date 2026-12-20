@@ -26,6 +26,15 @@ fn compare(path: &str, stream: &str, reference: &str, ht: bool) {
     opts.high_throughput = ht;
     opts.reduce = u8::from(stream == "p0_08");
     let image = decode_planar(&bytes, opts).unwrap_or_else(|e| panic!("{stream}: {e}"));
+    let header = jpeg2k::read_header(&bytes).unwrap();
+    if header.tiles_x > 1 || header.tiles_y > 1 {
+        opts.threads = std::num::NonZeroUsize::new(3);
+        let threaded = decode_planar(&bytes, opts).unwrap();
+        assert!(
+            threaded == image,
+            "{stream}: threaded reconstruction differs"
+        );
+    }
     // Only the first four planes of this 257-component ramp have PGX files.
     let references = if stream == "p0_13" {
         assert_eq!(image.components.len(), 257);
@@ -70,7 +79,11 @@ fn compare(path: &str, stream: &str, reference: &str, ht: bool) {
             } else {
                 value
             };
-            let diff = (v as i16).abs_diff(expected as i16);
+            let diff = if plane.signed {
+                (v as i16).abs_diff(expected as i16)
+            } else {
+                v.abs_diff(expected)
+            };
             peak = peak.max(diff);
             total += u64::from(diff).pow(2);
         }

@@ -96,11 +96,15 @@ fn gather<T: dwt::Coefficient>(
                 band.kind
             )));
         }
-        if !mask.is_empty() {
-            for (value, &selected) in row.iter_mut().zip(&mask[src..src + bw]) {
-                if selected {
+        if shift != 0 {
+            for (i, value) in row.iter_mut().enumerate() {
+                if !mask.is_empty() && mask[src + i] {
                     // Mb and the encoder's shift are each at most 37.
                     *value <<= shift;
+                } else if value.unsigned_abs() >= 1u128 << shift {
+                    return Err(CodecError::Unsupported(
+                        "Maxshift cannot separate background within 164 passes per packet and the coding magnitude limit".into(),
+                    ));
                 }
             }
         }
@@ -137,7 +141,10 @@ pub fn encode_tile(
         &cod,
         &[full_resolution(&cod)],
         &crate::Jpeg2kOptions::default(),
+        &[],
         None,
+        None,
+        &mut [],
         |_, k, l| (mb_for(k, l), 1.0),
     )
     .map(|v| v.0)
@@ -149,6 +156,51 @@ pub(crate) struct TileStyle<'a> {
     pub reversible: bool,
     pub step: (u8, u8),
     pub roi: u8,
+}
+
+// T.800 B.10.6 permits 164 passes per packet contribution. The first
+// populated layer needs 3*n-2 passes (55 planes), later layers need
+// 3*n (54 planes). From the finest boundary up, the first gap of 55
+// or more must therefore contain the first significant plane or be empty.
+pub(crate) fn mq_plane_limit(previews: &[u8]) -> u8 {
+    let mut low = 0;
+    for &high in previews.iter().rev() {
+        if high - low >= 55 {
+            break;
+        }
+        low = high;
+    }
+    low + 55
+}
+
+impl crate::Jpeg2kOptions {
+    pub(crate) fn mq_limit(&self) -> u8 {
+        // Whole blocks must fit all passes in one contribution.
+        mq_plane_limit(if self.whole_blocks() {
+            &[]
+        } else {
+            &self.preview_layers
+        })
+    }
+}
+
+impl TileStyle<'_> {
+    pub(crate) fn plane_limit(&self, options: &crate::Jpeg2kOptions) -> u8 {
+        use crate::markers::BlockCoding;
+        // HT emits a single cleanup without previews. With 56 significant
+        // planes, only a final jump from 55 omitted planes to zero can
+        // require 165 HT passes.
+        let ht = if !options.whole_blocks() && options.preview_layers.last() == Some(&55) {
+            55
+        } else {
+            56
+        };
+        match self.cod.block_coding {
+            BlockCoding::Ht => ht,
+            BlockCoding::Mixed => ht.max(options.mq_limit()),
+            BlockCoding::Part1 => options.mq_limit(),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -171,7 +223,14 @@ fn visit_packets(
     progression: ProgressionOrder,
     layers: u16,
     changes: &[crate::ProgressionChange],
-    mut visit: impl FnMut(usize, usize, u32, usize) -> Result<ControlFlow<()>, CodecError>,
+    mut visit: impl FnMut(
+        usize,
+        usize,
+        u32,
+        usize,
+        usize,
+        (u64, u64),
+    ) -> Result<ControlFlow<()>, CodecError>,
 ) -> Result<(), CodecError> {
     use std::cmp::Reverse;
     use ProgressionOrder::*;
@@ -191,7 +250,7 @@ fn visit_packets(
     // therefore suffices to skip all earlier packets, even with overlap.
     let mut covered = vec![[0usize; 33]; geom.len()];
     let mut remaining = geom.iter().flatten().filter(|g| g.count > 0).count();
-    for change in changes {
+    for (volume, change) in changes.iter().enumerate() {
         if remaining == 0 {
             break;
         }
@@ -230,7 +289,7 @@ fn visit_packets(
                 while let Some(Reverse((a, b, c))) = queue.pop() {
                     let (l, r) = if change.order == Lrcp { (a, b) } else { (b, a) };
                     for p in 0..geom[c][r].count {
-                        if visit(r, c, p, l)?.is_break() {
+                        if visit(r, c, p, l, volume, (0, u64::from(p)))?.is_break() {
                             return Ok(());
                         }
                     }
@@ -260,9 +319,9 @@ fn visit_packets(
                 for (c, r, start) in active {
                     queue.push(key(c, r, 0, start));
                 }
-                while let Some(Reverse((_, _, c, r, p, start))) = queue.pop() {
+                while let Some(Reverse((_, position, c, r, p, start))) = queue.pop() {
                     for l in start..end {
-                        if visit(r, c, p, l)?.is_break() {
+                        if visit(r, c, p, l, volume, position)?.is_break() {
                             return Ok(());
                         }
                     }
@@ -328,16 +387,80 @@ fn region_mask(
     mask
 }
 
+pub(crate) struct EncodedPart {
+    pub end: usize,
+    pub plt: Vec<u8>,
+    pub ppt: Vec<u8>,
+}
+
+fn finish_part(
+    end: usize,
+    lengths: crate::plt::Writer,
+    packed: Option<&mut crate::packed::Writer>,
+) -> Result<EncodedPart, CodecError> {
+    Ok(EncodedPart {
+        end,
+        plt: lengths.finish(),
+        ppt: match packed {
+            Some(writer) => writer.end_tile_part()?,
+            None => Vec::new(),
+        },
+    })
+}
+
+// Keep only coordinates up to and including the requested dimension.
+// LRCP and RLCP visit local precinct indices. The other orders merge
+// precincts by reference-grid position across components or resolutions.
+fn part_key(
+    split: crate::TileParts,
+    order: ProgressionOrder,
+    layer: usize,
+    r: usize,
+    c: usize,
+    pos: (u64, u64),
+) -> (usize, usize, usize, (u64, u64)) {
+    use crate::TileParts::*;
+    use ProgressionOrder::*;
+    let zero = (0, 0);
+    match (order, split) {
+        (_, Auto | Single) => (0, 0, 0, zero),
+        (Lrcp, Layer) => (layer, 0, 0, zero),
+        (Lrcp, Resolution) | (Rlcp, Layer) => (layer, r, 0, zero),
+        (Lrcp | Rlcp, Component) => (layer, r, c, zero),
+        (Lrcp | Rlcp, Position) => (layer, r, c, pos),
+        (Rpcl, Position) => (0, r, 0, pos),
+        (Pcrl, Position) => (0, 0, 0, pos),
+        (Cprl, Position) => (0, 0, c, pos),
+        (Rlcp | Rpcl, Resolution) => (0, r, 0, zero),
+        (Cprl, Component) => (0, 0, c, zero),
+        (Pcrl, Component) => (0, 0, c, pos),
+        (Rpcl, Component) | (Pcrl | Cprl, Resolution) => (0, r, c, pos),
+        (Rpcl | Pcrl | Cprl, Layer) => (layer, r, c, pos),
+    }
+}
+
+pub(crate) enum ShiftMeasure<'a> {
+    Selected(&'a mut [u8]),
+    Background {
+        floors: &'a mut [u8],
+        overflow: &'a mut [bool],
+    },
+}
+
 /// Encode each code-block once and emit its contributions in packet order.
+#[allow(clippy::too_many_arguments)]
 pub fn encode_components<T: dwt::Coefficient>(
     mut planes: Vec<Plane<T>>,
     tile: Rect,
     cod: &CodMarker,
     styles: &[TileStyle],
     options: &crate::Jpeg2kOptions,
+    changes: &[crate::ProgressionChange],
     mut packed: Option<&mut crate::packed::Writer>,
+    measure: Option<ShiftMeasure<'_>>,
+    counts: &mut [usize],
     quantization: impl Fn(usize, BandKind, u8) -> (u32, f32),
-) -> Result<(Vec<u8>, Vec<usize>), CodecError> {
+) -> Result<(Vec<u8>, Vec<EncodedPart>), CodecError> {
     checked_area(tile.width(), tile.height())?;
     let mut geom = Vec::with_capacity(styles.len());
     let mut masks = Vec::with_capacity(styles.len());
@@ -387,14 +510,129 @@ pub fn encode_components<T: dwt::Coefficient>(
         }
     }
 
+    let code_block = |c: usize,
+                      cb: &CodeBlockGeom,
+                      kind: BandKind,
+                      mb: u32,
+                      coeffs: &[i128]|
+     -> Result<Option<CodedBlock>, CodecError> {
+        let bw = cb.rect.width() as usize;
+        let bh = cb.rect.height() as usize;
+        #[cfg(not(feature = "htj2k"))]
+        let _ = mb;
+        let mq = || {
+            let mut block = encode_code_block(
+                coeffs,
+                bw,
+                bh,
+                kind,
+                styles[c].cod.cb_style,
+                cod.num_layers > 1 && !options.whole_blocks(),
+            );
+            if options.ht_whole_block_layers && !options.resolution_layers {
+                block.whole_layer = Some(
+                    options
+                        .preview_layers
+                        .partition_point(|&skip| u32::from(skip) >= block.num_bitplanes),
+                );
+            }
+            block
+        };
+        #[cfg(feature = "htj2k")]
+        if styles[c].cod.block_coding != crate::markers::BlockCoding::Part1 {
+            let ht = crate::ht::encode(
+                coeffs,
+                bw,
+                bh,
+                mb + u32::from(styles[c].roi),
+                options,
+                styles[c].cod.cb_style.vertical_causal,
+            );
+            if styles[c].cod.block_coding != crate::markers::BlockCoding::Mixed {
+                return ht;
+            }
+            return crate::ht::choose_mixed(ht, mq, options.mq_limit());
+        }
+        let coded = mq();
+        Ok((coded.num_bitplanes != 0).then_some(coded))
+    };
+    if let Some(measure) = measure {
+        let (shifts, mut overflow) = match measure {
+            ShiftMeasure::Selected(shifts) => (shifts, None),
+            ShiftMeasure::Background { floors, overflow } => (floors, Some(overflow)),
+        };
+        for (c, style) in styles.iter().enumerate() {
+            let limit = style.plane_limit(options);
+            // A tile outside the ROI can still set the global background floor.
+            if style.roi == 0
+                || shifts[c] == 0
+                || (overflow.is_none() && (2 * style.roi <= limit || masks[c].is_empty()))
+            {
+                continue;
+            }
+            let stride = tile.sampled(style.step).width() as usize;
+            for res in &geom[c] {
+                let level = decomposition_level(res.r, style.cod.decomp_levels);
+                for p in 0..res.count {
+                    for band in res.bands(p) {
+                        let q = quantization(c, band.kind, level);
+                        for cb in &band.cbs {
+                            let values =
+                                gather(&planes[c], stride, &band, cb, q, &masks[c], style.roi)?;
+                            // A capacity error in one component says nothing about the
+                            // others. Probe each candidate until its first failure.
+                            if let Some(failed) = overflow.as_deref_mut() {
+                                if !failed[c] {
+                                    match code_block(c, cb, band.kind, q.0, &values) {
+                                        Err(CodecError::HtBlockCapacity(_)) => failed[c] = true,
+                                        Err(e) => return Err(e),
+                                        Ok(_) => {}
+                                    }
+                                }
+                            }
+                            // At the original conservative shift, every background
+                            // magnitude vanishes when the low bits are discarded.
+                            for value in values {
+                                let magnitude = value.unsigned_abs();
+                                let selected = magnitude >> style.roi;
+                                if overflow.is_some() {
+                                    if selected == 0 {
+                                        shifts[c] =
+                                            shifts[c].max(128 - magnitude.leading_zeros() as u8);
+                                    }
+                                    continue;
+                                }
+                                let bits = 128 - selected.leading_zeros() as u8;
+                                shifts[c] = shifts[c].min(limit - bits);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return Ok((Vec::new(), Vec::new()));
+    }
+
     let mut out = Vec::new();
 
-    let split = options.high_throughput
-        && cod.progression == ProgressionOrder::Rpcl
-        && options.progression_changes.is_empty()
-        && packed.is_none();
-    let mut boundaries = Vec::new();
-    let mut last_resolution = None;
+    let split = match options.tile_parts {
+        crate::TileParts::Auto
+            if options.high_throughput
+                && cod.progression == ProgressionOrder::Rpcl
+                && changes.is_empty()
+                && packed.is_none() =>
+        {
+            crate::TileParts::Resolution
+        }
+        crate::TileParts::Auto => crate::TileParts::Single,
+        other => other,
+    };
+    let mut parts = Vec::new();
+    let mut lengths = crate::plt::Writer::default();
+    let auto_plm = options.plm && options.tile_parts == crate::TileParts::Auto;
+    let mut header = packed.as_ref().map(|_| Vec::new());
+    let eph = cod.scod & CODING_STYLE_EPH != 0;
+    let mut previous = None;
     let mut sequence = 0u16;
     let mut pending = std::collections::HashMap::new();
     visit_packets(
@@ -403,11 +641,9 @@ pub fn encode_components<T: dwt::Coefficient>(
         styles,
         cod.progression,
         cod.num_layers,
-        &options.progression_changes,
-        |r, c, p, layer| {
-            if split && last_resolution.replace(r) != Some(r) {
-                boundaries.push(out.len());
-            }
+        changes,
+        |r, c, p, layer, volume, position| {
+            let start = out.len();
             let res = &geom[c][r];
             let buf = &planes[c];
             let stride = tile.sampled(styles[c].step).width() as usize;
@@ -434,43 +670,22 @@ pub fn encode_components<T: dwt::Coefficient>(
                     mbs.push(mb + u32::from(styles[c].roi));
                     let mut blocks: Vec<Option<CodedBlock>> = Vec::with_capacity(band.cbs.len());
                     for cb in &band.cbs {
-                        let bw = cb.rect.width() as usize;
-                        let bh = cb.rect.height() as usize;
                         let coeffs =
                             gather(buf, stride, band, cb, (mb, step), &masks[c], styles[c].roi)?;
-                        let mq = || {
-                            encode_code_block(
-                                &coeffs,
-                                bw,
-                                bh,
-                                band.kind,
-                                styles[c].cod.cb_style,
-                                cod.num_layers > 1,
-                            )
-                        };
-                        #[cfg(feature = "htj2k")]
-                        if styles[c].cod.block_coding != crate::markers::BlockCoding::Part1 {
-                            let ht = crate::ht::encode(
-                                &coeffs,
-                                bw,
-                                bh,
-                                mb + u32::from(styles[c].roi),
-                                &options.preview_layers,
-                                styles[c].cod.cb_style.vertical_causal,
-                            );
-                            if styles[c].cod.block_coding != crate::markers::BlockCoding::Mixed {
-                                blocks.push(ht?);
-                                continue;
-                            }
-                            blocks.push(crate::ht::choose_mixed(ht, mq, &options.preview_layers)?);
-                            continue;
-                        }
-                        let coded = mq();
-                        blocks.push(if coded.num_bitplanes == 0 {
-                            None
+                        blocks.push(code_block(c, cb, band.kind, mb, &coeffs)?);
+                    }
+                    if options.resolution_layers {
+                        // LL is always present, even for components with fewer levels.
+                        let first = if res.r == 0 {
+                            0
                         } else {
-                            Some(coded)
-                        });
+                            options
+                                .preview_layers
+                                .partition_point(|&skip| skip >= level)
+                        };
+                        for block in blocks.iter_mut().flatten() {
+                            block.whole_layer = Some(first);
+                        }
                     }
                     all_blocks.push(blocks);
                 }
@@ -487,18 +702,46 @@ pub fn encode_components<T: dwt::Coefficient>(
                 crate::packet::Layer {
                     index: layer,
                     previews: &options.preview_layers,
-                    eph: cod.scod & CODING_STYLE_EPH != 0,
+                    eph,
                 },
-                packed.as_deref_mut(),
+                header.as_mut(),
                 &mut out,
             )?;
+            let length = out.len() - start;
+            // PLM counts encoded length bytes. Keep the packed header pending
+            // until the body length determines which part owns this packet.
+            let boundary = split != crate::TileParts::Single && {
+                let order = changes.get(volume).map_or(cod.progression, |v| v.order);
+                let key = (volume, part_key(split, order, layer, r, c, position));
+                previous.replace(key).is_some_and(|last| last != key)
+            };
+            if boundary || (auto_plm && lengths.would_exceed_plm(length)) {
+                if parts.len() >= 254 {
+                    return Err(CodecError::Unsupported("more than 255 tile-parts".into()));
+                }
+                parts.push(finish_part(
+                    start,
+                    std::mem::take(&mut lengths),
+                    packed.as_deref_mut(),
+                )?);
+            }
+            if let (Some(writer), Some(bytes)) = (packed.as_deref_mut(), header.as_ref()) {
+                writer.push(bytes, eph)?;
+            }
+            if !counts.is_empty() {
+                counts[layer] += length;
+            }
+            if options.plt || options.plm {
+                lengths.push(length)?;
+            }
             if layer + 1 < usize::from(cod.num_layers) {
                 pending.insert(key, (bands, states, mbs, all_blocks));
             }
             Ok(ControlFlow::Continue(()))
         },
     )?;
-    Ok((out, boundaries))
+    parts.push(finish_part(out.len(), lengths, packed)?);
+    Ok((out, parts))
 }
 
 /// Decode a tile-component from a concatenation of packets in any progression order.
@@ -515,8 +758,13 @@ pub fn decode_tile(
     let cod = crate::markers::build_cod(num_levels, xcb, ycb);
     let mut decoded = decode_subbands(
         TilePackets {
+            selected: None,
             jpt_prefix: false,
             reduce: 0,
+            read_skip: 0,
+            concealed_blocks: None,
+            plt: None,
+            incomplete_tiles: None,
             max_layers: None,
             bitstream,
             packed: None,
@@ -529,6 +777,7 @@ pub fn decode_tile(
         &[full_resolution(&cod)],
         |_, kind, level| mb_for(kind, level),
         |_, _, _| unreachable!(),
+        None,
     )?;
     let Plane::Integer(mut buf) = decoded.pop().unwrap() else {
         unreachable!()
@@ -583,6 +832,7 @@ fn last_precincts(
     output: Rect,
     window: Option<Rect>,
     reduce: u8,
+    read_skip: u8,
 ) -> Vec<Vec<Option<u32>>> {
     geom.iter()
         .zip(styles)
@@ -593,7 +843,7 @@ fn last_precincts(
             grids
                 .iter()
                 .map(|grid| {
-                    if grid.r > levels {
+                    if grid.r > style.cod.decomp_levels - read_skip {
                         return None;
                     }
                     match &mask {
@@ -610,6 +860,7 @@ fn last_precincts(
 
 // Trace the requested samples through the inverse lifting steps. A precinct
 // just beyond a window can still supply coefficients needed at its edge.
+#[allow(clippy::too_many_arguments)]
 fn select_precincts<'a>(
     source: &'a BTreeMap<u64, PrecinctBin>,
     geom: &[Vec<crate::geometry::PrecinctGrid>],
@@ -617,19 +868,27 @@ fn select_precincts<'a>(
     output: Rect,
     window: Option<Rect>,
     reduce: u8,
+    read_skip: u8,
     require_complete: bool,
+    wanted: impl Fn(usize) -> bool,
 ) -> Result<BTreeMap<PacketKey, &'a [u8]>, CodecError> {
     let mut selected = BTreeMap::new();
     let components = geom.len() as u64;
     let mut totals = Vec::with_capacity(geom.len());
     for (c, (grids, style)) in geom.iter().zip(styles).enumerate() {
+        if !wanted(c) {
+            // Bin IDs still use the original component count. Validate any
+            // supplied IDs even when this plane needs no reconstruction.
+            totals.push(grids.iter().map(|grid| u64::from(grid.count)).sum());
+            continue;
+        }
         let rect = output.sampled(style.step);
         let levels = style.cod.decomp_levels - reduce;
         let stride = rect.width() as usize;
         let mask = window.map(|area| window_mask(rect, area, style, levels));
         let mut prior = 0u64;
         for grid in grids {
-            if grid.r <= levels {
+            if grid.r <= style.cod.decomp_levels - read_skip {
                 for p in 0..grid.count {
                     if mask
                         .as_ref()
@@ -662,9 +921,15 @@ fn select_precincts<'a>(
 }
 
 pub(crate) struct TilePackets<'a> {
+    /// Skip tier-1 decoding for unselected components, retaining wire order.
+    pub selected: Option<&'a [bool]>,
     pub jpt_prefix: bool,
     pub window: Option<Rect>,
     pub reduce: u8,
+    pub read_skip: u8,
+    pub concealed_blocks: Option<&'a std::sync::atomic::AtomicUsize>,
+    pub plt: Option<&'a crate::plt::Lengths>,
+    pub incomplete_tiles: Option<&'a std::sync::atomic::AtomicUsize>,
     pub max_layers: Option<std::num::NonZeroU16>,
     pub bitstream: &'a [u8],
     pub packed: Option<crate::packed::Cursor<'a>>,
@@ -680,11 +945,17 @@ pub fn decode_subbands<'a, T: dwt::Coefficient>(
     styles: &[TileStyle],
     mb_for: impl Fn(usize, BandKind, u8) -> u32,
     step_for: impl Fn(usize, BandKind, u8) -> f32,
+    mut packets: Option<&mut Vec<crate::codestream::PacketInfo>>,
 ) -> Result<Vec<Plane<T>>, CodecError> {
     checked_area(tile.width(), tile.height())?;
     let TilePackets {
+        selected,
         jpt_prefix,
         reduce,
+        read_skip,
+        concealed_blocks,
+        plt,
+        incomplete_tiles,
         max_layers,
         bitstream,
         mut packed,
@@ -692,6 +963,10 @@ pub fn decode_subbands<'a, T: dwt::Coefficient>(
         window,
         changes,
     } = input;
+    if selected.is_some_and(|mask| mask.len() != styles.len()) {
+        return Err(CodecError::InvalidData("invalid component mask".into()));
+    }
+    let wanted = |c: usize| selected.is_none_or(|mask| mask[c]);
     let geom: Vec<_> = styles
         .iter()
         .map(|s| tile_geometry(tile.sampled(s.step), s.cod))
@@ -716,13 +991,15 @@ pub fn decode_subbands<'a, T: dwt::Coefficient>(
                 output,
                 window,
                 reduce,
+                read_skip,
                 layers == cod.num_layers,
+                wanted,
             )
         })
         .transpose()?;
     let inline_keys = bins
         .as_ref()
-        .filter(|_| inline_jpp && (window.is_some() || reduce != 0))
+        .filter(|_| inline_jpp && (selected.is_some() || window.is_some() || read_skip != 0))
         .map(|b| b.keys().copied().collect::<Vec<_>>());
     let count: u64 = if let Some(keys) = &inline_keys {
         keys.len() as u64
@@ -736,7 +1013,9 @@ pub fn decode_subbands<'a, T: dwt::Coefficient>(
     } else {
         bitstream.len() as u64
     };
-    if !jpt_prefix && available < count * u64::from(visit_layers) {
+    let recovery =
+        incomplete_tiles.filter(|_| !jpt_prefix && precincts.is_none() && packets.is_none());
+    if recovery.is_none() && !jpt_prefix && available < count * u64::from(visit_layers) {
         return Err(CodecError::InvalidData("missing packet headers".into()));
     }
     struct Packet<'a> {
@@ -747,8 +1026,13 @@ pub fn decode_subbands<'a, T: dwt::Coefficient>(
     }
     let mut planes: Vec<_> = styles
         .iter()
-        .map(|style| {
-            let n = output.sampled(style.step).area() as usize;
+        .enumerate()
+        .map(|(c, style)| {
+            let n = if wanted(c) {
+                output.sampled(style.step).area() as usize
+            } else {
+                0
+            };
             if style.reversible {
                 Plane::Integer(vec![T::default(); n])
             } else {
@@ -766,10 +1050,45 @@ pub fn decode_subbands<'a, T: dwt::Coefficient>(
         data.strip_prefix(&[0xff, 0x92])
             .ok_or_else(|| CodecError::InvalidData("missing EPH marker".into()))
     };
-    let mut visit = |r: usize, component: usize, p: u32, layer: usize| -> Result<(), CodecError> {
+    // Only errors at these packet framing sites may end a tile early.
+    // Entropy, geometry and progression errors keep their own policies.
+    let mut bounded = None;
+    let mut lengths = recovery
+        .and(plt)
+        .and_then(|table| table.get(count * u64::from(visit_layers)))
+        .filter(|lengths| {
+            let Some(cursor) = &packed else {
+                // Inline packets always have at least one header byte.
+                return !lengths.contains(&0);
+            };
+            if cod.scod & CODING_STYLE_EPH == 0 {
+                return false;
+            }
+            bounded = cursor.bounded_headers(lengths).map(Vec::into_iter);
+            bounded.is_some()
+        })
+        .map(|v| v.iter());
+    if bounded.is_some() {
+        packed = None;
+    }
+
+    let mut visit_one = |r: usize,
+                         component: usize,
+                         p: u32,
+                         layer: usize,
+                         stream: &mut &'a [u8],
+                         isolated_header: Option<&mut &'a [u8]>,
+                         damaged: &mut bool|
+     -> Result<(), CodecError> {
+        let mut mark_damage =
+            |err: &CodecError| *damaged = matches!(err, CodecError::InvalidData(_));
         let grid = &geom[component][r];
         let num_levels = styles[component].cod.decomp_levels;
         let level = decomposition_level(grid.r, num_levels);
+        let reconstruct = wanted(component)
+            && num_levels
+                .checked_sub(read_skip)
+                .is_some_and(|max| grid.r <= max);
         let buf = &mut planes[component];
         let shift = u32::from(styles[component].roi);
         let stride = output.sampled(styles[component].step).width() as usize;
@@ -777,7 +1096,7 @@ pub fn decode_subbands<'a, T: dwt::Coefficient>(
         let key = (r, component, p);
         let mut absent = &[][..];
         let (rest, skip_body) = match &mut bins {
-            None => (&mut stream, false),
+            None => (stream, false),
             Some(bins) => match bins.get_mut(&key) {
                 Some(bytes) if layer < limit => (bytes, false),
                 _ => (&mut absent, true),
@@ -787,15 +1106,52 @@ pub fn decode_subbands<'a, T: dwt::Coefficient>(
             *rest = rest
                 .strip_prefix(&[0xff, 0x91, 0, 4])
                 .and_then(|b| b.get(2..))
-                .ok_or_else(|| CodecError::InvalidData("invalid SOP marker".into()))?;
+                .ok_or_else(|| CodecError::InvalidData("invalid SOP marker".into()))
+                .inspect_err(&mut mark_damage)?;
         }
+        let packed_body =
+            (packets.is_some() && packed.is_some()).then(|| bitstream.len() - rest.len());
         let headers = match packed.as_mut() {
             Some(cursor) => cursor.next(consumed)?,
-            None => &mut *rest,
+            None => isolated_header.unwrap_or(&mut *rest),
         };
-        let empty = headers.first() == Some(&0);
+        let packets_enabled = packets.is_some();
+        // Packed headers borrow the original marker bytes, while bodies
+        // use the concatenated tile buffer. The caller rebases both.
+        let header_start = headers.as_ptr() as usize;
+        let mut record = |tail: &[u8], end: Option<usize>| -> Result<(), CodecError> {
+            if let Some(entries) = &mut packets {
+                if entries.len() >= 524_288 {
+                    return Err(CodecError::Unsupported(
+                        "packet index exceeds 524288 entries".into(),
+                    ));
+                }
+                let header_end = packed_body.unwrap_or_else(|| bitstream.len() - tail.len());
+                entries.push(crate::codestream::PacketInfo {
+                    tile: 0,
+                    component: component as u16,
+                    resolution: r as u8,
+                    precinct: p,
+                    layer: layer as u16,
+                    range: consumed..end.unwrap_or(header_end),
+                    packed_header: packed_body.map(|_| header_start..tail.as_ptr() as usize),
+                    header_end,
+                });
+            }
+            Ok(())
+        };
+        // Recovery permits fewer header bytes than packets. Detect exhaustion
+        // before allocating tag trees and block state for the next precinct.
+        if headers.is_empty() {
+            *damaged = true;
+            return Err(CodecError::InvalidData("packet header truncated".into()));
+        }
+        let empty = headers[0] == 0;
         if empty {
-            *headers = after_header(&headers[1..])?;
+            *headers = after_header(&headers[1..]).inspect_err(&mut mark_damage)?;
+            if packets_enabled {
+                record(headers, None)?;
+            }
             if (layer + 1 < nl && layer + 1 != finish) || !pending.contains_key(&key) {
                 return Ok(());
             }
@@ -816,10 +1172,14 @@ pub fn decode_subbands<'a, T: dwt::Coefficient>(
                     .iter()
                     .map(|b| mb_for(component, b.kind, level) + shift)
                     .collect(),
-                blocks: bands
-                    .iter()
-                    .map(|b| (0..b.cbs.len()).map(|_| None).collect())
-                    .collect(),
+                blocks: if reconstruct {
+                    bands
+                        .iter()
+                        .map(|b| (0..b.cbs.len()).map(|_| None).collect())
+                        .collect()
+                } else {
+                    Vec::new()
+                },
                 bands,
             }
         });
@@ -830,24 +1190,28 @@ pub fn decode_subbands<'a, T: dwt::Coefficient>(
                 &packet.bands,
                 &packet.mbs,
                 headers,
-            )?;
-            *headers = after_header(&headers[header..])?;
+            )
+            .inspect_err(&mut mark_damage)?;
+            *headers = after_header(&headers[header..]).inspect_err(&mut mark_damage)?;
+            let header_tail = *headers;
             for (bi, band) in contribs.into_iter().enumerate() {
                 if skip_body {
                     break;
                 }
-                for (slot, c) in packet.blocks[bi].iter_mut().zip(band) {
+                for (block_index, c) in band.into_iter().enumerate() {
                     let Some(c) = c else { continue };
-                    let data = rest.get(..c.len).ok_or_else(|| {
-                        CodecError::InvalidData("code-block body truncated".into())
-                    })?;
+                    let data = rest
+                        .get(..c.len)
+                        .ok_or_else(|| CodecError::InvalidData("code-block body truncated".into()))
+                        .inspect_err(&mut mark_damage)?;
                     *rest = &rest[c.len..];
                     // Keep parsing packet headers and checking body lengths.
                     // Later layers can precede other precincts in wire order.
-                    if layer >= limit || grid.r > num_levels - reduce {
+                    if layer >= limit || !reconstruct {
                         continue;
                     }
-                    let block = slot.get_or_insert_with(|| BlockInput {
+                    let block = packet.blocks[bi][block_index].get_or_insert_with(|| BlockInput {
+                        concealed_blocks,
                         #[cfg(feature = "htj2k")]
                         ht_mb: c.ht.then_some(packet.mbs[bi]),
                         style: styles[component].cod.cb_style,
@@ -885,6 +1249,9 @@ pub fn decode_subbands<'a, T: dwt::Coefficient>(
                     }
                 }
             }
+            if packets_enabled {
+                record(header_tail, Some(bitstream.len() - rest.len()))?;
+            }
         }
         if layer + 1 == finish {
             for (band, blocks) in packet.bands.iter().zip(&mut packet.blocks) {
@@ -911,7 +1278,7 @@ pub fn decode_subbands<'a, T: dwt::Coefficient>(
                                 w,
                                 h,
                                 band.kind,
-                                T::MAGNITUDE_BITS,
+                                <i64 as dwt::Coefficient>::MAGNITUDE_BITS,
                                 |v, half| {
                                     let doubled = v * 2 + if half { v.signum() } else { 0 };
                                     doubled as f32 * 0.5 * step
@@ -928,6 +1295,42 @@ pub fn decode_subbands<'a, T: dwt::Coefficient>(
         }
         Ok(())
     };
+    let mut damaged = false;
+    let mut isolated = false;
+    let mut lost = std::collections::HashSet::new();
+    let mut visit = |r, c, p, layer| {
+        let Some(lengths) = &mut lengths else {
+            return visit_one(r, c, p, layer, &mut stream, None, &mut damaged);
+        };
+        let size = lengths
+            .next()
+            .ok_or_else(|| CodecError::InvalidData("missing PLT entry".into()))?;
+        let (mut packet, tail) = stream
+            .split_at_checked(*size as usize)
+            .ok_or_else(|| CodecError::InvalidData("PLT exceeds tile".into()))?;
+        stream = tail;
+        // Consume the header even for skipped layers and corrupt SOP markers.
+        let mut header = bounded.as_mut().and_then(Iterator::next);
+        // Later layers reuse tag trees and code-block state from this precinct.
+        let key = (r, c, p);
+        if lost.contains(&key) {
+            return Ok(());
+        }
+        let mut framing = false;
+        let result = visit_one(r, c, p, layer, &mut packet, header.as_mut(), &mut framing);
+        if framing {
+            isolated = true;
+            if layer + 1 < nl {
+                lost.insert(key);
+            }
+            return Ok(());
+        }
+        result?;
+        if !packet.is_empty() || header.is_some_and(|h| !h.is_empty()) {
+            return Err(CodecError::InvalidData("PLT packet length mismatch".into()));
+        }
+        Ok(())
+    };
     if let Some(keys) = inline_keys {
         // Independent bins need no global progression walk. Visit only
         // supplied dependencies, completing one precinct before the next.
@@ -937,21 +1340,29 @@ pub fn decode_subbands<'a, T: dwt::Coefficient>(
             }
         }
     } else {
-        let last = jpt_prefix.then(|| last_precincts(&geom, styles, output, window, reduce));
+        let last = jpt_prefix.then(|| {
+            let mut last = last_precincts(&geom, styles, output, window, reduce, read_skip);
+            for (c, resolutions) in last.iter_mut().enumerate() {
+                if !wanted(c) {
+                    resolutions.fill(None);
+                }
+            }
+            last
+        });
         let mut remaining = last
             .iter()
             .flatten()
             .flatten()
             .filter(|p| p.is_some())
             .count();
-        visit_packets(
+        let result = visit_packets(
             tile,
             &geom,
             styles,
             cod.progression,
             visit_layers,
             changes,
-            |r, c, p, layer| {
+            |r, c, p, layer, _, _| {
                 if let Some(last) = &last {
                     if remaining == 0 {
                         return Ok(ControlFlow::Break(()));
@@ -967,7 +1378,15 @@ pub fn decode_subbands<'a, T: dwt::Coefficient>(
                     ControlFlow::Continue(())
                 })
             },
-        )?;
+        );
+        if let Some(counter) = recovery.filter(|_| damaged) {
+            counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Ok(planes);
+        }
+        result?;
+        if let Some(counter) = recovery.filter(|_| isolated) {
+            counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         if jpt_prefix {
             if remaining != 0 {
                 return Err(CodecError::InvalidData("incomplete JPT packets".into()));
@@ -1049,6 +1468,70 @@ mod tests {
                 v
             }
         }
+    }
+
+    #[test]
+    fn unselected_packets_consume_bytes_without_allocating_planes() {
+        let cod = crate::markers::build_cod(0, 4, 4);
+        let first = encode_tile(&pattern(2, 8, 8), 8, 8, 0, 4, 4, mb40).unwrap();
+        let second = pattern(1, 8, 8);
+        let last = encode_tile(&second, 8, 8, 0, 4, 4, mb40).unwrap();
+        let decode = |bitstream: &[u8], precincts: Option<&BTreeMap<u64, PrecinctBin>>| {
+            decode_subbands::<i32>(
+                TilePackets {
+                    selected: Some(&[false, true]),
+                    jpt_prefix: false,
+                    reduce: 0,
+                    read_skip: 0,
+                    concealed_blocks: None,
+                    plt: None,
+                    incomplete_tiles: None,
+                    max_layers: None,
+                    bitstream,
+                    packed: None,
+                    precincts,
+                    window: None,
+                    changes: &[],
+                },
+                Rect::origin(8, 8),
+                &cod,
+                &[full_resolution(&cod), full_resolution(&cod)],
+                |_, kind, level| mb40(kind, level),
+                |_, _, _| unreachable!(),
+                None,
+            )
+        };
+        assert!(decode(&first[..first.len() - 1], None).is_err());
+        let planes = decode(&[first, last.clone()].concat(), None).unwrap();
+        let [Plane::Integer(a), Plane::Integer(b)] = planes.as_slice() else {
+            panic!("expected two reversible planes")
+        };
+        assert_eq!(a.capacity(), 0);
+        assert_eq!(b, &second);
+
+        let mut bins = BTreeMap::new();
+        assert!(decode(&[], Some(&bins)).is_err());
+        bins.insert(
+            1,
+            PrecinctBin {
+                data: last,
+                complete: true,
+            },
+        );
+        let sparse = decode(&[], Some(&bins)).unwrap();
+        let Plane::Integer(plane) = &sparse[1] else {
+            panic!("expected reversible plane")
+        };
+        assert_eq!(plane, &second);
+        // Nonexistent second precinct on unselected component zero.
+        bins.insert(
+            2,
+            PrecinctBin {
+                data: vec![],
+                complete: true,
+            },
+        );
+        assert!(decode(&[], Some(&bins)).is_err());
     }
 
     #[test]
@@ -1161,6 +1644,32 @@ mod tests {
         for v in [0i32, 1, 2047, -2047] {
             roundtrip(&[v], 1, 1, 0, 2, 2);
             roundtrip(&[v], 1, 1, 3, 6, 6);
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn mq_plane_limit_matches_packet_prefixes() {
+    for high in 1..=73 {
+        for low in 0..high {
+            let schedule = [high, low];
+            let previews = if low == 0 {
+                &schedule[..1]
+            } else {
+                &schedule[..]
+            };
+            let limit = mq_plane_limit(previews);
+            for planes in 1u8..=74 {
+                let mut prior = 0;
+                let fits = previews.iter().copied().chain([0]).all(|skip| {
+                    let total = (3 * u32::from(planes.saturating_sub(skip))).saturating_sub(2);
+                    let fits = total - prior <= 164;
+                    prior = total;
+                    fits
+                });
+                assert_eq!(planes <= limit, fits, "{previews:?} {planes}");
+            }
         }
     }
 }

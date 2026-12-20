@@ -16,6 +16,12 @@ use crate::{
 
 use crate::legacy;
 
+#[path = "incremental.rs"]
+mod incremental;
+#[path = "planar.rs"]
+mod planar;
+pub use planar::PlanarEncoder;
+
 // ---------------------------------------------------------------------------
 // JPEG-LS markers
 // ---------------------------------------------------------------------------
@@ -72,7 +78,10 @@ pub fn encode_with_options(
             "legacy JPEG-LS scan configuration".into(),
         ));
     }
-    if !opts.mapping_tables.is_empty()
+    if opts.mapping_tables_at_scan
+        || !opts.mapping_tables.is_empty()
+        || !opts.external_mapping_selectors.is_empty()
+        || !opts.extra_mapping_tables.is_empty()
         || opts.external_mapping_tables
         || !opts.external_mapping_table_ids.is_empty()
     {
@@ -83,6 +92,17 @@ pub fn encode_with_options(
     if opts.defer_height || opts.defer_height_lse {
         return Err(CodecError::Unsupported(
             "legacy JPEG-LS deferred height".into(),
+        ));
+    }
+    if opts.even_destination_size
+        || opts.include_version
+        || opts.jai_presets
+        || opts.spiff.is_some()
+        || !opts.metadata.is_empty()
+        || !opts.scan_metadata.is_empty()
+    {
+        return Err(CodecError::Unsupported(
+            "legacy JPEG-LS encoding options".into(),
         ));
     }
     if opts.presets.is_some() {
@@ -201,6 +221,93 @@ pub fn encode_image(
     )
 }
 
+/// Encode full-resolution strided samples in frame component order.
+///
+/// The layout and stride follow [`crate::decode_into`]. Padding is ignored,
+/// including optional trailing padding. The encoded scan layout is selected
+/// independently by `opts`. Packed planar samples are borrowed directly;
+/// other layouts are gathered once before encoding.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_from(
+    samples: &[u16],
+    width: u32,
+    height: u32,
+    components: u8,
+    stride: usize,
+    layout: InterleaveMode,
+    opts: &EncodeOptions,
+    output: &mut dyn Write,
+) -> Result<(), CodecError> {
+    let (w, h, n) = (width as usize, height as usize, usize::from(components));
+    let area = crate::image_area(w, h)?;
+    layout.validate_stride(w, h, n, stride, samples.len())?;
+    // The checked strided span contains at least area * n samples.
+    let len = area * n;
+    if (layout == InterleaveMode::Planar || n == 1) && (stride == w || h * n == 1) {
+        return encode_image(&samples[..len], width, height, components, opts, output);
+    }
+    let packed = gather(samples, (w, h, n), stride, layout, len)?;
+    encode_image(&packed, width, height, components, opts, output)
+}
+
+/// Like [encode_from] for 2–8 bit samples. Stride counts bytes.
+/// The default precision is eight bits. Padding is ignored.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_from_u8(
+    samples: &[u8],
+    width: u32,
+    height: u32,
+    components: u8,
+    stride: usize,
+    layout: InterleaveMode,
+    opts: &EncodeOptions,
+    output: &mut dyn Write,
+) -> Result<(), CodecError> {
+    let bits = opts.precision.unwrap_or(8);
+    if !(2..=8).contains(&bits) {
+        return Err(CodecError::InvalidParameter {
+            name: "precision",
+            value: i64::from(bits),
+            allowed: "2..=8 for byte buffers",
+        });
+    }
+    let (w, h, n) = (width as usize, height as usize, usize::from(components));
+    let area = crate::image_area(w, h)?;
+    layout.validate_stride(w, h, n, stride, samples.len())?;
+    let packed = gather(samples, (w, h, n), stride, layout, area * n)?;
+    let explicit;
+    let opts = if opts.precision.is_none() {
+        explicit = EncodeOptions {
+            precision: Some(8),
+            ..opts.clone()
+        };
+        &explicit
+    } else {
+        opts
+    };
+    encode_image(&packed, width, height, components, opts, output)
+}
+
+fn gather<T: Copy + Into<u16>>(
+    samples: &[T],
+    (w, h, n): (usize, usize, usize),
+    stride: usize,
+    layout: InterleaveMode,
+    len: usize,
+) -> Result<Vec<u16>, CodecError> {
+    let mut packed = Vec::new();
+    packed
+        .try_reserve_exact(len)
+        .map_err(|_| CodecError::InvalidData("JPEG-LS input allocation failed".into()))?;
+    for c in 0..n {
+        for y in 0..h {
+            let (start, step) = layout.row(w, h, n, stride, c, y);
+            packed.extend((0..w).map(|x| samples[start + x * step].into()));
+        }
+    }
+    Ok(packed)
+}
+
 fn component_ids(opts: &EncodeOptions, count: usize) -> Result<Vec<u8>, CodecError> {
     if opts.component_ids.is_empty() {
         return Ok((1..=count as u8).collect());
@@ -252,6 +359,149 @@ pub fn encode_sampled_image(
     opts: &EncodeOptions,
     output: &mut dyn Write,
 ) -> Result<(), CodecError> {
+    encode_sampled(samples, width, height, sampling, opts, output, &[])
+}
+
+fn encode_sampled(
+    samples: &[u16],
+    width: u32,
+    height: u32,
+    sampling: &[(u8, u8)],
+    opts: &EncodeOptions,
+    output: &mut dyn Write,
+    pending: &[Vec<u8>],
+) -> Result<(), CodecError> {
+    let mut frame = prepare(Some(samples), width, height, sampling, opts)?;
+    let components = sampling.len();
+    let precision = frame.precision;
+    let max_pixel = frame.max_pixel;
+    let ids = &frame.ids;
+    let planes = &frame.planes;
+    let check_reconstruction = frame.check_reconstruction;
+    let mut transformed;
+    let samples = if let Some(lifting) = &opts.lifting_transform {
+        if opts.color_transform != crate::ColorTransform::None {
+            return Err(CodecError::InvalidData(
+                "conflicting JPEG-LS transforms".into(),
+            ));
+        }
+        let mut maxima = vec![0; components];
+        for plan in &frame.scans {
+            let scan = &plan.spec;
+            let max = &plan.largest_max;
+            for &c in &scan.components {
+                maxima[c] = *max;
+            }
+        }
+        transformed = samples.to_vec();
+        lifting.apply(&mut transformed, planes, ids, &maxima, precision, false)?;
+        &transformed
+    } else if opts.color_transform == crate::ColorTransform::None {
+        samples
+    } else {
+        transformed = samples.to_vec();
+        opts.color_transform
+            .apply(&mut transformed, precision, false);
+        &transformed
+    };
+    // MAXVAL bounds the coded residuals, which may differ from the input planes.
+    let max_pixel = if opts.lifting_transform.is_some()
+        || opts.color_transform != crate::ColorTransform::None
+    {
+        samples.iter().copied().max().unwrap_or(0)
+    } else {
+        max_pixel
+    };
+
+    for (index, plan) in frame.scans.iter().enumerate() {
+        plan.validate_samples(samples, max_pixel, precision, opts, index)?;
+    }
+    // A short table can cover every input index yet miss a reconstructed
+    // index after near-lossless coding or modular inverse lifting.
+    let mut staged = Vec::new();
+    let w: &mut dyn Write = if check_reconstruction {
+        &mut staged
+    } else {
+        output
+    };
+    let mut writer = FrameWriter {
+        inner: w,
+        written: 0,
+    };
+    let w = &mut writer;
+
+    let mut state = write_header(w, &frame, width, height, sampling, opts)?;
+    for (index, plan) in frame.scans.iter().enumerate() {
+        write_scan_metadata(
+            w,
+            opts,
+            index,
+            pending.get(index).map_or(&[], Vec::as_slice),
+        )?;
+        state.write(w, samples, plan, opts, index, &mut frame.tables)?;
+    }
+    if opts.even_destination_size && w.written % 2 != 0 {
+        w.write_all(&[0xff])?;
+    }
+    write_marker(w, MARKER_EOI)?;
+
+    if check_reconstruction {
+        let limits = crate::DecodeImageOptions {
+            max_decoded_bytes: std::mem::size_of_val(samples),
+        };
+        // Tables were size-checked at scan start. Verify reconstructed
+        // indices against that MAXVAL even for selector-only components.
+        crate::decode_indices_with_options(&staged, &limits)?;
+        output.write_all(&staged)?;
+    }
+    output.flush()?;
+    Ok(())
+}
+
+type Tables<'a> = std::collections::BTreeMap<u8, &'a crate::MappingTable>;
+struct Prepared<'a> {
+    ids: Vec<u8>,
+    planes: Vec<Plane>,
+    tables: Tables<'a>,
+    scans: Vec<PlanarScan>,
+    precision: u32,
+    max_pixel: u16,
+    check_reconstruction: bool,
+}
+struct PlanarScan {
+    spec: ScanSpec,
+    order: Vec<Plane>,
+    maximum: i32,
+    largest_max: i32,
+    rows: usize,
+    parameters: ScanParameters,
+    method: EntropyCoding,
+}
+fn extensions(
+    opts: &EncodeOptions,
+    index: usize,
+) -> (u16, &Vec<std::ops::Range<u32>>, &Vec<crate::NearChange>) {
+    match opts.scan_extensions.get(index) {
+        Some(ext) => (
+            ext.fourth_threshold,
+            &ext.fixed_length_rows,
+            &ext.near_changes,
+        ),
+        None => (
+            opts.fourth_threshold,
+            &opts.fixed_length_rows,
+            &opts.near_changes,
+        ),
+    }
+}
+
+fn prepare<'a>(
+    samples: Option<&[u16]>,
+    width: u32,
+    height: u32,
+    sampling: &[(u8, u8)],
+    opts: &'a EncodeOptions,
+) -> Result<Prepared<'a>, CodecError> {
     let components = sampling.len();
     if !(1..=255).contains(&components) {
         return Err(CodecError::InvalidParameter {
@@ -275,7 +525,7 @@ pub fn encode_sampled_image(
     crate::image_area(wu, hu)?;
     let planes = crate::sampling::layout(wu, hu, sampling, opts.color_transform)?;
     let expected = planes[components - 1].end();
-    if samples.len() != expected {
+    if let Some(samples) = samples.filter(|s| s.len() != expected) {
         return Err(CodecError::DimensionMismatch {
             expected,
             actual: samples.len(),
@@ -333,18 +583,6 @@ pub fn encode_sampled_image(
             .get(index)
             .and_then(|ext| ext.initial_near_run)
     };
-    let extensions = |index: usize| match opts.scan_extensions.get(index) {
-        Some(ext) => (
-            ext.fourth_threshold,
-            &ext.fixed_length_rows,
-            &ext.near_changes,
-        ),
-        None => (
-            opts.fourth_threshold,
-            &opts.fixed_length_rows,
-            &opts.near_changes,
-        ),
-    };
     let parameters = |index: usize| {
         opts.scan_parameters
             .get(index)
@@ -354,7 +592,12 @@ pub fn encode_sampled_image(
                 restart_interval_rows: opts.restart_interval_rows.into(),
             })
     };
-    let max_pixel = samples.iter().copied().max().unwrap_or(0);
+    let max_pixel = samples
+        .unwrap_or_default()
+        .iter()
+        .copied()
+        .max()
+        .unwrap_or(0);
     let precision = match opts.precision {
         Some(p) => {
             if !(2..=16).contains(&p) {
@@ -389,7 +632,13 @@ pub fn encode_sampled_image(
     } else {
         precision
     };
-    if !opts.mapping_tables.is_empty() && opts.mapping_tables.len() != components {
+    if let Some((header, _)) = &opts.spiff {
+        header.validate(width, height, precision as u8, components)?;
+    }
+    if (!opts.mapping_tables.is_empty() && opts.mapping_tables.len() != components)
+        || (!opts.external_mapping_selectors.is_empty()
+            && opts.external_mapping_selectors.len() != components)
+    {
         return Err(CodecError::InvalidData(
             "expected one mapping selector per component".into(),
         ));
@@ -402,12 +651,28 @@ pub fn encode_sampled_image(
     let selected = |&c: &usize| opts.mapping_tables.get(c)?.as_ref();
     let external =
         |id: u8| opts.external_mapping_tables || opts.external_mapping_table_ids.contains(&id);
+    for (c, &id) in opts.external_mapping_selectors.iter().enumerate() {
+        if id != 0
+            && (selected(&c).is_some()
+                || opts.mapping_tables.iter().flatten().any(|t| t.id() == id))
+        {
+            return Err(CodecError::InvalidData(
+                "conflicting external JPEG-LS mapping selector".into(),
+            ));
+        }
+    }
+    let mut selector_maxima = std::collections::BTreeMap::new();
     let mut tables = std::collections::BTreeMap::new();
     let mut seen = vec![false; components];
-    let mut orders = Vec::with_capacity(scans.len());
+    if opts.scan_metadata.len() > scans.len() {
+        return Err(CodecError::InvalidData(
+            "metadata targets a missing JPEG-LS scan".into(),
+        ));
+    }
+    let mut orders = Vec::with_capacity(scans.len().min(components));
     let mut check_reconstruction = false;
     for (index, scan) in scans.iter().enumerate() {
-        let (fourth_threshold, fixed_length_rows, near_changes) = extensions(index);
+        let (fourth_threshold, fixed_length_rows, near_changes) = extensions(opts, index);
         let arithmetic = coding(index) == EntropyCoding::Arithmetic;
         if arithmetic && !fixed_length_rows.is_empty() {
             return Err(CodecError::Unsupported(
@@ -465,7 +730,7 @@ pub fn encode_sampled_image(
                 || scan
                     .components
                     .iter()
-                    .any(|c| lifting_max(*c).is_some() || selected(c).is_some()))
+                    .any(|c| lifting_max(*c).is_some() || mapping_selector(opts, *c) != 0))
         {
             return Err(CodecError::InvalidData(
                 "cannot combine a point transform with mapping or a color transform in one scan"
@@ -524,7 +789,17 @@ pub fn encode_sampled_image(
         // T.87 C.2.4.1.3 sizes the table when selected. T.870 D.1.2
         // can later raise MAXVAL, and section 7 maps after inverse lifting.
         for &c in &scan.components {
-            let Some(table) = selected(&c) else { continue };
+            let id = mapping_selector(opts, c);
+            if id == 0 {
+                continue;
+            }
+            // A fixed external definition must have exactly MAXVAL + 1
+            // entries at every use, even when its bytes are unavailable.
+            if selected(&c).is_none() && *selector_maxima.entry(id).or_insert(max_val) != max_val {
+                return Err(CodecError::InvalidData(
+                    "conflicting MAXVAL for external JPEG-LS mapping selector".into(),
+                ));
+            }
             let restored_max = if hp {
                 (1 << precision) - 1
             } else {
@@ -533,17 +808,27 @@ pub fn encode_sampled_image(
             if restored_max > max_val {
                 let plane = planes[c];
                 check_reconstruction |= opts.max_near() != 0;
-                if samples[plane.offset..plane.end()]
-                    .iter()
-                    .any(|&index| table.entry(index).is_none())
-                {
+                // Coupled incremental input is validated again after the final scan.
+                if samples.is_some_and(|samples| {
+                    samples[plane.offset..plane.end()]
+                        .iter()
+                        .any(|&index| i32::from(index) > max_val)
+                }) {
                     return Err(CodecError::InvalidData(
                         "mapping table cannot cover restored JPEG-LS indices".into(),
                     ));
                 }
             }
         }
-        orders.push((order, max_val, largest_max, rows));
+        orders.push(PlanarScan {
+            spec: scan.clone(),
+            order,
+            maximum: max_val,
+            largest_max,
+            rows,
+            parameters: parameters(index),
+            method: coding(index),
+        });
     }
     if opts
         .external_mapping_table_ids
@@ -553,6 +838,13 @@ pub fn encode_sampled_image(
         return Err(CodecError::InvalidData(
             "external JPEG-LS mapping table ID is unused".into(),
         ));
+    }
+    for id in crate::mapping::unique(opts.extra_mapping_tables.iter())?.keys() {
+        if tables.contains_key(id) || opts.external_mapping_selectors.contains(id) {
+            return Err(CodecError::InvalidData(
+                "extra JPEG-LS mapping table ID is selected".into(),
+            ));
+        }
     }
     if seen.contains(&false) {
         return Err(CodecError::InvalidData("missing scan component".into()));
@@ -573,38 +865,36 @@ pub fn encode_sampled_image(
     if opts.visual_threshold.is_some_and(|v| v > 13) {
         return Err(CodecError::InvalidData("invalid visual threshold".into()));
     }
-    let mut transformed;
-    let samples = if let Some(lifting) = &opts.lifting_transform {
-        if opts.color_transform != crate::ColorTransform::None {
-            return Err(CodecError::InvalidData(
-                "conflicting JPEG-LS transforms".into(),
-            ));
-        }
-        let mut maxima = vec![0; components];
-        for (scan, (_, _, max, _)) in scans.iter().zip(&orders) {
-            for &c in &scan.components {
-                maxima[c] = *max;
-            }
-        }
-        transformed = samples.to_vec();
-        lifting.apply(&mut transformed, &planes, &ids, &maxima, precision, false)?;
-        &transformed
-    } else if opts.color_transform == crate::ColorTransform::None {
-        samples
-    } else {
-        transformed = samples.to_vec();
-        opts.color_transform
-            .apply(&mut transformed, precision, false);
-        &transformed
-    };
-    // MAXVAL bounds the coded residuals, which may differ from the input planes.
-    let max_pixel = if opts.lifting_transform.is_some() || hp {
-        samples.iter().copied().max().unwrap_or(0)
-    } else {
-        max_pixel
-    };
-    for (index, (scan, (order, max_val, _, rows))) in scans.iter().zip(&orders).enumerate() {
-        let (_, _, near_changes) = extensions(index);
+
+    // The scan writer emits a definition whenever it differs from the
+    // active table. External tables are active from the beginning.
+    if opts.mapping_tables_at_scan {
+        tables.retain(|&id, _| external(id));
+    }
+    Ok(Prepared {
+        ids,
+        planes,
+        tables,
+        scans: orders,
+        precision,
+        max_pixel,
+        check_reconstruction,
+    })
+}
+impl PlanarScan {
+    fn validate_samples(
+        &self,
+        samples: &[u16],
+        max_pixel: u16,
+        precision: u32,
+        opts: &EncodeOptions,
+        index: usize,
+    ) -> Result<(), CodecError> {
+        let scan = &self.spec;
+        let order = &self.order;
+        let max_val = self.maximum;
+        let rows = self.rows;
+        let (_, _, near_changes) = extensions(opts, index);
         let validate_strip = |start: usize, end: usize, maximum: i32| -> Result<(), CodecError> {
             if i32::from(max_pixel) > maximum
                 && order.iter().any(|p| {
@@ -628,7 +918,7 @@ pub fn encode_sampled_image(
             Ok(())
         };
         let mut start = 0;
-        let mut maximum = *max_val;
+        let mut maximum = max_val;
         for change in near_changes {
             if let Some((preset, _)) = change.presets {
                 validate_strip(start, change.row as usize, maximum)?;
@@ -636,45 +926,43 @@ pub fn encode_sampled_image(
                 maximum = preset.validate(precision, i32::from(change.near))?;
             }
         }
-        validate_strip(start, *rows, maximum)?;
+        validate_strip(start, rows, maximum)?;
+
+        Ok(())
     }
-    // A short table can cover every input index yet miss a reconstructed
-    // index after near-lossless coding or modular inverse lifting.
-    let mut staged = Vec::new();
-    let w: &mut dyn Write = if check_reconstruction {
-        &mut staged
-    } else {
-        output
-    };
-    write_marker(w, MARKER_SOI)?;
-    let extended = opts.uses_extensions();
-    let frame_height = if opts.defer_height || opts.defer_height_lse {
-        0
-    } else {
-        height
-    };
-    if opts.defer_height_lse || width > u32::from(u16::MAX) || frame_height > u32::from(u16::MAX) {
-        write_sof(w, precision as u8, 0, 0, sampling, &ids, extended)?;
-        write_dimensions(w, width, frame_height)?;
-    } else {
-        write_sof(
-            w,
-            precision as u8,
-            frame_height as u16,
-            width as u16,
-            sampling,
-            &ids,
-            extended,
-        )?;
-    }
+}
+struct ScanState {
+    width: u32,
+    ids: Vec<u8>,
+    height: u32,
+    precision: u32,
+    extended: bool,
+    method: EntropyCoding,
+    visual: Option<u8>,
+    prediction_from: Option<usize>,
+    previous: ScanParameters,
+    previous_t4: u16,
+}
+fn write_header(
+    w: &mut dyn Write,
+    frame: &Prepared<'_>,
+    width: u32,
+    height: u32,
+    sampling: &[(u8, u8)],
+    opts: &EncodeOptions,
+) -> Result<ScanState, CodecError> {
+    let ids = &frame.ids;
+    let precision = frame.precision;
+    let tables = &frame.tables;
+    let extended = write_frame_header(w, precision as u8, width, height, sampling, ids, opts)?;
     if let Some(lifting) = &opts.lifting_transform {
         lifting.write(w)?;
     }
-    let mut method = coding(0);
+    let method = frame.scans[0].method;
     if method != EntropyCoding::Golomb {
         w.write_all(&[0xff, 0xf8, 0, 4, 5, method as u8])?;
     }
-    let mut visual = opts.scan_visual_threshold(0);
+    let visual = opts.scan_visual_threshold(0);
     if let Some(tq) = visual {
         w.write_all(&[0xff, 0xf8, 0, 4, 7, tq])?;
     }
@@ -688,8 +976,11 @@ pub fn encode_sampled_image(
     if prediction_from == Some(0) {
         w.write_all(&[0xff, 0xf8, 0, 3, 8])?;
     }
-    for (&id, table) in &tables {
-        if !external(id) {
+    for table in crate::mapping::unique(opts.extra_mapping_tables.iter())?.values() {
+        table.write(w)?;
+    }
+    for (&id, table) in tables.iter() {
+        if !(opts.external_mapping_tables || opts.external_mapping_table_ids.contains(&id)) {
             table.write(w)?;
         }
     }
@@ -697,11 +988,61 @@ pub fn encode_sampled_image(
         w.write_all(b"\xff\xe8\x00\x07mrfx")?;
         w.write_all(&[opts.color_transform as u8])?;
     }
-    let mut previous = ScanParameters::default();
-    let mut previous_t4 = 0;
-    for (index, (scan, (order, max_val, _, _))) in scans.iter().zip(orders).enumerate() {
-        if coding(index) != method {
-            method = coding(index);
+
+    Ok(ScanState {
+        ids: ids.clone(),
+        width,
+        height,
+        precision,
+        extended,
+        method,
+        visual,
+        prediction_from,
+        previous: ScanParameters::default(),
+        previous_t4: 0,
+    })
+}
+fn write_scan_metadata(
+    w: &mut dyn Write,
+    opts: &EncodeOptions,
+    index: usize,
+    pending: &[u8],
+) -> Result<(), CodecError> {
+    if let Some(markers) = opts.scan_metadata.get(index) {
+        w.write_all(markers)?;
+    }
+    w.write_all(pending)?;
+    Ok(())
+}
+
+impl ScanState {
+    fn write<'a>(
+        &mut self,
+        w: &mut dyn Write,
+        samples: &[u16],
+        plan: &PlanarScan,
+        opts: &'a EncodeOptions,
+        index: usize,
+        tables: &mut Tables<'a>,
+    ) -> Result<(), CodecError> {
+        let Self {
+            ref ids,
+            width,
+            height,
+            precision,
+            extended,
+            mut method,
+            mut visual,
+            prediction_from,
+            mut previous,
+            mut previous_t4,
+        } = *self;
+        let scan = &plan.spec;
+        let order = &plan.order;
+        let max_val = plan.maximum;
+        let selected = |&c: &usize| opts.mapping_tables.get(c)?.as_ref();
+        if plan.method != method {
+            method = plan.method;
             w.write_all(&[0xff, 0xf8, 0, 4, 5, method as u8])?;
         }
         let threshold = opts.scan_visual_threshold(index);
@@ -714,10 +1055,23 @@ pub fn encode_sampled_image(
         if index != 0 && prediction_from == Some(index) {
             w.write_all(&[0xff, 0xf8, 0, 3, 8])?;
         }
-        let current = parameters(index);
+        let mut current = plan.parameters;
+        let mut ctx = current.presets.context(max_val, i32::from(scan.near));
+        // JAI needs concrete values above 12 bits. Compare the emitted
+        // parameters so a new NEAR can also replace inherited thresholds.
+        if opts.jai_presets && precision > 12 {
+            current.presets = crate::PresetParameters {
+                max_value: ctx.max_val as u16,
+                thresholds: [ctx.t1 as u16, ctx.t2 as u16, ctx.t3 as u16],
+                reset: ctx.reset as u16,
+            };
+        }
         let presets = current.presets;
-        let (fourth_threshold, fixed_length_rows, near_changes) = extensions(index);
-        let run = initial_run(index);
+        let (fourth_threshold, fixed_length_rows, near_changes) = extensions(opts, index);
+        let run = opts
+            .scan_extensions
+            .get(index)
+            .and_then(|ext| ext.initial_near_run);
         if let Some(run) = run {
             // T.870 G.1.2.2 resets all gradient thresholds before SOS.
             w.write_all(&[0xff, 0xf8, 0, 9, 6, scan.near, run, 0, 0, 0, 0])?;
@@ -748,10 +1102,9 @@ pub fn encode_sampled_image(
             scan.near,
             ilv,
             scan.point_transform,
-            &opts.mapping_tables,
-            &ids,
+            |c| mapping_selector(opts, c),
+            ids,
         )?;
-        let mut ctx = presets.context(max_val, i32::from(scan.near));
         ctx.precision = precision;
         ctx.t4 = fourth_threshold;
         ctx.extended = extended;
@@ -764,7 +1117,7 @@ pub fn encode_sampled_image(
         encode_scan(
             w,
             samples,
-            &order,
+            order,
             ctx,
             ilv,
             scan.point_transform,
@@ -775,23 +1128,55 @@ pub fn encode_sampled_image(
         } else if index == 0 && opts.defer_height_lse {
             write_dimensions(w, width, height)?;
         }
-    }
-    write_marker(w, MARKER_EOI)?;
 
-    if check_reconstruction {
-        let external_tables: Vec<_> = tables
-            .into_iter()
-            .filter(|(id, _)| external(*id))
-            .map(|(_, table)| table.clone())
-            .collect();
-        let limits = crate::DecodeImageOptions {
-            max_decoded_bytes: std::mem::size_of_val(samples),
-        };
-        crate::decode_mapped_image_with_options(&staged, &limits, &external_tables)?;
-        output.write_all(&staged)?;
+        self.method = method;
+        self.visual = visual;
+        self.previous = previous;
+        self.previous_t4 = previous_t4;
+        Ok(())
     }
-    output.flush()?;
-    Ok(())
+}
+fn write_frame_header(
+    w: &mut dyn Write,
+    precision: u8,
+    width: u32,
+    height: u32,
+    sampling: &[(u8, u8)],
+    ids: &[u8],
+    opts: &EncodeOptions,
+) -> Result<bool, CodecError> {
+    if let Some((_, prefix)) = &opts.spiff {
+        w.write_all(prefix)?;
+    }
+    write_marker(w, MARKER_SOI)?;
+    w.write_all(&opts.metadata)?;
+    if opts.include_version {
+        const VERSION: &[u8] = concat!("pure_jpegls ", env!("CARGO_PKG_VERSION")).as_bytes();
+        write_marker(w, 0xfffe)?;
+        w.write_all(&((VERSION.len() + 2) as u16).to_be_bytes())?;
+        w.write_all(VERSION)?;
+    }
+    let extended = opts.uses_extensions();
+    let frame_height = if opts.defer_height || opts.defer_height_lse {
+        0
+    } else {
+        height
+    };
+    if opts.defer_height_lse || width > u32::from(u16::MAX) || frame_height > u32::from(u16::MAX) {
+        write_sof(w, precision, 0, 0, sampling, ids, extended)?;
+        write_dimensions(w, width, frame_height)?;
+    } else {
+        write_sof(
+            w,
+            precision,
+            frame_height as u16,
+            width as u16,
+            sampling,
+            ids,
+            extended,
+        )?;
+    }
+    Ok(extended)
 }
 
 // T.87 C.2.4.1.4. Wxy=4, then Ye and Xe in network byte order.
@@ -827,7 +1212,7 @@ fn write_headers(
 ) -> Result<(), CodecError> {
     write_marker(w, MARKER_SOI)?;
     write_sof(w, precision as u8, height, width, &[(1, 1)], ids, false)?;
-    write_sos(w, &[0], near, 0, 0, &[], ids)?;
+    write_sos(w, &[0], near, 0, 0, |_| 0, ids)?;
     Ok(())
 }
 
@@ -904,6 +1289,24 @@ pub(crate) fn encode_scan_t87(
 // Marker writers
 // ---------------------------------------------------------------------------
 
+// Count only bytes accepted for this frame, including partial writes.
+struct FrameWriter<'a> {
+    inner: &'a mut dyn Write,
+    written: u64,
+}
+
+impl Write for FrameWriter<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(bytes)?;
+        self.written += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
 fn write_marker(w: &mut dyn Write, marker: u16) -> Result<(), CodecError> {
     w.write_all(&marker.to_be_bytes())?;
     Ok(())
@@ -938,24 +1341,30 @@ fn write_sof(
     Ok(())
 }
 
+fn mapping_selector(opts: &EncodeOptions, c: usize) -> u8 {
+    opts.mapping_tables
+        .get(c)
+        .and_then(Option::as_ref)
+        .map_or_else(
+            || opts.external_mapping_selectors.get(c).copied().unwrap_or(0),
+            crate::MappingTable::id,
+        )
+}
+
 fn write_sos(
     w: &mut dyn Write,
     order: &[usize],
     near: u8,
     ilv: u8,
     point_transform: u8,
-    tables: &[Option<crate::MappingTable>],
+    selector: impl Fn(usize) -> u8,
     ids: &[u8],
 ) -> Result<(), CodecError> {
     write_marker(w, MARKER_SOS)?;
     w.write_all(&(6 + 2 * order.len() as u16).to_be_bytes())?;
     w.write_all(&[order.len() as u8])?;
     for &index in order {
-        let selector = tables
-            .get(index)
-            .and_then(Option::as_ref)
-            .map_or(0, crate::MappingTable::id);
-        w.write_all(&[ids[index], selector])?;
+        w.write_all(&[ids[index], selector(index)])?;
     }
     w.write_all(&[near, ilv, point_transform])?;
     Ok(())

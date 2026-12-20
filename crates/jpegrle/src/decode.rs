@@ -41,7 +41,11 @@ pub fn decode_byte_planes_strict(
 ///
 /// Returns `(pixels, width, height)` where pixels is a row-major `Vec<u16>`.
 pub fn decode(data: &[u8], width: u32, height: u32) -> Result<(Vec<u16>, u32, u32), CodecError> {
-    Ok((gray_samples(data, width, height, 0)?, width, height))
+    Ok((
+        gray_samples(data, width, height, 0, SegmentOrder::MsbFirst)?,
+        width,
+        height,
+    ))
 }
 
 /// Decode monochrome or palette samples with the dataset's Bits Allocated.
@@ -52,21 +56,24 @@ pub fn decode_gray(
     height: u32,
     bits: u16,
 ) -> Result<Vec<u16>, CodecError> {
-    if !matches!(bits, 1 | 8 | 16) {
-        return Err(CodecError::Unsupported(
-            "expected 1, 8 or 16 bits allocated".into(),
-        ));
-    }
-    gray_samples(data, width, height, bits)
+    SegmentOrder::MsbFirst.decode_gray(data, width, height, bits)
 }
 
-fn gray_samples(data: &[u8], width: u32, height: u32, bits: u16) -> Result<Vec<u16>, CodecError> {
+fn gray_samples(
+    data: &[u8],
+    width: u32,
+    height: u32,
+    bits: u16,
+    order: SegmentOrder,
+) -> Result<Vec<u16>, CodecError> {
     let expected = match bits {
         0 => 1..=2,
         16 => 2..=2,
         _ => 1..=1,
     };
-    let segments = decode_segments(data, width, height, expected, false)?;
+    let mut segments = decode_segments(data, width, height, expected, false)?;
+    let bytes = segments.len();
+    order.normalize(&mut segments, bytes);
     if bits == 1 && segments[0].iter().any(|&v| v > 1) {
         return Err(CodecError::InvalidData(
             "nonzero binary sample padding".into(),
@@ -84,37 +91,109 @@ pub fn decode_rgb(
     height: u32,
     bits: u16,
 ) -> Result<Vec<[u16; 3]>, CodecError> {
-    if !matches!(bits, 8 | 16) {
-        return Err(CodecError::Unsupported(
-            "RGB requires 8 or 16 bits per sample".into(),
-        ));
-    }
-    let stride = usize::from(bits / 8);
-    let count = 3 * stride;
-    let segments = decode_segments(data, width, height, count..=count, false)?;
-    Ok((0..segments[0].len())
-        .map(|i| std::array::from_fn(|channel| sample(&segments[channel * stride..][..stride], i)))
-        .collect())
+    SegmentOrder::MsbFirst.decode_rgb(data, width, height, bits)
 }
 
 /// Decode four most-significant-byte-first monochrome planes.
 pub fn decode_gray32(data: &[u8], width: u32, height: u32) -> Result<Vec<u32>, CodecError> {
-    let planes = decode_segments(data, width, height, 4..=4, false)?;
-    Ok((0..planes[0].len())
-        .map(|i| u32::from_be_bytes(std::array::from_fn(|b| planes[b][i])))
-        .collect())
+    SegmentOrder::MsbFirst.decode_gray32(data, width, height)
 }
 
 /// Decode twelve byte planes, most significant byte first per channel.
 pub fn decode_rgb32(data: &[u8], width: u32, height: u32) -> Result<Vec<[u32; 3]>, CodecError> {
-    let planes = decode_segments(data, width, height, 12..=12, false)?;
-    Ok((0..planes[0].len())
-        .map(|i| {
-            std::array::from_fn(|c| {
-                u32::from_be_bytes(std::array::from_fn(|b| planes[c * 4 + b][i]))
+    SegmentOrder::MsbFirst.decode_rgb32(data, width, height)
+}
+
+/// Byte-plane order within each sample. RGB channel order is unchanged.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SegmentOrder {
+    /// Standard DICOM RLE.
+    #[default]
+    MsbFirst,
+    /// Compatibility with DCMTK dcmdrle +br for nonstandard streams.
+    LsbFirst,
+}
+
+impl SegmentOrder {
+    fn normalize(self, planes: &mut [Vec<u8>], bytes: usize) {
+        if self == Self::LsbFirst && bytes > 1 {
+            for sample in planes.chunks_exact_mut(bytes) {
+                sample.reverse();
+            }
+        }
+    }
+
+    /// Decode using the selected byte segment order. See [`decode_gray`].
+    pub fn decode_gray(
+        self,
+        data: &[u8],
+        width: u32,
+        height: u32,
+        bits: u16,
+    ) -> Result<Vec<u16>, CodecError> {
+        if !matches!(bits, 1 | 8 | 16) {
+            return Err(CodecError::Unsupported(
+                "expected 1, 8 or 16 bits allocated".into(),
+            ));
+        }
+        gray_samples(data, width, height, bits, self)
+    }
+
+    /// Decode using the selected byte segment order. See [`decode_rgb`].
+    pub fn decode_rgb(
+        self,
+        data: &[u8],
+        width: u32,
+        height: u32,
+        bits: u16,
+    ) -> Result<Vec<[u16; 3]>, CodecError> {
+        if !matches!(bits, 8 | 16) {
+            return Err(CodecError::Unsupported(
+                "RGB requires 8 or 16 bits per sample".into(),
+            ));
+        }
+        let stride = usize::from(bits / 8);
+        let count = 3 * stride;
+        let mut segments = decode_segments(data, width, height, count..=count, false)?;
+        self.normalize(&mut segments, stride);
+        Ok((0..segments[0].len())
+            .map(|i| {
+                std::array::from_fn(|channel| sample(&segments[channel * stride..][..stride], i))
             })
-        })
-        .collect())
+            .collect())
+    }
+
+    /// Decode using the selected byte segment order. See [`decode_gray32`].
+    pub fn decode_gray32(
+        self,
+        data: &[u8],
+        width: u32,
+        height: u32,
+    ) -> Result<Vec<u32>, CodecError> {
+        let mut planes = decode_segments(data, width, height, 4..=4, false)?;
+        self.normalize(&mut planes, 4);
+        Ok((0..planes[0].len())
+            .map(|i| u32::from_be_bytes(std::array::from_fn(|b| planes[b][i])))
+            .collect())
+    }
+
+    /// Decode using the selected byte segment order. See [`decode_rgb32`].
+    pub fn decode_rgb32(
+        self,
+        data: &[u8],
+        width: u32,
+        height: u32,
+    ) -> Result<Vec<[u32; 3]>, CodecError> {
+        let mut planes = decode_segments(data, width, height, 12..=12, false)?;
+        self.normalize(&mut planes, 4);
+        Ok((0..planes[0].len())
+            .map(|i| {
+                std::array::from_fn(|c| {
+                    u32::from_be_bytes(std::array::from_fn(|b| planes[c * 4 + b][i]))
+                })
+            })
+            .collect())
+    }
 }
 
 fn sample(planes: &[Vec<u8>], i: usize) -> u16 {
@@ -132,6 +211,264 @@ fn decode_segments(
     expected: std::ops::RangeInclusive<usize>,
     strict: bool,
 ) -> Result<Vec<Vec<u8>>, CodecError> {
+    let mut segments: Vec<Vec<u8>> = Vec::new();
+    visit_segments(data, width, height, expected, strict, |_, bytes, pixels| {
+        let mut out = Vec::with_capacity(pixels.min(bytes.len().saturating_mul(64)));
+        let count = decode_segment(bytes, pixels, width as usize, |_, run| {
+            out.extend_from_slice(run)
+        })?;
+        segments.push(out);
+        Ok(count)
+    })?;
+    Ok(segments)
+}
+
+/// Decode a nonempty rectangle into one caller buffer per segment in wire order.
+/// Coordinates are half-open. Each buffer starts at the top-left of the region.
+/// Stride is in bytes and padding is untouched. All rows are checked as in
+/// [`decode_byte_planes_strict`], even outside the region. Errors leave all
+/// destination buffers unchanged. No expanded frame or row is allocated.
+pub fn decode_region_into(
+    data: &[u8],
+    width: u32,
+    height: u32,
+    columns: std::ops::Range<u32>,
+    rows: std::ops::Range<u32>,
+    stride: usize,
+    planes: &mut [&mut [u8]],
+) -> Result<(), CodecError> {
+    let capacity = planes.iter().map(|p| p.len()).min().unwrap_or(0);
+    Region {
+        dimensions: (width, height),
+        columns,
+        rows,
+        stride,
+    }
+    .visit(data, planes.len(), capacity, false, |i, offset, run| {
+        planes[i][offset..offset + run.len()].copy_from_slice(run);
+    })
+}
+
+impl SegmentOrder {
+    /// Decode a 1-, 8- or 16-bit grayscale region. Coordinates are half-open.
+    /// Stride counts pixels, including padding, which stays untouched. As in
+    /// [decode_region_into], all rows are strictly checked before writing.
+    /// Errors leave the destination unchanged. Binary padding is checked throughout the frame.
+    #[allow(clippy::too_many_arguments)]
+    pub fn decode_gray_region_into(
+        self,
+        data: &[u8],
+        dimensions: (u32, u32),
+        columns: std::ops::Range<u32>,
+        rows: std::ops::Range<u32>,
+        bits: u16,
+        stride: usize,
+        output: &mut [u16],
+    ) -> Result<(), CodecError> {
+        if !matches!(bits, 1 | 8 | 16) {
+            return Err(CodecError::Unsupported(
+                "invalid RLE sample precision".into(),
+            ));
+        }
+        Region {
+            dimensions,
+            columns,
+            rows,
+            stride,
+        }
+        .typed(data, self, bits, 1, output)
+    }
+    /// Like [Self::decode_gray_region_into] for 8- or 16-bit RGB. Stride counts pixels.
+    #[allow(clippy::too_many_arguments)]
+    pub fn decode_rgb_region_into(
+        self,
+        data: &[u8],
+        dimensions: (u32, u32),
+        columns: std::ops::Range<u32>,
+        rows: std::ops::Range<u32>,
+        bits: u16,
+        stride: usize,
+        output: &mut [[u16; 3]],
+    ) -> Result<(), CodecError> {
+        if !matches!(bits, 8 | 16) {
+            return Err(CodecError::Unsupported(
+                "invalid RLE sample precision".into(),
+            ));
+        }
+        Region {
+            dimensions,
+            columns,
+            rows,
+            stride,
+        }
+        .typed(data, self, bits, 3, output.as_flattened_mut())
+    }
+    /// Like [Self::decode_gray_region_into] for 32-bit grayscale. Stride counts pixels.
+    pub fn decode_gray32_region_into(
+        self,
+        data: &[u8],
+        dimensions: (u32, u32),
+        columns: std::ops::Range<u32>,
+        rows: std::ops::Range<u32>,
+        stride: usize,
+        output: &mut [u32],
+    ) -> Result<(), CodecError> {
+        Region {
+            dimensions,
+            columns,
+            rows,
+            stride,
+        }
+        .typed(data, self, 32, 1, output)
+    }
+    /// Like [Self::decode_gray_region_into] for 32-bit RGB. Stride counts pixels.
+    pub fn decode_rgb32_region_into(
+        self,
+        data: &[u8],
+        dimensions: (u32, u32),
+        columns: std::ops::Range<u32>,
+        rows: std::ops::Range<u32>,
+        stride: usize,
+        output: &mut [[u32; 3]],
+    ) -> Result<(), CodecError> {
+        Region {
+            dimensions,
+            columns,
+            rows,
+            stride,
+        }
+        .typed(data, self, 32, 3, output.as_flattened_mut())
+    }
+}
+
+struct Region {
+    dimensions: (u32, u32),
+    columns: std::ops::Range<u32>,
+    rows: std::ops::Range<u32>,
+    stride: usize,
+}
+
+impl Region {
+    fn typed<T>(
+        self,
+        data: &[u8],
+        order: SegmentOrder,
+        bits: u16,
+        channels: usize,
+        output: &mut [T],
+    ) -> Result<(), CodecError>
+    where
+        T: From<u8> + std::ops::Shl<usize, Output = T> + std::ops::BitOrAssign,
+    {
+        let bytes = usize::from(bits.div_ceil(8));
+        self.visit(
+            data,
+            channels * bytes,
+            output.len() / channels,
+            bits == 1,
+            |plane, offset, run| {
+                let channel = plane / bytes;
+                let byte = plane % bytes;
+                let shift = 8 * match order {
+                    SegmentOrder::MsbFirst => bytes - 1 - byte,
+                    SegmentOrder::LsbFirst => byte,
+                };
+                for (i, &v) in run.iter().enumerate() {
+                    let dst = &mut output[(offset + i) * channels + channel];
+                    let value = T::from(v) << shift;
+                    if byte == 0 {
+                        *dst = value;
+                    } else {
+                        *dst |= value;
+                    }
+                }
+            },
+        )
+    }
+
+    fn visit(
+        self,
+        data: &[u8],
+        count: usize,
+        capacity: usize,
+        binary: bool,
+        mut write: impl FnMut(usize, usize, &[u8]),
+    ) -> Result<(), CodecError> {
+        let Self {
+            dimensions: (width, height),
+            columns,
+            rows,
+            stride,
+        } = self;
+        if columns.is_empty() || rows.is_empty() || columns.end > width || rows.end > height {
+            return Err(CodecError::InvalidData("invalid RLE region".into()));
+        }
+        let left = columns.start as usize;
+        let right = columns.end as usize;
+        let needed = (rows.len() - 1)
+            .checked_mul(stride)
+            .and_then(|n| n.checked_add(columns.len()));
+        if stride < columns.len() || needed.is_none_or(|n| capacity < n) {
+            return Err(CodecError::InvalidData(
+                "invalid RLE destination layout".into(),
+            ));
+        }
+        // Validate the immutable input with the same PackBits walker used
+        // for copying. This keeps late errors atomic without a staging image.
+        let mut bad_padding = false;
+        visit_segments(
+            data,
+            width,
+            height,
+            count..=count,
+            true,
+            |_, bytes, pixels| {
+                if binary {
+                    decode_segment(bytes, pixels, width as usize, |_, run| {
+                        bad_padding |= run.iter().any(|&v| v > 1);
+                    })
+                } else {
+                    decode_segment(bytes, pixels, width as usize, |_, _| {})
+                }
+            },
+        )?;
+        if bad_padding {
+            return Err(CodecError::InvalidData(
+                "nonzero binary sample padding".into(),
+            ));
+        }
+        visit_segments(
+            data,
+            width,
+            height,
+            count..=count,
+            true,
+            |i, bytes, pixels| {
+                decode_segment(bytes, pixels, width as usize, |pos, run| {
+                    let y = pos / width as usize;
+                    if !rows.contains(&(y as u32)) {
+                        return;
+                    }
+                    let x = pos % width as usize;
+                    let start = x.max(left);
+                    let end = (x + run.len()).min(right);
+                    if start < end {
+                        let offset = (y - rows.start as usize) * stride + (start - left);
+                        write(i, offset, &run[start - x..end - x]);
+                    }
+                })
+            },
+        )
+    }
+}
+fn visit_segments(
+    data: &[u8],
+    width: u32,
+    height: u32,
+    expected: std::ops::RangeInclusive<usize>,
+    strict: bool,
+    mut decode_plane: impl FnMut(usize, &[u8], usize) -> Result<usize, PackBitsError>,
+) -> Result<(), CodecError> {
     if data.len() < HEADER_SIZE {
         return Err(CodecError::Truncated {
             offset: data.len(),
@@ -189,7 +526,7 @@ fn decode_segments(
         return Err(CodecError::InvalidData("odd RLE frame length".into()));
     }
     // Decode each segment
-    let mut segments = Vec::with_capacity(num_segments);
+
     for i in 0..num_segments {
         let start = offsets[i] as usize;
         let end = if i < num_segments - 1 {
@@ -219,7 +556,7 @@ fn decode_segments(
             ));
         }
 
-        let decoded = decode_segment(seg_data, num_pixels, width as usize).map_err(|e| {
+        let decoded = decode_plane(i, seg_data, num_pixels).map_err(|e| {
             let rel_offset = match e {
                 PackBitsError::TruncatedLiteral { offset, .. } => offset,
                 PackBitsError::TruncatedRun { offset } => offset,
@@ -233,17 +570,15 @@ fn decode_segments(
             }
         })?;
 
-        if decoded.len() != num_pixels {
+        if decoded != num_pixels {
             return Err(CodecError::DimensionMismatch {
                 expected: num_pixels,
-                actual: decoded.len(),
+                actual: decoded,
             });
         }
-
-        segments.push(decoded);
     }
 
-    Ok(segments)
+    Ok(())
 }
 
 #[cfg(test)]

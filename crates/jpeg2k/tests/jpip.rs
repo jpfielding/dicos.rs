@@ -479,10 +479,32 @@ fn ppm_uses_original_tile_order_for_both_media_types() {
     let indexed_jpp = |h: &[u8], order: &[u16]| {
         jpeg2k::decode_jpp_planar64_with_order(0, &[&make(h, true)], Default::default(), order)
     };
-    let restored = indexed_jpt(&header, &[1, 0]).unwrap();
+    let target = [header.as_slice(), tiles[1], tiles[0], &[255, 217]].concat();
+    let tpix = jpeg2k::encode_tpix(&target, Default::default()).unwrap();
+    let order = jpeg2k::tpix_tile_order(&tpix).unwrap();
+    assert_eq!(order, [1, 0]);
+    for kind in [jpeg2k::JpipStream::Jpt, jpeg2k::JpipStream::Jpp] {
+        let response = make(&header, kind == jpeg2k::JpipStream::Jpp);
+        let crop = kind
+            .decode_components_with_order(
+                0,
+                &[&response],
+                Default::default(),
+                &[0],
+                Some((6..11, 0..1)),
+                &order,
+            )
+            .unwrap();
+        assert_eq!(
+            crop,
+            jpeg2k::decode_window_components64(&target, Default::default(), &[0], 6..11, 0..1)
+                .unwrap()
+        );
+    }
+    let restored = indexed_jpt(&header, &order).unwrap();
     assert_eq!(decode(&restored, 16, 1).unwrap().0, pixels);
     assert_eq!(
-        indexed_jpp(&header, &[1, 0]).unwrap().components[0].samples,
+        indexed_jpp(&header, &order).unwrap().components[0].samples,
         pixels.iter().copied().map(u64::from).collect::<Vec<_>>()
     );
     for order in [&[][..], &[1], &[1, 2], &[1, 1], &[1, 0, 0]] {
@@ -587,6 +609,7 @@ fn iso_ppt_rgb_precincts() {
     message(&mut response, &[0x50, 6], 0, &file[..pos]);
     let mut reduced = response.clone();
     let mut sparse = response.clone();
+    let mut selected = response.clone();
     // Sixteen 3x3 tiles, equally sampled components, one layer, PCRL.
     // Each nonempty resolution fits in one precinct. SOP marks each body.
     for _ in 0..16 {
@@ -595,7 +618,7 @@ fn iso_ppt_rgb_precincts() {
         let tile = part[5];
         let start = response.len();
         let sod = part.windows(2).position(|s| s == [255, 147]).unwrap();
-        for out in [&mut response, &mut reduced] {
+        for out in [&mut response, &mut reduced, &mut selected] {
             message(out, &[0x50 | tile, 2], 0, &part[12..sod]);
         }
         let mut starts: Vec<_> = part
@@ -613,6 +636,9 @@ fn iso_ppt_rgb_precincts() {
             let prefix = [0xd0 | (id >> 7) as u8, (id & 127) as u8, 0];
             let packet = &part[range[0]..range[1]];
             message(&mut response, &prefix, 0, packet);
+            if component != 1 {
+                message(&mut selected, &prefix, 0, packet);
+            }
             if resolution + 1 < per_component {
                 message(&mut reduced, &prefix, 0, packet);
             }
@@ -622,6 +648,13 @@ fn iso_ppt_rgb_precincts() {
         }
         pos += len;
     }
+    selected.extend([0, 1, 0]);
+    let opts = jpeg2k::DecodeOptions::default();
+    assert_eq!(
+        jpeg2k::decode_jpp_components64(0, &[&selected], opts, &[2, 0]).unwrap(),
+        jpeg2k::decode_components64(&file, opts, &[2, 0]).unwrap()
+    );
+    assert!(jpeg2k::decode_jpp_components64(0, &[&selected], opts, &[1]).is_err());
     sparse.extend([0, 1, 0]);
     let crop = jpeg2k::decode_jpp_window64(0, &[&sparse], Default::default(), 4..8, 5..9).unwrap();
     for (plane, full) in crop.components.iter().zip(&expected.components) {
@@ -998,5 +1031,45 @@ fn window_preserves_subsampled_component_phase() {
     assert_eq!(
         crop.components[1].samples,
         [9 * 17, 10 * 17, 17 * 17, 18 * 17]
+    );
+}
+
+#[test]
+fn jpt_preview_resumes_inside_an_overlapping_tile_header() {
+    let mut encoder = Jpeg2kOptions::default();
+    encoder.tile_parts = jpeg2k::TileParts::Layer;
+    encoder.preview_layers = vec![4];
+    encoder.num_decomp_levels = 1;
+    encoder.packet_headers = jpeg2k::PacketHeaders::TilePart;
+    let pixels: Vec<_> = (0..256u16).map(|i| i * 251).collect();
+    let mut stream = Vec::new();
+    encode(&pixels, 16, 16, &encoder, &mut stream).unwrap();
+    let parts = jpeg2k::tile_part_index(&stream, Default::default()).unwrap();
+    let start = parts[0].range.start;
+    let end = parts[1].range.start + 15;
+    assert!(end < parts[1].header_end);
+    let mut first = Vec::new();
+    message(&mut first, &[0x50, 6], 0, &stream[..start]);
+    message(&mut first, &[0x40, 4], 0, &stream[start..end]);
+    first.extend([0, 4, 0]);
+    let mut opts = jpeg2k::DecodeOptions::default();
+    opts.max_layers = std::num::NonZeroU16::new(1);
+    assert_eq!(
+        jpeg2k::decode_jpt_planar64(0, &[&first], opts).unwrap(),
+        jpeg2k::decode_planar64(&stream, opts).unwrap()
+    );
+    assert!(reassemble_jpt(0, &[&first]).is_err());
+    let mut last = Vec::new();
+    message(
+        &mut last,
+        &[0x50, 4],
+        end - start - 3,
+        &stream[end - 3..stream.len() - 2],
+    );
+    last.extend([0, 1, 0]);
+    assert_eq!(reassemble_jpt(0, &[&last, &first]).unwrap(), stream);
+    assert_eq!(
+        jpeg2k::decode_jpt_planar64(0, &[&first, &last], Default::default()).unwrap(),
+        jpeg2k::decode_planar64(&stream, Default::default()).unwrap()
     );
 }

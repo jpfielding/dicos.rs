@@ -79,9 +79,7 @@ pub(crate) struct Segment<'a> {
     pub entropy: &'a [u8],
 }
 
-// Include stuffed bytes and restart markers with SOS. Fill belongs to the
-// marker it precedes, including when that marker terminates the scan.
-pub(crate) fn next<'a>(rest: &mut &'a [u8], ls: bool) -> Option<Segment<'a>> {
+pub(crate) fn marker<'a>(rest: &mut &'a [u8]) -> Option<(u8, &'a [u8])> {
     if rest.first() != Some(&0xff) {
         return None;
     }
@@ -91,11 +89,7 @@ pub(crate) fn next<'a>(rest: &mut &'a [u8], ls: bool) -> Option<Segment<'a>> {
     let (&code, bytes) = rest.split_first()?;
     if code == 0xd9 {
         *rest = bytes;
-        return Some(Segment {
-            code,
-            body: &[],
-            entropy: &[],
-        });
+        return Some((code, &[]));
     }
     if bytes.len() < 2 {
         return None;
@@ -103,6 +97,13 @@ pub(crate) fn next<'a>(rest: &mut &'a [u8], ls: bool) -> Option<Segment<'a>> {
     let len = usize::from(u16::from_be_bytes([bytes[0], bytes[1]]));
     let body = bytes.get(2..len)?;
     *rest = &bytes[len..];
+    Some((code, body))
+}
+
+// Include stuffed bytes and restart markers with SOS. Fill belongs to the
+// marker it precedes, including when that marker terminates the scan.
+pub(crate) fn next<'a>(rest: &mut &'a [u8], ls: bool) -> Option<Segment<'a>> {
+    let (code, body) = marker(rest)?;
     let scan = *rest;
     if code == 0xda {
         loop {
@@ -211,32 +212,43 @@ impl crate::Dataset {
         {
             return Err(invalid(tag::PIXEL_DATA, "expected a JPEG frame in range"));
         }
-        let mut rest = self
+        let frame = self
             .pixel_data()
             .and_then(|p| p.encapsulated_frame(index))
-            .and_then(|data| skip_fill(data).strip_prefix(&[0xff, 0xd8]))
-            .ok_or_else(|| invalid(tag::PIXEL_DATA, "missing JPEG frame or SOI"))?;
-        let mut parts = ProfileParts::default();
-        loop {
-            let seg = next(&mut rest, false)
-                .ok_or_else(|| invalid(tag::PIXEL_DATA, "invalid JPEG marker"))?;
-            match seg.code {
-                0xe2 => parts
-                    .append(seg.body)
-                    .ok_or_else(|| invalid(tag::PIXEL_DATA, "invalid JPEG ICC segment"))?,
-                0xd9 => break,
-                _ => {}
-            }
-        }
-        let parts = parts
-            .complete()
-            .ok_or_else(|| invalid(tag::PIXEL_DATA, "incomplete JPEG ICC profile"))?;
-        Ok(match parts.0.as_slice() {
-            [] => None,
-            [bytes] => Some((*bytes).into()),
-            chunks => Some(chunks.concat().into()),
-        })
+            .ok_or_else(|| invalid(tag::PIXEL_DATA, "missing JPEG frame"))?;
+        read_icc_profile(frame).map_err(|e| invalid(tag::PIXEL_DATA, &e.to_string()))
     }
+}
+
+/// Read an embedded ICC profile from a classic JPEG frame without decoding pixels.
+/// A single APP2 chunk borrows its payload. Multiple chunks are joined in
+/// sequence order. Missing or duplicate chunks are rejected.
+pub fn read_icc_profile(
+    frame: &[u8],
+) -> Result<Option<std::borrow::Cow<'_, [u8]>>, crate::CodecError> {
+    let malformed = |message: &str| crate::CodecError::InvalidData(message.into());
+    let mut rest = skip_fill(frame)
+        .strip_prefix(&[0xff, 0xd8])
+        .ok_or_else(|| malformed("missing JPEG SOI"))?;
+    let mut parts = ProfileParts::default();
+    loop {
+        let seg = next(&mut rest, false).ok_or_else(|| malformed("invalid JPEG marker"))?;
+        match seg.code {
+            0xe2 => parts
+                .append(seg.body)
+                .ok_or_else(|| malformed("invalid JPEG ICC segment"))?,
+            0xd9 => break,
+            _ => {}
+        }
+    }
+    let parts = parts
+        .complete()
+        .ok_or_else(|| malformed("incomplete JPEG ICC profile"))?;
+    Ok(match parts.0.as_slice() {
+        [] => None,
+        [bytes] => Some((*bytes).into()),
+        chunks => Some(chunks.concat().into()),
+    })
 }
 
 pub(crate) fn validate(

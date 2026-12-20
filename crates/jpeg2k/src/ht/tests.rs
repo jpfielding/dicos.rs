@@ -1,5 +1,13 @@
 use crate::{encode_gray64, Jpeg2kOptions};
 
+fn split_options() -> Jpeg2kOptions {
+    Jpeg2kOptions {
+        high_throughput: true,
+        preview_layers: vec![1],
+        ..Default::default()
+    }
+}
+
 /// OpenJPEG 2.5.4 expects both HT segments in a single packet. Reuse
 /// the same coded passes as the two-layer writer with one packet header.
 #[test]
@@ -30,9 +38,16 @@ fn openjpeg_reads_refinement() {
         let mut stream = Vec::new();
         encode_gray64(&samples, width, height, &opts, &mut stream).unwrap();
         let coeffs: Vec<_> = samples.iter().map(|&v| i128::from(v) - 128).collect();
-        let block = super::encode(&coeffs, width as usize, height as usize, 9, &[1], causal)
-            .unwrap()
-            .unwrap();
+        let block = super::encode(
+            &coeffs,
+            width as usize,
+            height as usize,
+            9,
+            &split_options(),
+            causal,
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(block.num_passes, 3);
         assert!(matches!(block.segments.as_slice(), [(1, _), (2, n)] if *n > 0));
         let marker = |code| stream.windows(2).position(|s| s == [255, code]).unwrap();
@@ -79,7 +94,7 @@ fn isolated_low_bits_require_cleanup() {
     // the next stripe. The previous stripe's -1 then needs a new cleanup.
     let coeffs = [0, 0, 0, -1, 3];
     for causal in [true, false] {
-        let block = super::encode(&coeffs, 1, 5, 9, &[1], causal)
+        let block = super::encode(&coeffs, 1, 5, 9, &split_options(), causal)
             .unwrap()
             .unwrap();
         if causal {
@@ -97,19 +112,19 @@ fn isolated_low_bits_require_cleanup() {
 #[test]
 fn stuffing_and_pass_counts() {
     // Seven ones in the first reverse byte consume a stuff bit.
-    let dense = super::encode(&[3; 15], 15, 1, 9, &[1], false)
+    let dense = super::encode(&[3; 15], 15, 1, 9, &split_options(), false)
         .unwrap()
         .unwrap();
     assert_eq!(dense.num_passes, 3);
     assert_eq!(&dense.data[dense.plane_ends[0]..], &[255, 127]);
     // Eight consecutive forward bits equal to one require a zero MSB
     // in the following byte. Sign bits follow each four-column group.
-    let propagated = super::encode(&[3, -1, -1, -1, -1], 1, 5, 9, &[1], false)
+    let propagated = super::encode(&[3, -1, -1, -1, -1], 1, 5, 9, &split_options(), false)
         .unwrap()
         .unwrap();
     assert_eq!(&propagated.data[propagated.plane_ends[0]..], &[255, 0, 1]);
     // A block containing only unit magnitudes has no preview contribution.
-    let units = super::encode(&[1, -1], 1, 2, 9, &[1], false)
+    let units = super::encode(&[1, -1], 1, 2, 9, &split_options(), false)
         .unwrap()
         .unwrap();
     assert_eq!(units.num_passes, 1);

@@ -418,7 +418,7 @@ fn perceptual_alpha_and_float() {
         .encode_float(&Image::new(1, 1, [f32::NAN]), 32)
         .is_err());
     assert!(writer
-        .encode_float(&Image::new(1, 1, [0.5; 2]), 16)
+        .encode_float(&Image::new(1, 1, [0.5; 5]), 16)
         .is_err());
     assert!(writer.encode(&Image::new(1, 1, [1024; 4]), 10).is_err());
     assert!(JpegXlPerceptual::new(0).is_err());
@@ -458,5 +458,62 @@ fn deferred_height_jpeg_recompression() {
             ds.pixel_data().unwrap().encapsulated_frame(0).unwrap(),
             expected
         );
+    }
+}
+
+#[test]
+fn hdr_float_keeps_straight_alpha_and_transfer() {
+    use dicos::{img::Image, JpegXlDecoder, JpegXlPerceptual};
+    use jxl_color::{ColourEncoding, TransferFunction};
+    let pixels = Image::from_data(
+        32,
+        16,
+        (0..512)
+            .map(|i| {
+                let v = (i % 32) as f32 / 64.;
+                [0.25 + v, 0.3 + v, 0.35 + v, (i / 32) as f32 / 15.]
+            })
+            .collect(),
+    )
+    .unwrap();
+    for bits in [16, 32] {
+        for tf in [TransferFunction::Hlg, TransferFunction::Pq] {
+            let encoder = JpegXlPerceptual::new(98).unwrap();
+            let encoder = if tf == TransferFunction::Hlg {
+                encoder.with_hlg(1000.)
+            } else {
+                encoder.with_pq(4000.)
+            }
+            .unwrap();
+            let data = encoder.encode_float(&pixels, bits).unwrap();
+            let parsed = jxl_oxide::JxlImage::builder()
+                .read(data.as_slice())
+                .unwrap();
+            let metadata = &parsed.image_header().metadata;
+            assert_eq!(
+                metadata.tone_mapping.intensity_target,
+                if tf == TransferFunction::Hlg {
+                    1000.
+                } else {
+                    4000.
+                }
+            );
+            assert!(
+                matches!(&metadata.colour_encoding, ColourEncoding::Enum(color) if color.tf == tf)
+            );
+            let decoded = JpegXlDecoder::new_checked(&data)
+                .unwrap()
+                .rgba_frame(0)
+                .unwrap();
+            for (expected, actual) in pixels.data().iter().zip(decoded.data()) {
+                assert!((expected[3] - actual[3]).abs() <= 1. / 65535.);
+                for c in 0..3 {
+                    assert!(
+                        (expected[c] - actual[c]).abs() < 0.04,
+                        "{bits} {tf:?} {expected:?} {actual:?}"
+                    );
+                }
+            }
+        }
     }
 }

@@ -35,13 +35,21 @@ const MAX_PIXELS: usize = 1 << 28;
 
 /// Internal decoder state accumulated while parsing JPEG markers.
 struct Decoder {
+    options: DecodeOptions,
+    valid: Option<Vec<Vec<bool>>>,
+    incomplete: bool,
     precision: u8,
+    output_bits: u8,
+    packed_rgb: bool,
+    region: Option<Region>,
     height: u16,
     width: u16,
     ids: Vec<u8>,
     sampling: Vec<(u8, u8)>,
     scan: Vec<(usize, usize)>,
     dc_tables: [Option<HuffmanTable>; 4],
+    defined: [bool; 4],
+    inherited: [bool; 4],
     predictor: u8,
     point_transform: u8,
     restart_interval: u16,
@@ -50,13 +58,21 @@ struct Decoder {
 impl Decoder {
     fn new() -> Self {
         Self {
+            options: DecodeOptions::default(),
+            valid: None,
+            incomplete: false,
             precision: 0,
+            output_bits: 16,
+            packed_rgb: false,
+            region: None,
             height: 0,
             width: 0,
             ids: Vec::new(),
             sampling: Vec::new(),
             scan: Vec::new(),
             dc_tables: [None, None, None, None],
+            defined: [false; 4],
+            inherited: [false; 4],
             predictor: 1,
             point_transform: 0,
             restart_interval: 0,
@@ -110,25 +126,461 @@ fn decode_color(
     let planes = decode_components(data, width, height, Some(3), sv1)?.planes;
     let (w, h) = (width as usize, height as usize);
     let mut pixels = vec![[0; 3]; w * h];
+    interleave(
+        &planes,
+        Region::full(width, height),
+        pixels.as_flattened_mut(),
+        3 * w,
+        None,
+    );
+    Ok(pixels)
+}
+
+/// Decode full-resolution interleaved samples in SOF3 component order.
+/// `stride` counts u16 samples between row starts, including any padding.
+/// The last row needs only `width * components` samples. Padding and trailing
+/// storage remain unchanged, as does the entire destination on error.
+/// Native planes are decoded first, then sampled directly into the output
+/// with nearest sample replication and no color conversion.
+pub fn decode_into(
+    data: &[u8],
+    width: u32,
+    height: u32,
+    components: usize,
+    output: &mut [u16],
+    stride: usize,
+) -> Result<(), CodecError> {
+    decode_strided(
+        data,
+        (width, height),
+        Region::full(width, height),
+        components,
+        output,
+        stride,
+        DecodeOptions::default(),
+    )
+}
+
+/// Like [decode_into], requiring predictor 1 in every scan.
+pub fn decode_sv1_into(
+    data: &[u8],
+    width: u32,
+    height: u32,
+    components: usize,
+    output: &mut [u16],
+    stride: usize,
+) -> Result<(), CodecError> {
+    decode_strided(
+        data,
+        (width, height),
+        Region::full(width, height),
+        components,
+        output,
+        stride,
+        DecodeOptions::sv1_defaults(),
+    )
+}
+
+/// Like [decode_into] for 2–8 bit frames. The stride counts bytes.
+/// Samples retain their original range. Wider frames leave the buffer unchanged.
+pub fn decode_into_u8(
+    data: &[u8],
+    width: u32,
+    height: u32,
+    components: usize,
+    output: &mut [u8],
+    stride: usize,
+) -> Result<(), CodecError> {
+    decode_strided(
+        data,
+        (width, height),
+        Region::full(width, height),
+        components,
+        output,
+        stride,
+        DecodeOptions::default(),
+    )
+}
+
+/// Like [decode_into_u8], requiring predictor 1 in every scan.
+pub fn decode_sv1_into_u8(
+    data: &[u8],
+    width: u32,
+    height: u32,
+    components: usize,
+    output: &mut [u8],
+    stride: usize,
+) -> Result<(), CodecError> {
+    decode_strided(
+        data,
+        (width, height),
+        Region::full(width, height),
+        components,
+        output,
+        stride,
+        DecodeOptions::sv1_defaults(),
+    )
+}
+
+/// Nonempty rectangle in full-resolution frame coordinates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Region {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl Region {
+    fn full(width: u32, height: u32) -> Self {
+        Self {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        }
+    }
+
+    // Preserve the sample-center phase of the original frame.
+    fn native(self, (h, v): (u8, u8), (mx, my): (usize, usize)) -> Self {
+        let axis = |start: u32, len: u32, factor: u8, max: usize| {
+            let sample = |x: u32| (2 * x + 1) * u32::from(factor) / (2 * max as u32);
+            let first = sample(start);
+            // Include the trailing partial sample so a full-frame window
+            // uses the native SOF3 pitch even for fractional sampling.
+            let end = ((start + len) * u32::from(factor)).div_ceil(max as u32);
+            (first, end - first)
+        };
+        let (x, width) = axis(self.x, self.width, h, mx);
+        let (y, height) = axis(self.y, self.height, v, my);
+        Self {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+}
+
+/// Decode a rectangle into interleaved samples as in [decode_into].
+/// Dimensions describe the source. All scans are decoded, retaining only
+/// the selected native samples plus prediction rows. Errors leave output unchanged.
+pub fn decode_region_into(
+    data: &[u8],
+    dimensions: (u32, u32),
+    region: Region,
+    components: usize,
+    output: &mut [u16],
+    stride: usize,
+) -> Result<(), CodecError> {
+    DecodeOptions::default()
+        .decode_region_into(data, dimensions, region, components, output, stride)
+}
+
+/// Like [decode_region_into], requiring predictor 1 throughout.
+pub fn decode_sv1_region_into(
+    data: &[u8],
+    dimensions: (u32, u32),
+    region: Region,
+    components: usize,
+    output: &mut [u16],
+    stride: usize,
+) -> Result<(), CodecError> {
+    DecodeOptions::sv1_defaults()
+        .decode_region_into(data, dimensions, region, components, output, stride)
+}
+
+/// Decode a rectangle into interleaved samples as in [decode_into].
+/// Dimensions describe the source. All scans are decoded, retaining only
+/// the selected native samples plus prediction rows. Errors leave output unchanged.
+/// Accepts 2–8-bit frames and a byte stride.
+pub fn decode_region_into_u8(
+    data: &[u8],
+    dimensions: (u32, u32),
+    region: Region,
+    components: usize,
+    output: &mut [u8],
+    stride: usize,
+) -> Result<(), CodecError> {
+    DecodeOptions::default()
+        .decode_region_into_u8(data, dimensions, region, components, output, stride)
+}
+
+/// Like [decode_region_into], requiring predictor 1 throughout.
+/// Accepts 2–8-bit frames and a byte stride.
+pub fn decode_sv1_region_into_u8(
+    data: &[u8],
+    dimensions: (u32, u32),
+    region: Region,
+    components: usize,
+    output: &mut [u8],
+    stride: usize,
+) -> Result<(), CodecError> {
+    DecodeOptions::sv1_defaults()
+        .decode_region_into_u8(data, dimensions, region, components, output, stride)
+}
+
+impl DecodeOptions {
+    fn sv1_defaults() -> Self {
+        Self {
+            require_sv1: true,
+            ..Self::default()
+        }
+    }
+
+    /// Like [decode_region_into] with these settings. Limits apply to
+    /// the full source, including samples outside the selected rectangle.
+    pub fn decode_region_into(
+        &self,
+        data: &[u8],
+        dimensions: (u32, u32),
+        region: Region,
+        components: usize,
+        output: &mut [u16],
+        stride: usize,
+    ) -> Result<(), CodecError> {
+        decode_strided(data, dimensions, region, components, output, stride, *self)
+    }
+
+    /// Like [crate::PackedRgb::decode_into] with these settings.
+    /// Source limits apply before cropping or expanding to packed RGB.
+    pub fn decode_packed_into(
+        &self,
+        layout: crate::PackedRgb,
+        data: &[u8],
+        dimensions: (u32, u32),
+        region: Option<Region>,
+        output: &mut [u16],
+    ) -> Result<(), CodecError> {
+        layout.decode_packed(data, dimensions, region, output, *self)
+    }
+
+    /// Like [decode_region_into_u8] with these settings. Limits apply to
+    /// the full source, including samples outside the selected rectangle.
+    pub fn decode_region_into_u8(
+        &self,
+        data: &[u8],
+        dimensions: (u32, u32),
+        region: Region,
+        components: usize,
+        output: &mut [u8],
+        stride: usize,
+    ) -> Result<(), CodecError> {
+        decode_strided(data, dimensions, region, components, output, stride, *self)
+    }
+
+    /// Like [crate::PackedRgb::decode_into_u8] with these settings.
+    /// Source limits apply before cropping or expanding to packed RGB.
+    pub fn decode_packed_into_u8(
+        &self,
+        layout: crate::PackedRgb,
+        data: &[u8],
+        dimensions: (u32, u32),
+        region: Option<Region>,
+        output: &mut [u8],
+    ) -> Result<(), CodecError> {
+        layout.decode_packed(data, dimensions, region, output, *self)
+    }
+}
+
+trait OutputSample: Sized {
+    const BITS: u8;
+    fn sample(value: u16) -> Self;
+}
+
+impl OutputSample for u16 {
+    const BITS: u8 = 16;
+    fn sample(value: u16) -> Self {
+        value
+    }
+}
+
+impl OutputSample for u8 {
+    const BITS: u8 = 8;
+    fn sample(value: u16) -> Self {
+        value as u8
+    }
+}
+
+fn output_len<T>(w: usize, h: usize, components: usize, stride: usize) -> Option<usize> {
+    let len = crate::strided_len(w, h, components, stride)?;
+    std::alloc::Layout::array::<T>(len).ok()?;
+    (w * components <= MAX_PIXELS / h).then_some(len)
+}
+
+impl crate::PackedRgb {
+    /// Decode RGB in frame order or replicate a grayscale plane, without
+    /// color conversion. Pass full frame dimensions and an optional crop.
+    /// Alpha is opaque at the encoded precision. Padding is preserved and
+    /// errors leave the destination untouched.
+    pub fn decode_into(
+        self,
+        data: &[u8],
+        dimensions: (u32, u32),
+        region: Option<Region>,
+        output: &mut [u16],
+    ) -> Result<(), CodecError> {
+        self.decode_packed(data, dimensions, region, output, DecodeOptions::default())
+    }
+
+    /// Like [Self::decode_into], requiring predictor 1 in every scan.
+    pub fn decode_sv1_into(
+        self,
+        data: &[u8],
+        dimensions: (u32, u32),
+        region: Option<Region>,
+        output: &mut [u16],
+    ) -> Result<(), CodecError> {
+        self.decode_packed(
+            data,
+            dimensions,
+            region,
+            output,
+            DecodeOptions::sv1_defaults(),
+        )
+    }
+
+    /// Like [Self::decode_into] for 2–8 bit frames, with a byte stride.
+    pub fn decode_into_u8(
+        self,
+        data: &[u8],
+        dimensions: (u32, u32),
+        region: Option<Region>,
+        output: &mut [u8],
+    ) -> Result<(), CodecError> {
+        self.decode_packed(data, dimensions, region, output, DecodeOptions::default())
+    }
+
+    /// Like [Self::decode_into_u8], requiring predictor 1 in every scan.
+    pub fn decode_sv1_into_u8(
+        self,
+        data: &[u8],
+        dimensions: (u32, u32),
+        region: Option<Region>,
+        output: &mut [u8],
+    ) -> Result<(), CodecError> {
+        self.decode_packed(
+            data,
+            dimensions,
+            region,
+            output,
+            DecodeOptions::sv1_defaults(),
+        )
+    }
+
+    fn decode_packed<T: OutputSample>(
+        self,
+        data: &[u8],
+        (width, height): (u32, u32),
+        region: Option<Region>,
+        output: &mut [T],
+        options: DecodeOptions,
+    ) -> Result<(), CodecError> {
+        let region = region.unwrap_or_else(|| Region::full(width, height));
+        let stride = self.checked_stride(region.width, region.height, output.len())?;
+        let image = decode_output::<T>(data, (width, height), region, None, options)?;
+        let opaque = u16::MAX >> (16 - image.precision);
+        interleave(&image.planes, region, output, stride, Some((self, opaque)));
+        Ok(())
+    }
+}
+
+fn decode_strided<T: OutputSample>(
+    data: &[u8],
+    (width, height): (u32, u32),
+    region: Region,
+    components: usize,
+    output: &mut [T],
+    stride: usize,
+    options: DecodeOptions,
+) -> Result<(), CodecError> {
+    let invalid = || {
+        CodecError::InvalidData("invalid JPEG output dimensions, stride or buffer length".into())
+    };
+    let (w, h) = (region.width as usize, region.height as usize);
+    let len = output_len::<T>(w, h, components, stride).ok_or_else(invalid)?;
+    let output = output.get_mut(..len).ok_or_else(invalid)?;
+    let image = decode_output::<T>(data, (width, height), region, Some(components), options)?;
+    interleave(&image.planes, region, output, stride, None);
+    Ok(())
+}
+
+fn decode_output<T: OutputSample>(
+    data: &[u8],
+    (width, height): (u32, u32),
+    region: Region,
+    components: Option<usize>,
+    options: DecodeOptions,
+) -> Result<DecodedImage, CodecError> {
+    if region.width > width.saturating_sub(region.x)
+        || region.height > height.saturating_sub(region.y)
+    {
+        return Err(CodecError::InvalidData("JPEG region outside frame".into()));
+    }
+    let mut decoder = Decoder::new();
+    decoder.options = options;
+    decoder.output_bits = T::BITS;
+    decoder.packed_rgb = components.is_none();
+    decoder.region = (region != Region::full(width, height)).then_some(region);
+    decode_stream(data, width, height, components, &mut decoder, None)
+}
+
+fn interleave<T: OutputSample>(
+    planes: &[Component],
+    region: Region,
+    output: &mut [T],
+    stride: usize,
+    packed: Option<(crate::PackedRgb, u16)>,
+) {
+    let w = region.width as usize;
+    let h = region.height as usize;
+    let channels = packed.map_or(planes.len(), |(layout, _)| layout.format.channels());
+    let offsets = packed.map(|(layout, _)| layout.format.rgb_offsets());
+    if let Some((layout, opaque)) = packed.filter(|_| channels == 4) {
+        let alpha = if layout.format.rgb_offsets().contains(&0) {
+            3
+        } else {
+            0
+        };
+        for row in output.chunks_mut(stride).take(h) {
+            for pixel in row[..w * channels].chunks_exact_mut(channels) {
+                pixel[alpha] = T::sample(opaque);
+            }
+        }
+    }
     let max_h = planes.iter().map(|p| p.sampling.0 as usize).max().unwrap();
     let max_v = planes.iter().map(|p| p.sampling.1 as usize).max().unwrap();
-    for (c, plane) in planes.into_iter().enumerate() {
+    for lane in 0..if packed.is_some() { 3 } else { planes.len() } {
+        let plane = &planes[if planes.len() == 1 { 0 } else { lane }];
+        let c = offsets.map_or(lane, |rgb| rgb[lane]);
         let (sx, sy) = (plane.sampling.0 as usize, plane.sampling.1 as usize);
-        if (sx, sy) == (max_h, max_v) {
-            for (pixel, value) in pixels.iter_mut().zip(plane.samples) {
-                pixel[c] = value;
-            }
-        } else {
-            let stride = (w * sx).div_ceil(max_h);
-            for (y, row) in pixels.chunks_exact_mut(w).enumerate() {
-                let start = ((2 * y + 1) * sy / (2 * max_v)) * stride;
-                for (x, pixel) in row.iter_mut().enumerate() {
-                    pixel[c] = plane.samples[start + (2 * x + 1) * sx / (2 * max_h)];
+        let native = region.native(plane.sampling, (max_h, max_v));
+        let pitch = native.width as usize;
+        for y in 0..h {
+            let offset =
+                packed.map_or_else(|| y * stride, |(layout, _)| layout.row_start(y, h, stride));
+            let row = &mut output[offset..offset + w * channels];
+            let start =
+                ((2 * (y + region.y as usize) + 1) * sy / (2 * max_v) - native.y as usize) * pitch;
+            let samples = &plane.samples[start..start + pitch];
+            if channels == 1 {
+                for (out, &value) in row.iter_mut().zip(samples) {
+                    *out = T::sample(value);
+                }
+            } else if sx == max_h {
+                for (pixel, &value) in row.chunks_exact_mut(channels).zip(samples) {
+                    pixel[c] = T::sample(value);
+                }
+            } else {
+                for (x, pixel) in row.chunks_exact_mut(channels).enumerate() {
+                    pixel[c] = T::sample(
+                        samples[(2 * (x + region.x as usize) + 1) * sx / (2 * max_h)
+                            - native.x as usize],
+                    );
                 }
             }
         }
     }
-    Ok(pixels)
 }
 
 /// Decode native component planes in SOF3 order, without upsampling.
@@ -158,6 +610,106 @@ pub struct DecodedImage {
 pub struct ScanTables {
     pub tables: HuffmanTables,
     pub selectors: Vec<u8>,
+}
+
+/// Source limits and compatibility settings for JPEG Lossless.
+/// Leave both legacy flags disabled for ordinary streams. These encodings cannot be
+/// reliably detected, and a wrong setting can silently change samples.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DecodeOptions {
+    /// Require predictor 1 at each encountered scan, including previews.
+    /// Explicit SV1 entry points enforce this regardless of this setting.
+    pub require_sv1: bool,
+    /// Maximum source width times resolved height. Zero adds no limit.
+    pub max_pixels: u64,
+    /// Maximum total native samples across all components, after sampling
+    /// and rounding each plane. Zero retains the built-in 2^28 sample limit.
+    /// Larger settings cannot raise that limit.
+    pub max_samples: u64,
+    /// Treat neighbors as signed 16-bit words in predictors 4–7 (DCMTK +w6).
+    pub predictor_overflow: bool,
+    /// Recover extra category-16 payloads from Cornell encoders (DCMTK +wc).
+    pub cornell: bool,
+}
+
+/// Native samples recovered from a possibly truncated entropy stream.
+#[derive(Debug)]
+pub struct Preview {
+    /// Only scans reached by the decoder are listed. Missing samples are zero.
+    pub image: DecodedImage,
+    /// One mask per native component in the same order and shape as its samples.
+    /// A set entry means decoding produced a sample, not that it was verified.
+    pub valid: Vec<Vec<bool>>,
+    /// An entropy scan or the sequence of component scans ended prematurely.
+    pub incomplete: bool,
+}
+
+impl DecodeOptions {
+    /// Decode a preview up to physical EOF in entropy data or between scans.
+    /// A damaged interval can resume at the next correctly numbered restart
+    /// marker. Invalid headers and restart order still fail. Inspect [Preview::valid]
+    /// before displaying the result. Use [Self::decode_image] for exact reads.
+    pub fn decode_preview(
+        &self,
+        data: &[u8],
+        width: u32,
+        height: u32,
+    ) -> Result<Preview, CodecError> {
+        let mut decoder = Decoder {
+            options: *self,
+            valid: Some(Vec::new()),
+            ..Decoder::new()
+        };
+        let image = decode_stream(data, width, height, None, &mut decoder, None)?;
+        Ok(Preview {
+            image,
+            valid: decoder.valid.unwrap_or_default(),
+            incomplete: decoder.incomplete,
+        })
+    }
+
+    /// Like [Self::decode_preview], requiring predictor 1 in every encountered scan.
+    pub fn decode_preview_sv1(
+        &self,
+        data: &[u8],
+        width: u32,
+        height: u32,
+    ) -> Result<Preview, CodecError> {
+        Self {
+            require_sv1: true,
+            ..*self
+        }
+        .decode_preview(data, width, height)
+    }
+
+    /// Like [decode_image], with explicit limits and compatibility settings.
+    pub fn decode_image(
+        &self,
+        data: &[u8],
+        width: u32,
+        height: u32,
+    ) -> Result<DecodedImage, CodecError> {
+        let mut decoder = Decoder {
+            options: *self,
+            ..Decoder::new()
+        };
+        decode_stream(data, width, height, None, &mut decoder, None)
+    }
+
+    /// Like [Self::decode_image], requiring predictor 1 in every encountered scan.
+    pub fn decode_image_sv1(
+        &self,
+        data: &[u8],
+        width: u32,
+        height: u32,
+    ) -> Result<DecodedImage, CodecError> {
+        Self {
+            require_sv1: true,
+            ..*self
+        }
+        .decode_image(data, width, height)
+    }
 }
 
 /// Decode native planes and report the settings used for each scan.
@@ -204,6 +756,41 @@ impl HuffmanTables {
         }
     }
 
+    /// Make an abbreviated image self-contained without recompressing its scans.
+    ///
+    /// Decodes once for validation and inserts only DC destinations needed
+    /// before their first in-image definition. Leading metadata, later table
+    /// changes and entropy bytes are preserved. The installed tables stay unchanged.
+    pub fn join_image(&self, data: &[u8], width: u32, height: u32) -> Result<Vec<u8>, CodecError> {
+        self.join_image_with_options(data, width, height, DecodeOptions::default())
+    }
+
+    /// Like [Self::join_image] with limits and predictor checks during validation.
+    pub fn join_image_with_options(
+        &self,
+        data: &[u8],
+        width: u32,
+        height: u32,
+        options: DecodeOptions,
+    ) -> Result<Vec<u8>, CodecError> {
+        let offset = crate::markers::walk(data, |_, _| {})?;
+        let mut dec = Decoder {
+            options,
+            ..Decoder::new()
+        };
+        dec.dc_tables.clone_from(&self.dc);
+        decode_stream(data, width, height, None, &mut dec, None)?;
+        if !dec.inherited.contains(&true) {
+            return Ok(data.to_vec());
+        }
+        let required = std::array::from_fn(|i| self.dc[i].as_ref().filter(|_| dec.inherited[i]));
+        let mut out = Vec::new();
+        out.extend_from_slice(&data[..offset]);
+        crate::encode::write_dht(&mut out, required)?;
+        out.extend_from_slice(&data[offset..]);
+        Ok(out)
+    }
+
     /// Decode complete or abbreviated image data using the installed tables.
     /// In-stream DHT definitions apply to this image and subsequent calls.
     pub fn decode_image(
@@ -212,7 +799,19 @@ impl HuffmanTables {
         width: u32,
         height: u32,
     ) -> Result<DecodedImage, CodecError> {
-        self.decode_with_tables(data, width, height, false, None)
+        self.decode_image_with_options(data, width, height, DecodeOptions::default())
+    }
+
+    /// Decode with installed tables, source limits and explicit compatibility settings.
+    /// Failure leaves the previous tables intact.
+    pub fn decode_image_with_options(
+        &mut self,
+        data: &[u8],
+        width: u32,
+        height: u32,
+        options: DecodeOptions,
+    ) -> Result<DecodedImage, CodecError> {
+        self.decode_with_tables(data, width, height, options, None)
     }
 
     /// Decode a complete or abbreviated image, requiring predictor 1 in every scan.
@@ -223,7 +822,27 @@ impl HuffmanTables {
         width: u32,
         height: u32,
     ) -> Result<DecodedImage, CodecError> {
-        self.decode_with_tables(data, width, height, true, None)
+        self.decode_image_sv1_with_options(data, width, height, DecodeOptions::default())
+    }
+
+    /// Like [Self::decode_image_with_options], requiring predictor 1 in every scan.
+    pub fn decode_image_sv1_with_options(
+        &mut self,
+        data: &[u8],
+        width: u32,
+        height: u32,
+        options: DecodeOptions,
+    ) -> Result<DecodedImage, CodecError> {
+        self.decode_with_tables(
+            data,
+            width,
+            height,
+            DecodeOptions {
+                require_sv1: true,
+                ..options
+            },
+            None,
+        )
     }
 
     /// Decode and retain the DC table state at each SOS in scan order.
@@ -234,8 +853,35 @@ impl HuffmanTables {
         width: u32,
         height: u32,
     ) -> Result<(DecodedImage, Vec<ScanTables>), CodecError> {
+        self.decode_image_with_history_and_options(data, width, height, DecodeOptions::default())
+    }
+
+    /// Like [Self::decode_image_with_history], requiring predictor 1 in every scan.
+    /// An error leaves the installed tables unchanged.
+    pub fn decode_image_sv1_with_history(
+        &mut self,
+        data: &[u8],
+        width: u32,
+        height: u32,
+    ) -> Result<(DecodedImage, Vec<ScanTables>), CodecError> {
+        self.decode_image_with_history_and_options(
+            data,
+            width,
+            height,
+            DecodeOptions::sv1_defaults(),
+        )
+    }
+
+    /// Like [Self::decode_image_with_history] with source limits and predictor checks.
+    pub fn decode_image_with_history_and_options(
+        &mut self,
+        data: &[u8],
+        width: u32,
+        height: u32,
+        options: DecodeOptions,
+    ) -> Result<(DecodedImage, Vec<ScanTables>), CodecError> {
         let mut history = Vec::new();
-        let image = self.decode_with_tables(data, width, height, false, Some(&mut history))?;
+        let image = self.decode_with_tables(data, width, height, options, Some(&mut history))?;
         Ok((image, history))
     }
 
@@ -244,12 +890,15 @@ impl HuffmanTables {
         data: &[u8],
         width: u32,
         height: u32,
-        sv1: bool,
+        options: DecodeOptions,
         history: Option<&mut Vec<ScanTables>>,
     ) -> Result<DecodedImage, CodecError> {
-        let mut dec = Decoder::new();
+        let mut dec = Decoder {
+            options,
+            ..Decoder::new()
+        };
         dec.dc_tables.clone_from(&self.dc);
-        let image = decode_stream(data, width, height, None, sv1, &mut dec, history)?;
+        let image = decode_stream(data, width, height, None, &mut dec, history)?;
         self.dc = dec.dc_tables;
         Ok(image)
     }
@@ -262,15 +911,126 @@ fn decode_components(
     expected: Option<usize>,
     sv1: bool,
 ) -> Result<DecodedImage, CodecError> {
-    decode_stream(
-        data,
-        width,
-        height,
-        expected,
-        sv1,
-        &mut Decoder::new(),
-        None,
-    )
+    let mut decoder = Decoder::new();
+    decoder.options.require_sv1 = sv1;
+    decode_stream(data, width, height, expected, &mut decoder, None)
+}
+
+/// Frame metadata available through the first SOS, without decoding pixels.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Header {
+    pub width: u16,
+    /// SOF3 height. A later DNL marker can supply or override this value.
+    pub height: u16,
+    pub precision: u8,
+    /// Component IDs in frame order.
+    pub component_ids: Vec<u8>,
+    /// Horizontal and vertical sampling factors in frame order.
+    pub sampling: Vec<(u8, u8)>,
+}
+
+impl Header {
+    /// Minimum number of interleaved u16 samples for [decode_into], given a
+    /// stride in samples. The final row needs no trailing padding. Returns
+    /// None for deferred height, invalid geometry, insufficient stride,
+    /// unrepresentable slice lengths or frames over the output sample limit.
+    /// Uses the SOF3 dimensions before any later DNL override.
+    pub fn output_len(&self, stride: usize) -> Option<usize> {
+        self.len_for::<u16>(stride)
+    }
+
+    /// Like [Self::output_len] for [decode_into_u8]. Both stride and length
+    /// count bytes. Returns None for precision above eight bits.
+    pub fn output_len_u8(&self, stride: usize) -> Option<usize> {
+        self.len_for::<u8>(stride)
+    }
+
+    fn len_for<T: OutputSample>(&self, stride: usize) -> Option<usize> {
+        if !(2..=T::BITS).contains(&self.precision) {
+            return None;
+        }
+        output_len::<T>(
+            self.width.into(),
+            self.height.into(),
+            self.component_ids.len(),
+            stride,
+        )
+    }
+}
+
+/// Read through the first scan header. Entropy data, later scans and EOI
+/// are neither required nor validated. A zero height awaits a DNL marker.
+pub fn read_header(data: &[u8]) -> Result<Header, CodecError> {
+    let mut cursor = Cursor::new(data);
+    let mut dec = Decoder::new();
+    read_soi(&mut cursor)?;
+    read_scan_header(&mut cursor, &mut dec, None)?;
+    Ok(Header {
+        width: dec.width,
+        height: dec.height,
+        precision: dec.precision,
+        component_ids: dec.ids,
+        sampling: dec.sampling,
+    })
+}
+
+fn read_soi(cursor: &mut impl Read) -> Result<(), CodecError> {
+    // Read SOI
+    let marker = read_marker(cursor)?;
+    if marker != MARKER_SOI {
+        return Err(CodecError::InvalidData(format!(
+            "expected SOI marker 0xFFD8, got 0x{marker:04X}"
+        )));
+    }
+
+    Ok(())
+}
+
+fn read_scan_header(
+    cursor: &mut impl Read,
+    dec: &mut Decoder,
+    expected: Option<usize>,
+) -> Result<(), CodecError> {
+    // Parse markers until SOS
+    loop {
+        let marker = read_marker(cursor)?;
+        match marker {
+            MARKER_SOF3 if dec.precision != 0 => {
+                return Err(CodecError::InvalidData("duplicate SOF3 marker".into()));
+            }
+            MARKER_SOF3 => parse_sof3(cursor, dec, expected)?,
+            MARKER_DHT => parse_dht(cursor, dec)?,
+            MARKER_SOS => {
+                dec.scan.clear();
+                parse_sos(cursor, dec)?;
+                return Ok(());
+            }
+            MARKER_DNL => return Err(CodecError::InvalidData("misplaced DNL".into())),
+            MARKER_DRI => parse_dri(cursor, dec)?,
+            MARKER_EOI => {
+                return Err(CodecError::InvalidData(
+                    "unexpected EOI before scan data".into(),
+                ));
+            }
+            m if (0xFFE0..=0xFFEF).contains(&m) => {
+                // APP markers: skip
+                skip_marker_data(cursor)?;
+            }
+            m if (0xFFC0..=0xFFCF).contains(&m) => {
+                return Err(CodecError::Unsupported(format!(
+                    "unsupported SOF marker: 0x{m:04X}"
+                )));
+            }
+            0xFFFE => {
+                // COM marker: skip
+                skip_marker_data(cursor)?;
+            }
+            _ => {
+                // Unknown marker: skip its data
+                skip_marker_data(cursor)?;
+            }
+        }
+    }
 }
 
 fn decode_stream(
@@ -278,80 +1038,41 @@ fn decode_stream(
     width: u32,
     height: u32,
     expected: Option<usize>,
-    sv1: bool,
     dec: &mut Decoder,
     mut history: Option<&mut Vec<ScanTables>>,
 ) -> Result<DecodedImage, CodecError> {
     let mut cursor = Cursor::new(data);
 
-    // Read SOI
-    let marker = read_marker(&mut cursor)?;
-    if marker != MARKER_SOI {
-        return Err(CodecError::InvalidData(format!(
-            "expected SOI marker 0xFFD8, got 0x{marker:04X}"
-        )));
-    }
-
+    read_soi(&mut cursor)?;
     let mut planes = Vec::new();
     let mut scans = Vec::new();
     let mut seen = [false; 256];
     let mut grids = Vec::new();
+    let mut windows = Vec::new();
     loop {
-        // Parse markers until SOS
-        loop {
-            let marker = read_marker(&mut cursor)?;
-            match marker {
-                MARKER_SOF3 if dec.precision != 0 => {
-                    return Err(CodecError::InvalidData("duplicate SOF3 marker".into()));
-                }
-                MARKER_SOF3 => parse_sof3(&mut cursor, dec, expected)?,
-                MARKER_DHT => parse_dht(&mut cursor, dec)?,
-                MARKER_SOS => {
-                    dec.scan.clear();
-                    parse_sos(&mut cursor, dec)?;
-                    if sv1 && dec.predictor != 1 {
-                        return Err(CodecError::InvalidData(format!(
-                            "SV1 requires predictor 1, found {} in scan {}",
-                            dec.predictor,
-                            scans.len() + 1
-                        )));
-                    }
-                    for &(channel, _) in &dec.scan {
-                        if std::mem::replace(&mut seen[channel], true) {
-                            return Err(CodecError::InvalidData(
-                                "component repeated across scans".into(),
-                            ));
-                        }
-                    }
-                    break;
-                }
-                MARKER_DNL => return Err(CodecError::InvalidData("misplaced DNL".into())),
-                MARKER_DRI => parse_dri(&mut cursor, dec)?,
-                MARKER_EOI => {
-                    return Err(CodecError::InvalidData(
-                        "unexpected EOI before scan data".into(),
-                    ));
-                }
-                m if (0xFFE0..=0xFFEF).contains(&m) => {
-                    // APP markers: skip
-                    skip_marker_data(&mut cursor)?;
-                }
-                m if (0xFFC0..=0xFFCF).contains(&m) => {
-                    return Err(CodecError::Unsupported(format!(
-                        "unsupported SOF marker: 0x{m:04X}"
-                    )));
-                }
-                0xFFFE => {
-                    // COM marker: skip
-                    skip_marker_data(&mut cursor)?;
-                }
-                _ => {
-                    // Unknown marker: skip its data
-                    skip_marker_data(&mut cursor)?;
-                }
+        if dec.valid.is_some() && !planes.is_empty() && cursor.position() == data.len() as u64 {
+            dec.incomplete = true;
+            return Ok(DecodedImage {
+                planes,
+                precision: dec.precision,
+                scans,
+            });
+        }
+        read_scan_header(&mut cursor, dec, expected)?;
+        if dec.options.require_sv1 && dec.predictor != 1 {
+            return Err(CodecError::InvalidData(format!(
+                "SV1 requires predictor 1, found {} in scan {}",
+                dec.predictor,
+                scans.len() + 1
+            )));
+        }
+        for &(channel, _) in &dec.scan {
+            if std::mem::replace(&mut seen[channel], true) {
+                return Err(CodecError::InvalidData(
+                    "component repeated across scans".into(),
+                ));
             }
         }
-
         // T.81 B.2.5 allows DNL to redefine even a nonzero SOF3 height.
         // Only search the entropy stream if SOF3 cannot validate the caller's
         // height. Confirm the segment at the decoded scan boundary below.
@@ -383,11 +1104,26 @@ fn decode_stream(
         }
 
         if first_scan {
+            let pixels = u64::from(width) * u64::from(height);
+            if dec.options.max_pixels != 0 && pixels > dec.options.max_pixels {
+                return Err(CodecError::InvalidParameter {
+                    name: "width*height",
+                    value: pixels as i64,
+                    allowed: "at most max_pixels source pixels",
+                });
+            }
             grids = scan::grids(width as usize, height as usize, &dec.sampling)?;
             // Bound native storage and the expanded RGB output separately.
             let native: u64 = grids.iter().map(|g| g.width as u64 * g.height as u64).sum();
-            let samples = if expected == Some(3) {
-                u64::from(width) * u64::from(height) * 3
+            if dec.options.max_samples != 0 && native > dec.options.max_samples {
+                return Err(CodecError::InvalidParameter {
+                    name: "native samples",
+                    value: native as i64,
+                    allowed: "at most max_samples native samples",
+                });
+            }
+            let samples = if expected == Some(3) || dec.packed_rgb {
+                pixels * 3
             } else {
                 native
             };
@@ -433,26 +1169,66 @@ fn decode_stream(
             restart_interval_rows: (restart_interval / layout.columns) as u16,
         });
         if first_scan {
+            if let Some(region) = dec.region {
+                let max = dec.sampling.iter().fold((1, 1), |(x, y), &(h, v)| {
+                    (x.max(h as usize), y.max(v as usize))
+                });
+                windows = dec
+                    .sampling
+                    .iter()
+                    .map(|&f| region.native(f, max))
+                    .collect();
+            }
             planes = grids
                 .iter()
                 .enumerate()
                 .map(|(i, g)| Component {
                     id: dec.ids[i],
                     sampling: dec.sampling[i],
-                    samples: vec![0; g.width * g.height],
+                    samples: vec![
+                        0;
+                        windows
+                            .get(i)
+                            .map_or(g.width * g.height, |r| r.width as usize
+                                * r.height as usize)
+                    ],
                 })
                 .collect();
         }
+        if first_scan {
+            if let Some(valid) = &mut dec.valid {
+                valid.extend(planes.iter().map(|p| vec![false; p.samples.len()]));
+            }
+        }
         let scan_start = cursor.position() as usize;
+        let recovery = dec.valid.is_some().then_some(&mut dec.incomplete);
         let pending = scan::decode_components(
             &mut cursor,
-            &mut planes,
+            |c, index, value| {
+                let dst = if let Some(r) = windows.get(c) {
+                    let pitch = grids[c].width;
+                    let x = (index % pitch).wrapping_sub(r.x as usize);
+                    let y = (index / pitch).wrapping_sub(r.y as usize);
+                    if x >= r.width as usize || y >= r.height as usize {
+                        return;
+                    }
+                    y * r.width as usize + x
+                } else {
+                    index
+                };
+                planes[c].samples[dst] = value;
+                if let Some(valid) = &mut dec.valid {
+                    valid[c][dst] = true;
+                }
+            },
             &tables,
             &layout,
             dec.precision,
             dec.predictor,
             dec.point_transform,
             restart_interval,
+            dec.options,
+            recovery,
         )
         .map_err(|e| {
             // A prematurely exhausted entropy stream surfaces as UnexpectedEof; map
@@ -466,7 +1242,20 @@ fn decode_stream(
             } else {
                 CodecError::InvalidData(format!("scan decode error: {e}"))
             }
-        })?;
+        });
+        if dec.valid.is_some()
+            && !needs_dnl
+            && cursor.position() == data.len() as u64
+            && matches!(pending, Err(CodecError::Truncated { .. }))
+        {
+            dec.incomplete = true;
+            return Ok(DecodedImage {
+                planes,
+                precision: dec.precision,
+                scans,
+            });
+        }
+        let pending = pending?;
 
         // The Huffman reader can consume the next marker while filling its
         // bit buffer. Give the marker parser the prefix and code together.
@@ -491,6 +1280,22 @@ fn decode_stream(
             ));
         }
         if seen[..dec.ids.len()].iter().all(|&v| v) {
+            // Check intervening markers before publishing any samples. Keep
+            // accepting complete entropy data with a missing terminal EOI.
+            let mut tail = &data[cursor.position() as usize..];
+            while !tail.is_empty() {
+                match read_marker(&mut tail)? {
+                    MARKER_EOI => break,
+                    MARKER_DHT => parse_dht(&mut tail, dec)?,
+                    MARKER_DRI => parse_dri(&mut tail, dec)?,
+                    0xffdb | 0xffcc | 0xffe0..=0xffef | 0xfffe => skip_marker_data(&mut tail)?,
+                    _ => {
+                        return Err(CodecError::InvalidData(
+                            "unexpected marker after final JPEG scan".into(),
+                        ))
+                    }
+                }
+            }
             return Ok(DecodedImage {
                 planes,
                 precision: dec.precision,
@@ -508,7 +1313,11 @@ fn dnl_height(mut tail: &[u8]) -> Result<Option<(u16, u16)>, CodecError> {
     if let [a, b, hi, lo, ..] = tail {
         let length = u16::from_be_bytes([*a, *b]);
         let lines = u16::from_be_bytes([*hi, *lo]);
-        if length >= 4 && lines != 0 && tail.get(usize::from(length)) == Some(&0xff) {
+        // A preview or a stream without EOI can end exactly after DNL.
+        if length >= 4
+            && lines != 0
+            && matches!(tail.get(usize::from(length)..), Some([] | [0xff, ..]))
+        {
             return Ok(Some((lines, length)));
         }
     }
@@ -522,7 +1331,7 @@ fn dnl_height(mut tail: &[u8]) -> Result<Option<(u16, u16)>, CodecError> {
 // ---------------------------------------------------------------------------
 
 /// Read a 2-byte JPEG marker, skipping any fill bytes (0xFF).
-fn read_marker<R: Read>(r: &mut R) -> Result<u16, CodecError> {
+pub(crate) fn read_marker<R: Read>(r: &mut R) -> Result<u16, CodecError> {
     let mut buf = [0u8; 2];
     r.read_exact(&mut buf)?;
     if buf[0] != 0xFF {
@@ -592,14 +1401,23 @@ fn parse_sof3<R: Read>(
     // T.81 B.2.2: sample precision P for lossless is 2..=16.  Rejecting the
     // out-of-range values here prevents the `1 << (precision - 1)` underflow
     // (P == 0/1) and out-of-bounds shifts (P > 16) in the DPCM loop.
-    if !(2..=16).contains(&dec.precision) {
+    if !(2..=dec.output_bits).contains(&dec.precision) {
         return Err(CodecError::InvalidParameter {
             name: "precision",
             value: i64::from(dec.precision),
-            allowed: "2..=16",
+            allowed: if dec.output_bits == 8 {
+                "2..=8 for byte buffers"
+            } else {
+                "2..=16"
+            },
         });
     }
 
+    if dec.packed_rgb && !matches!(components, 1 | 3) {
+        return Err(CodecError::Unsupported(
+            "packed RGB requires one or three components".into(),
+        ));
+    }
     if let Some(expected) = expected.filter(|&n| n != components) {
         return Err(CodecError::Unsupported(format!(
             "expected {expected} SOF3 components, found {}",
@@ -685,6 +1503,7 @@ fn parse_dht<R: Read>(r: &mut R, dec: &mut Decoder) -> Result<(), CodecError> {
             ));
         }
 
+        dec.defined[table_id] = true;
         dec.dc_tables[table_id] = Some(HuffmanTable::from_bits_values(bits, values.to_vec()));
     }
 
@@ -751,6 +1570,7 @@ fn parse_sos<R: Read>(r: &mut R, dec: &mut Decoder) -> Result<(), CodecError> {
         if dec.scan.iter().any(|&(id, _)| id == c) {
             return Err(CodecError::InvalidData("duplicate scan component".into()));
         }
+        dec.inherited[dc_selector] |= !dec.defined[dc_selector];
         dec.scan.push((c, dc_selector));
     }
 
@@ -1106,7 +1926,7 @@ mod tests {
 
     #[test]
     fn roundtrip_matrix_predictor_pt_precision() {
-        use crate::encode::{encode_with_options, EncodeOptions};
+        use crate::encode::encode_with_options;
         let (w, h) = (5usize, 4usize);
         for &precision in &[2u8, 8, 12, 16] {
             let modulus: u64 = 1u64 << precision;
@@ -1119,16 +1939,7 @@ mod tests {
                     if pt >= precision {
                         continue;
                     }
-                    let opts = EncodeOptions {
-                        predictor,
-                        point_transform: pt,
-                        restart_interval_rows: 0,
-                        precision,
-                        separate_scans: false,
-                        scans: Vec::new(),
-                        optimize_huffman: false,
-                        defer_height: false,
-                    };
+                    let opts = restart_opts(predictor, pt, precision, 0);
 
                     let mut buf = Vec::new();
                     encode_with_options(&pixels, w as u32, h as u32, &opts, &mut buf).unwrap();
@@ -1240,16 +2051,12 @@ mod tests {
     }
 
     fn restart_opts(predictor: u8, pt: u8, precision: u8, rows: u16) -> EncodeOptions {
-        EncodeOptions {
-            predictor,
-            point_transform: pt,
-            restart_interval_rows: rows,
-            precision,
-            separate_scans: false,
-            scans: Vec::new(),
-            optimize_huffman: false,
-            defer_height: false,
-        }
+        let mut opts = EncodeOptions::default();
+        opts.predictor = predictor;
+        opts.point_transform = pt;
+        opts.restart_interval_rows = rows;
+        opts.precision = precision;
+        opts
     }
 
     /// Collect the restart-marker indices (RST0..RST7 -> 0..7) appearing in the

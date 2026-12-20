@@ -334,35 +334,25 @@ fn wide_samples_are_converted_before_quantization() {
 #[test]
 fn jpeg_embedded_profile_renders_when_dataset_profile_absent() {
     let mut ds = Dataset::new();
-    ds.set_rgb_frames(
-        &[RgbImage::new(2, 1, [200, 125, 90])],
-        8,
-        JPEG_LOSSLESS_FIRST_ORDER,
-    )
-    .unwrap();
+    let frames = [
+        RgbImage::new(2, 1, [200, 125, 90]),
+        RgbImage::new(2, 1, [4, 96, 122]),
+    ];
+    ds.set_rgb_frames(&frames, 8, JPEG_LOSSLESS_FIRST_ORDER)
+        .unwrap();
     let profile = input_profile();
     ds.set_icc_profile(&profile, None).unwrap();
-    let expected = ds.srgb_frame(0).unwrap();
+    let expected = [ds.srgb_frame(0).unwrap(), ds.srgb_frame(1).unwrap()];
     ds.remove(tag::ICC_PROFILE);
-    let mut frame = ds
-        .pixel_data()
-        .unwrap()
-        .encapsulated_frame(0)
-        .unwrap()
-        .to_vec();
-    let mut marker = vec![0xff, 0xe2];
-    marker.extend(((profile.len() + 16) as u16).to_be_bytes());
-    marker.extend(b"ICC_PROFILE\0\x01\x01");
-    marker.extend(profile);
-    frame.splice(2..2, marker);
-    ds.insert(Element::new(
-        tag::PIXEL_DATA,
-        Vr::OB,
-        Value::PixelData(dicos::PixelData::encapsulated(vec![frame], vec![])),
-    ));
-    assert!(matches!(
-        ds.jpeg_icc_profile(0).unwrap(),
-        Some(std::borrow::Cow::Borrowed(_))
-    ));
-    assert_eq!(ds.srgb_frame(0).unwrap(), expected);
+    let mut opts = dicos::JpegLosslessEncodeOptions::default();
+    opts.precision = 8;
+    opts.add_icc_profile(&profile).unwrap();
+    ds.set_jpeg_lossless_rgb_frames(&frames, &opts).unwrap();
+    for (i, rendered) in expected.iter().enumerate() {
+        assert!(matches!(
+            ds.jpeg_icc_profile(i).unwrap(),
+            Some(std::borrow::Cow::Borrowed(bytes)) if bytes == profile
+        ));
+        assert_eq!(&ds.srgb_frame(i).unwrap(), rendered);
+    }
 }

@@ -282,7 +282,7 @@ impl SliceView {
     ///
     /// Rows are independent (each only reads `vol` and writes its own output
     /// pixels), so this is parallelized across output rows with rayon; the
-    /// per-pixel math lives in [`composite_pixel`](Self::composite_pixel) and
+    /// per-pixel math lives in `composite_pixel` and
     /// is identical to the sequential version, so output is pixel-for-pixel
     /// the same regardless of thread count.
     pub fn render_composite(&self, vol: &Volume) -> egui::ColorImage {

@@ -1948,3 +1948,41 @@ fn jpeg_lossless_native_planes_preserve_sampling_ids_and_scan_order() {
         .is_err());
     assert_eq!(ds, prior);
 }
+
+#[cfg(feature = "jpegli")]
+#[test]
+fn jpeg_lossless_color_markers_match_the_input_color_model() {
+    use dicos::{JpegLosslessAdobeHeader as Adobe, JpegLosslessColorMarker as Marker};
+    let mut opts = dicos::JpegLosslessEncodeOptions::default();
+    opts.precision = 8;
+    let frames = [RgbImage::new(2, 1, [47, 128, 130])];
+    let mut ds = Dataset::new();
+    opts.color_marker = Marker::Adobe(Adobe::default());
+    ds.set_jpeg_lossless_rgb_frames(&frames, &opts).unwrap();
+    assert_eq!(ds.rgb_frame(0).unwrap(), frames[0]);
+    let prior = ds.clone();
+    assert!(ds.set_jpeg_lossless_ybr_frames(&frames, &opts).is_err());
+    assert_eq!(ds, prior);
+    for marker in [
+        Marker::Jfif(Default::default()),
+        Marker::Adobe(Adobe {
+            transform: 1,
+            ..Default::default()
+        }),
+    ] {
+        opts.color_marker = marker;
+        ds.set_jpeg_lossless_ybr_frames(&frames, &opts).unwrap();
+        assert_eq!(
+            ds.get_string(tag::PHOTOMETRIC_INTERPRETATION),
+            Some("YBR_FULL")
+        );
+        let stream = ds.pixel_data().unwrap().encapsulated_frame(0).unwrap();
+        assert_eq!(
+            jpegli::read_header(stream).unwrap().component_ids,
+            [1, 2, 3]
+        );
+        let prior = ds.clone();
+        assert!(ds.set_jpeg_lossless_rgb_frames(&frames, &opts).is_err());
+        assert_eq!(ds, prior);
+    }
+}

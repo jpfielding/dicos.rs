@@ -234,7 +234,7 @@ impl<'a> Decoder<'a> {
 // T.81 Table D.3. Qe, next MPS, next LPS with bit 7 indicating exchange.
 // Entry 113 is the non-adaptive probability used for sign and refinement.
 #[rustfmt::skip]
-const TRANSITIONS:[(u16,u8,u8);114]=[
+pub(in crate::jpeg_extended) const TRANSITIONS:[(u16,u8,u8);114]=[
     (0x5a1d,   1, 129), (0x2586,   2,  14), (0x1114,   3,  16), (0x080b,   4,  18),
     (0x03d8,   5,  20), (0x01da,   6,  23), (0x00e5,   7,  25), (0x006f,   8,  28),
     (0x0036,   9,  30), (0x001a,  10,  33), (0x000d,  11,  35), (0x0006,  12,   9),

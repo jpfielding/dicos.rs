@@ -16,7 +16,7 @@ pub struct Plane {
 }
 
 impl Plane {
-    #[cfg(test)]
+    #[cfg(all(test, feature = "encode"))]
     pub(crate) fn mono(width: usize, height: usize) -> Self {
         Self {
             width,

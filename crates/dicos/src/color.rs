@@ -1,11 +1,11 @@
 //! Decode stored color frames to RGB or independent Y, Cb, Cr samples.
 #[cfg(any(
-    feature = "color-jpeg",
-    feature = "jpegli",
-    feature = "jpegls",
-    feature = "rle",
-    feature = "htj2k",
-    feature = "jpeg2k"
+    feature = "color-jpeg-decode",
+    feature = "jpegli-decode",
+    feature = "jpegls-decode",
+    feature = "rle-decode",
+    feature = "htj2k-decode",
+    feature = "jpeg2k-decode"
 ))]
 use crate::CodecError;
 use crate::{
@@ -121,12 +121,12 @@ fn validate_422<T: Copy + Eq>(frames: &[crate::YbrImage<T>], width: u32) -> Resu
 }
 
 #[cfg(any(
-    feature = "color-jpeg",
-    feature = "jpegli",
-    feature = "jpegls",
-    feature = "rle",
-    feature = "htj2k",
-    feature = "jpeg2k"
+    feature = "color-jpeg-decode",
+    feature = "jpegli-decode",
+    feature = "jpegls-decode",
+    feature = "rle-decode",
+    feature = "htj2k-decode",
+    feature = "jpeg2k-decode"
 ))]
 pub(crate) fn backend<E: std::error::Error + Send + Sync + 'static>(
     codec: &'static str,
@@ -497,7 +497,7 @@ impl Dataset {
     /// Decode a Process 14 or SV1 frame in native component order. Signed
     /// samples remain two's-complement codes. No palette or color conversion
     /// is applied. The frame header must agree with the dataset.
-    #[cfg(feature = "jpegli")]
+    #[cfg(feature = "jpegli-decode")]
     pub fn jpeg_lossless_frame(
         &self,
         index: usize,
@@ -507,7 +507,7 @@ impl Dataset {
 
     /// Decode native Process 14 planes with explicit legacy producer settings.
     /// Header checks, including SV1 predictor validation, still apply.
-    #[cfg(feature = "jpegli")]
+    #[cfg(feature = "jpegli-decode")]
     pub fn jpeg_lossless_frame_with_options(
         &self,
         index: usize,
@@ -519,7 +519,7 @@ impl Dataset {
     /// Recover an abbreviated Process 14 frame with matching external DC
     /// Huffman tables. In-frame definitions override the supplied tables
     /// for this call only. Checked DICOS files require self-contained frames.
-    #[cfg(feature = "jpegli")]
+    #[cfg(feature = "jpegli-decode")]
     pub fn jpeg_lossless_frame_with_tables(
         &self,
         index: usize,
@@ -528,7 +528,7 @@ impl Dataset {
         self.jpeg_lossless_native(index, Some(tables), &Default::default())
     }
 
-    #[cfg(feature = "jpegli")]
+    #[cfg(feature = "jpegli-decode")]
     fn jpeg_lossless_native(
         &self,
         index: usize,
@@ -550,7 +550,7 @@ impl Dataset {
     /// frame. Inspect the validity masks before use. Missing samples are zero.
     /// Recovery can resume at the next expected restart marker. It never
     /// borrows entropy data from the next frame.
-    #[cfg(feature = "jpegli")]
+    #[cfg(feature = "jpegli-decode")]
     pub fn jpeg_lossless_preview(
         &self,
         index: usize,
@@ -570,7 +570,7 @@ impl Dataset {
         Ok(preview)
     }
 
-    #[cfg(feature = "jpegli")]
+    #[cfg(feature = "jpegli-decode")]
     fn jpeg_lossless_input(&self, index: usize) -> Result<(&[u8], u16, u16, u16, u16), DicosError> {
         let syntax = self.transfer_syntax();
         if !matches!(
@@ -984,7 +984,7 @@ impl Dataset {
     /// Samples are unsigned codes, including two's-complement words for
     /// signed images. Mapping table entries remain opaque byte strings.
     /// This does not apply a DICOM palette or convert YBR to RGB.
-    #[cfg(feature = "jpegls")]
+    #[cfg(feature = "jpegls-decode")]
     pub fn jpegls_frame(&self, index: usize) -> Result<crate::JpegLsFrame, DicosError> {
         self.jpegls_frame_with_tables(index, &[])
     }
@@ -996,7 +996,7 @@ impl Dataset {
     ///
     /// This recovery path leaves the dataset unchanged. Checked DICOS writes
     /// still require all selected tables to be embedded in each frame.
-    #[cfg(feature = "jpegls")]
+    #[cfg(feature = "jpegls-decode")]
     pub fn jpegls_frame_with_tables(
         &self,
         index: usize,
@@ -1553,7 +1553,7 @@ impl Dataset {
         Ok(())
     }
 
-    #[cfg(any(feature = "jpeg2k", feature = "htj2k"))]
+    #[cfg(any(feature = "jpeg2k-decode", feature = "htj2k-decode"))]
     pub(crate) fn jpeg2k_image<T>(
         &self,
         data: &[u8],
@@ -1706,7 +1706,7 @@ impl Dataset {
         index: usize,
         _reduce: u8,
     ) -> Result<crate::RgbImage64, DicosError> {
-        #[cfg(any(feature = "jpeg2k", feature = "htj2k"))]
+        #[cfg(any(feature = "jpeg2k-decode", feature = "htj2k-decode"))]
         if self.transfer_syntax().is_jpeg_2000() || self.transfer_syntax().is_htj2k() {
             let image = self.jpeg2k_40_frame(index, 3, _reduce)?;
             let first = &image.components[0];
@@ -1720,7 +1720,7 @@ impl Dataset {
         self.native_wide_frame(index)
     }
 
-    #[cfg(any(feature = "jpeg2k", feature = "htj2k"))]
+    #[cfg(any(feature = "jpeg2k-decode", feature = "htj2k-decode"))]
     pub(crate) fn jpeg2k_40_frame(
         &self,
         index: usize,
@@ -1744,13 +1744,13 @@ impl Dataset {
             }
             _ => false,
         };
-        #[cfg(feature = "jpeg2k")]
+        #[cfg(feature = "jpeg2k-decode")]
         if self.transfer_syntax().is_jpeg_2000_mc() && self.bits_allocated() == Some(40) {
             return self.jpeg2k_collection_frame(index, channels, reduce, jpeg2k::decode_planar64);
         }
         if !valid_layout
-            || !(cfg!(feature = "jpeg2k") && self.transfer_syntax().is_jpeg_2000()
-                || cfg!(feature = "htj2k") && self.transfer_syntax().is_htj2k())
+            || !(cfg!(feature = "jpeg2k-decode") && self.transfer_syntax().is_jpeg_2000()
+                || cfg!(feature = "htj2k-decode") && self.transfer_syntax().is_htj2k())
             || (channels == 1
                 && self.transfer_syntax().is_htj2k()
                 && self.contains(tag::PLANAR_CONFIGURATION))
@@ -1836,7 +1836,7 @@ impl Dataset {
             }
             RgbImage32::from_data(w, h, pixels).ok_or_else(|| invalid("wrong RGB dimensions"))
         };
-        #[cfg(feature = "jpeg2k")]
+        #[cfg(feature = "jpeg2k-decode")]
         if ts.is_jpeg_2000_mc() && matches!(allocated, 24 | 32) {
             let image = self.jpeg2k_collection_frame(index, 3, reduce, jpeg2k::decode_planar32)?;
             let first = &image.components[0];
@@ -1894,7 +1894,7 @@ impl Dataset {
                 .collect()
         } else {
             match ts.uid() {
-                #[cfg(feature = "jpeg-xl")]
+                #[cfg(feature = "jpeg-xl-decode")]
                 _ if ts.is_jpeg_xl() => {
                     let data = pd
                         .encapsulated_frame(index)
@@ -1902,7 +1902,7 @@ impl Dataset {
                     let samples = self.jxl_samples(data, 3, |v| v)?;
                     bytemuck::cast_slice(&samples).to_vec()
                 }
-                #[cfg(feature = "htj2k")]
+                #[cfg(feature = "htj2k-decode")]
                 _ if ts.is_htj2k() => {
                     let image = self.ht_pixels(
                         pd.encapsulated_frame(index)
@@ -1912,7 +1912,7 @@ impl Dataset {
                     )?;
                     return finish(image.width(), image.height(), image.into_data());
                 }
-                #[cfg(feature = "jpeg2k")]
+                #[cfg(feature = "jpeg2k-decode")]
                 transfer::JPEG_2000_LOSSLESS | transfer::JPEG_2000 => {
                     let frame = pd
                         .encapsulated_frame(index)
@@ -1921,7 +1921,7 @@ impl Dataset {
                     let first = &image.components[0];
                     return finish(first.width, first.height, jpeg2k_triplets(&image));
                 }
-                #[cfg(feature = "rle")]
+                #[cfg(feature = "rle-decode")]
                 transfer::RLE_LOSSLESS => jpegrle::decode_rgb32(
                     pd.encapsulated_frame(index)
                         .ok_or_else(|| invalid("missing RLE frame"))?,
@@ -2100,7 +2100,7 @@ fn decode_reduced(
     let pd = ds
         .pixel_data()
         .ok_or_else(|| invalid("missing color pixel data"))?;
-    #[cfg(feature = "jpeg2k")]
+    #[cfg(feature = "jpeg2k-decode")]
     if ts.is_jpeg_2000_mc() {
         let image = ds.jpeg2k_collection_frame(index, 3, reduce, jpeg2k::decode_planar)?;
         let first = &image.components[0];
@@ -2148,23 +2148,23 @@ fn decode_reduced(
         }
     } else {
         #[cfg(any(
-            feature = "jpegli",
-            feature = "jpegls",
-            feature = "rle",
-            feature = "jpeg2k",
-            feature = "color-jpeg",
-            feature = "htj2k",
-            feature = "jpeg-xl",
-            feature = "jpeg-extended"
+            feature = "jpegli-decode",
+            feature = "jpegls-decode",
+            feature = "rle-decode",
+            feature = "jpeg2k-decode",
+            feature = "color-jpeg-decode",
+            feature = "htj2k-decode",
+            feature = "jpeg-xl-decode",
+            feature = "jpeg-extended-decode"
         ))]
         let data = pd
             .encapsulated_frame(index)
             .ok_or_else(|| invalid("missing encapsulated color frame"))?;
         match ts.uid() {
-            #[cfg(feature = "jpeg-xl")]
+            #[cfg(feature = "jpeg-xl-decode")]
             _ if ts.is_jpeg_xl() => {
                 if output == Output::Ybr {
-                    #[cfg(feature = "color-jpeg")]
+                    #[cfg(feature = "color-jpeg-decode")]
                     if ts.uid() == transfer::JPEG_XL_JPEG_RECOMPRESSION {
                         let jpeg = ds.reconstruct_jpeg_frame(index)?;
                         let raw = crate::baseline::decode_samples(&jpeg, w, h, 3, bits)?;
@@ -2177,7 +2177,7 @@ fn decode_reduced(
                         );
                     }
                     return Err(invalid(
-                        "YBR JPEG reconstruction requires JPEG XL recompression and color-jpeg",
+                        "YBR JPEG reconstruction requires JPEG XL recompression and color-jpeg-decode",
                     ));
                 }
                 // The decoder already converted XYB or JPEG YCbCr to RGB.
@@ -2185,7 +2185,7 @@ fn decode_reduced(
                 return RgbImage::from_data(width, height, bytemuck::cast_slice(&samples).to_vec())
                     .ok_or_else(|| invalid("wrong RGB dimensions"));
             }
-            #[cfg(feature = "htj2k")]
+            #[cfg(feature = "htj2k-decode")]
             _ if ts.is_htj2k() => {
                 let image = ds.ht_pixels(data, reduce, |v| v as u16)?;
                 return finish_color(
@@ -2196,11 +2196,11 @@ fn decode_reduced(
                     image.into_data(),
                 );
             }
-            #[cfg(feature = "rle")]
+            #[cfg(feature = "rle-decode")]
             transfer::RLE_LOSSLESS if matches!(photo, "RGB" | "YBR_FULL") => {
                 jpegrle::decode_rgb(data, width, height, bits).map_err(backend("RLE"))?
             }
-            #[cfg(feature = "jpegls")]
+            #[cfg(feature = "jpegls-decode")]
             transfer::JPEG_LS_LOSSLESS | transfer::JPEG_LS_NEAR_LOSSLESS
                 if matches!(photo, "RGB" | "YBR_FULL") =>
             {
@@ -2229,7 +2229,7 @@ fn decode_reduced(
                     interleave(&image.samples, n),
                 );
             }
-            #[cfg(feature = "jpeg2k")]
+            #[cfg(feature = "jpeg2k-decode")]
             transfer::JPEG_2000_LOSSLESS | transfer::JPEG_2000
                 if matches!(photo, "RGB" | "YBR_FULL" | "YBR_RCT" | "YBR_ICT") =>
             {
@@ -2243,7 +2243,7 @@ fn decode_reduced(
                     jpeg2k_triplets(&image),
                 );
             }
-            #[cfg(any(feature = "jpegli", feature = "color-jpeg"))]
+            #[cfg(any(feature = "jpegli-decode", feature = "color-jpeg-decode"))]
             transfer::JPEG_LOSSLESS | transfer::JPEG_LOSSLESS_FIRST_ORDER
                 if matches!(photo, "RGB" | "YBR_FULL" | "YBR_FULL_422") =>
             {
@@ -2259,7 +2259,7 @@ fn decode_reduced(
                 let pixels = decode(data, width, height).map_err(backend("JPEG Lossless"))?;
                 return finish_color(width, height, convert, precision, pixels);
             }
-            #[cfg(feature = "jpeg-extended")]
+            #[cfg(feature = "jpeg-extended-decode")]
             uid if uid != transfer::JPEG_BASELINE
                 && (ts.is_jpeg_dct()
                     || (ts.is_jpeg_lossless() && crate::jpeg_extended::process(uid).is_some()))
@@ -2269,7 +2269,7 @@ fn decode_reduced(
                     .ok_or_else(|| DicosError::UnsupportedTransferSyntax(uid.into()))?;
                 crate::jpeg_extended::decode_color(p, data, width, height, stored)?
             }
-            #[cfg(feature = "color-jpeg")]
+            #[cfg(feature = "color-jpeg-decode")]
             transfer::JPEG_BASELINE if matches!(photo, "RGB" | "YBR_FULL" | "YBR_FULL_422") => {
                 let raw = crate::baseline::decode_samples(data, w, h, 3, bits)?;
                 let pixels = bytemuck::cast_slice(&raw).to_vec();
@@ -2294,7 +2294,7 @@ fn decode_reduced(
 
 // Input has already passed jpeg2k_image's three-plane layout checks.
 // Replicate chroma while interleaving to avoid two full-size scratch planes.
-#[cfg(any(feature = "jpeg2k", feature = "htj2k"))]
+#[cfg(any(feature = "jpeg2k-decode", feature = "htj2k-decode"))]
 fn jpeg2k_triplets<T: Copy + Default>(image: &jpeg2k::PlanarImage<T>) -> Vec<[T; 3]> {
     let planes = &image.components;
     let first = &planes[0];

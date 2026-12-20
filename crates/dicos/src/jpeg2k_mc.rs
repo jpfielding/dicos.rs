@@ -1,5 +1,8 @@
 //! DICOM PS3.5 A.4.4. A stored codestream can contain many logical frames.
-use crate::{color::backend, tag, transfer, Dataset, DicosError, PixelData, Vr};
+#[cfg(feature = "jpeg2k")]
+use crate::{color::backend, transfer, PixelData, Vr};
+use crate::{tag, Dataset, DicosError};
+#[cfg(feature = "jpeg2k")]
 use jpeg2k::Jpeg2kOptions;
 
 const COLLECTION_SAMPLES: usize = 1 << 24;
@@ -8,12 +11,14 @@ fn invalid(reason: &str) -> DicosError {
     DicosError::Validation(reason.into())
 }
 
+#[cfg(feature = "jpeg2k")]
 fn component_value(value: impl TryInto<i64>) -> Result<i64, DicosError> {
     value
         .try_into()
         .map_err(|_| invalid("component sample exceeds JPEG 2000 precision"))
 }
 
+#[cfg(feature = "jpeg2k")]
 fn syntax(options: &Jpeg2kOptions) -> &'static str {
     if options.quantization.is_lossy() {
         transfer::JPEG_2000_MC
@@ -22,6 +27,7 @@ fn syntax(options: &Jpeg2kOptions) -> &'static str {
     }
 }
 
+#[cfg(feature = "jpeg2k")]
 impl Dataset {
     /// Encode 1–38 bit monochrome frames as JPEG 2000 Part 2 collections.
     /// Pass signed samples directly when `options.signed` is true.
@@ -157,7 +163,9 @@ impl Dataset {
         self.put_string(tag::NUMBER_OF_FRAMES, Vr::IS, frames.to_string());
         Ok(())
     }
+}
 
+impl Dataset {
     pub(crate) fn jpeg2k_collection_frame<T>(
         &self,
         index: usize,
@@ -244,6 +252,7 @@ impl Dataset {
         Ok(image)
     }
 
+    #[cfg(feature = "jpeg2k")]
     /// Reconstruct once, before dropping any planes involved in the inverse
     /// component transform. Keep frame-major order and the original channel space.
     pub(crate) fn extract_collection<'a, I: ExactSizeIterator<Item = usize>>(
@@ -293,6 +302,7 @@ impl Dataset {
     }
 }
 
+#[cfg(feature = "jpeg2k")]
 fn encode_selection<'a, T: Copy, I: ExactSizeIterator<Item = usize>>(
     image: jpeg2k::PlanarImage<T>,
     channels: usize,
@@ -330,6 +340,7 @@ fn encode_selection<'a, T: Copy, I: ExactSizeIterator<Item = usize>>(
     Ok(())
 }
 
+#[cfg(feature = "jpeg2k")]
 fn encode_group(
     (width, height): (u32, u32),
     channels: usize,
@@ -384,6 +395,7 @@ fn encode_group(
 
 // A single offset covers all but one 38-bit value. Refine only an axis
 // along which two conflicting samples differ, within the SOT tile limit.
+#[cfg(feature = "jpeg2k")]
 fn endpoint_tiles(
     planes: &[Vec<i64>],
     width: u32,
@@ -429,10 +441,12 @@ fn endpoint_tiles(
     }))
 }
 
+#[cfg(feature = "jpeg2k")]
 fn collection_limit(samples: usize, channels: usize) -> usize {
     (256 / channels).min((COLLECTION_SAMPLES / samples).max(1))
 }
 
+#[cfg(feature = "jpeg2k")]
 fn reversible_options(precision: u8, signed: bool) -> Jpeg2kOptions {
     let mut options = Jpeg2kOptions::default();
     options.precision = precision;

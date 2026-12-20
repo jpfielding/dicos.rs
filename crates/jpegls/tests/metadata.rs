@@ -1,3 +1,4 @@
+#![cfg(feature = "encode")]
 use jpegls::{decode_image_with_metadata, encode_image, write_with_metadata, MetadataSegment::*};
 
 #[test]

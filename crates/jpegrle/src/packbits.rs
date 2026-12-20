@@ -64,13 +64,14 @@ pub fn decode_segment_into(
 /// - Header byte n >= 0: literal run of (n + 1) bytes follows
 /// - Header byte n < 0 (and n != -128): repeat next byte (-n + 1) times
 /// - Header byte -128: no-op (reserved)
-#[cfg(test)]
+#[cfg(all(test, feature = "encode"))]
 fn encode_packbits(data: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
     encode_row(data, &mut out);
     out
 }
 
+#[cfg(feature = "encode")]
 pub fn encode_row(data: &[u8], out: &mut Vec<u8>) {
     let mut i = 0;
 
@@ -200,12 +201,14 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg(feature = "encode")]
     fn empty_data() {
         assert!(encode_packbits(&[]).is_empty());
         assert!(decode_packbits(&[], 0).unwrap().is_empty());
     }
 
     #[test]
+    #[cfg(feature = "encode")]
     fn single_byte() {
         let encoded = encode_packbits(&[42]);
         let decoded = decode_packbits(&encoded, 1).unwrap();
@@ -213,6 +216,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "encode")]
     fn all_identical() {
         let data = vec![0xAB; 50];
         let encoded = encode_packbits(&data);
@@ -223,6 +227,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "encode")]
     fn all_different() {
         let data: Vec<u8> = (0..50).collect();
         let encoded = encode_packbits(&data);
@@ -231,6 +236,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "encode")]
     fn mixed_runs_and_literals() {
         // Pattern: 3 identical, 5 different, 4 identical
         let mut data = Vec::new();
@@ -244,6 +250,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "encode")]
     fn max_run_length() {
         // 128 is the max run length in PackBits
         let data = vec![0xBB; 128];
@@ -255,6 +262,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "encode")]
     fn run_exceeds_max() {
         // 200 identical bytes should split into 128 + 72
         let data = vec![0xCC; 200];
@@ -264,6 +272,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "encode")]
     fn max_literal_length() {
         // 128 different bytes at max literal
         let data: Vec<u8> = (0..128).map(|i| (i * 7 + 13) as u8).collect();
@@ -297,6 +306,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "encode")]
     fn roundtrip_random_patterns() {
         let patterns: Vec<Vec<u8>> = vec![
             vec![0],
@@ -330,6 +340,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "encode")]
     fn expected_len_stops_early() {
         let data = vec![0xAA; 100];
         let encoded = encode_packbits(&data);

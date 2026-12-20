@@ -1,3 +1,4 @@
+#![cfg(feature = "encode")]
 use jpegls::{
     decode_image, decode_region_into, decode_region_into_u8, encode_image, encode_sampled_image,
     EncodeOptions, InterleaveMode::*, Region,
@@ -51,6 +52,9 @@ fn interleaved_scans_match_reconstructed_samples_across_restarts() {
     let samples: Vec<_> = (0..105).map(|i| (i * 359) % 4096).collect();
     for mode in [Line, Sample] {
         for (arithmetic, near) in [(false, 3), (true, 0)] {
+            if arithmetic && !cfg!(feature = "part2") {
+                continue;
+            }
             let mut opts = EncodeOptions::default();
             opts.precision = Some(12);
             opts.interleave_mode = mode;
@@ -172,6 +176,7 @@ fn strict_buffer_decode_rejects_lossy_later_scans_atomically() {
 }
 
 #[test]
+#[cfg(feature = "part2")]
 fn strict_region_checks_transient_error_bounds_after_crop() {
     use jpegls::{DecodeImageOptions, NearChange};
     let region = Region {

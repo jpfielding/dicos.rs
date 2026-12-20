@@ -584,6 +584,7 @@ fn visit_segments(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "encode")]
     use crate::encode::encode;
 
     #[test]
@@ -635,6 +636,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "encode")]
     fn roundtrip_small() {
         let original = vec![100u16, 200, 300, 400, 500, 600];
         let mut buf = Vec::new();
@@ -646,6 +648,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "encode")]
     fn roundtrip_uniform() {
         let original = vec![0x1234u16; 50 * 50];
         let mut buf = Vec::new();
@@ -655,6 +658,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "encode")]
     fn roundtrip_gradient() {
         let pixels: Vec<u16> = (0..256).collect();
         let mut buf = Vec::new();
@@ -664,6 +668,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "encode")]
     fn roundtrip_max_values() {
         let original = vec![u16::MAX; 10 * 10];
         let mut buf = Vec::new();
@@ -673,6 +678,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "encode")]
     fn roundtrip_alternating() {
         let pixels: Vec<u16> = (0..100)
             .map(|i| if i % 2 == 0 { 0x0000 } else { 0xFFFF })
@@ -684,6 +690,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "encode")]
     fn roundtrip_large_image() {
         // 512x512 gradient -- realistic CT slice size
         let pixels: Vec<u16> = (0..512 * 512).map(|i| (i % 65536) as u16).collect();
@@ -694,6 +701,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "encode")]
     fn roundtrip_odd_dimensions() {
         let pixels: Vec<u16> = (0..7 * 13).map(|i| (i * 137) as u16).collect();
         let mut buf = Vec::new();
@@ -703,6 +711,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "encode")]
     fn roundtrip_single_pixel() {
         let original = vec![0xABCDu16];
         let mut buf = Vec::new();

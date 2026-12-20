@@ -1,3 +1,4 @@
+#![cfg(feature = "encode")]
 #![cfg(feature = "htj2k")]
 use jpeg2k::{
     profile::HtProfile::{Broadcast, Imf},

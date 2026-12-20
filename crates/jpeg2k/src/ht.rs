@@ -1,11 +1,13 @@
 //! T.814 HT block coding. The packet layer counts missing MSBs from
 //! the subband's Kmax, not from the width of the i64 coefficient.
-use crate::{
-    ebcot::{BlockInput, CodedBlock},
-    error::CodecError,
-};
-use htj2k::coding::{decode_codeblock64, encode_codeblock64};
+#[cfg(any(feature = "encode", test))]
+use crate::ebcot::CodedBlock;
+use crate::{ebcot::BlockInput, error::CodecError};
+use htj2k::coding::decode_codeblock64;
+#[cfg(any(feature = "encode", test))]
+use htj2k::coding::encode_codeblock64;
 
+#[cfg(any(feature = "encode", test))]
 mod refinement;
 
 // The 64-bit block decoder reads at most 57 MagSgn bits per sample.
@@ -21,6 +23,7 @@ fn invalid() -> CodecError {
     CodecError::InvalidData("invalid HT code-block".into())
 }
 
+#[cfg(any(feature = "encode", test))]
 pub(crate) fn encode(
     coeffs: &[i128],
     w: usize,
@@ -43,6 +46,7 @@ pub(crate) fn encode(
     }
 }
 
+#[cfg(any(feature = "encode", test))]
 fn encode_set(
     coeffs: &[i128],
     w: usize,
@@ -77,11 +81,35 @@ fn encode_set(
     if mb == 0 {
         return Err(invalid());
     }
-    // gather has checked magnitudes against Mb. Bit 63 holds the sign.
-    let words: Vec<_> = coeffs
-        .iter()
-        .map(|&v| ((v < 0) as u64) << 63 | (v.unsigned_abs() as u64) << (63 - mb))
-        .collect();
+    // Keep the same bit-plane alignment relative to the sign bit in both
+    // representations. Only the 32-bit backend has an AVX2 cleanup kernel.
+    #[cfg(all(feature = "htj2k-simd", target_arch = "x86_64"))]
+    let narrow = (mb <= 30).then(|| {
+        coeffs
+            .iter()
+            .map(|&v| ((v < 0) as u32) << 31 | (v.unsigned_abs() as u32) << (31 - mb))
+            .collect::<Vec<_>>()
+    });
+    let wide = std::cell::OnceCell::new();
+    let cleanup = |missing, out: &mut Vec<u8>| {
+        let (width, height) = (w as u32, h as u32);
+        #[cfg(all(feature = "htj2k-simd", target_arch = "x86_64"))]
+        if let Some(words) = &narrow {
+            // The narrow encoder has a smaller MagSgn buffer. On overflow it
+            // appends nothing, so retry at full capacity before changing passes.
+            match htj2k::coding::encode_codeblock32(words, missing, 1, width, height, width, out) {
+                Err(e) if matches!(e.code(), 0x00020005 | 0x00020006) => {}
+                result => return result,
+            }
+        }
+        let words = wide.get_or_init(|| {
+            coeffs
+                .iter()
+                .map(|&v| ((v < 0) as u64) << 63 | (v.unsigned_abs() as u64) << (63 - mb))
+                .collect::<Vec<_>>()
+        });
+        encode_codeblock64(words, missing, 1, width, height, width, out)
+    };
     let mut data = Vec::new();
     // Empty intervening sets advance S_blk without adding body bytes.
 
@@ -117,16 +145,7 @@ fn encode_set(
         }
         let before = data.len();
         if skip == top || skip == 0 || previews.contains(&(skip as u8)) {
-            encode_codeblock64(
-                &words,
-                mb - 1 - skip,
-                1,
-                w as u32,
-                h as u32,
-                w as u32,
-                &mut data,
-            )
-            .map_err(|e| match e.code() {
+            cleanup(mb - 1 - skip, &mut data).map_err(|e| match e.code() {
                 // Fixed MEL, VLC and MagSgn buffer capacities.
                 0x00020001..=0x00020006 => CodecError::HtBlockCapacity(e.to_string()),
                 _ => CodecError::InvalidData(format!("HT block encoding: {e}")),
@@ -148,6 +167,7 @@ fn encode_set(
 
 /// Use the smaller encodable payload, keeping the first HT length
 /// distinguishable from an MQ length in the packet header.
+#[cfg(any(feature = "encode", test))]
 pub(crate) fn choose_mixed(
     ht: Result<Option<CodedBlock>, CodecError>,
     mq: impl FnOnce() -> CodedBlock,
@@ -223,46 +243,60 @@ pub(crate) fn decode<T: Default + Copy>(
     let Some((set, start, first, other, passes)) = selected else {
         return Ok(vec![T::default(); w * h]);
     };
-    let mut words = vec![0u64; w * h];
-    if !decode_codeblock64(
-        &block.bytes[start..start + first + other],
-        &mut words,
-        mb - block.planes + set,
-        passes,
-        u32::try_from(first).map_err(|_| invalid())?,
-        u32::try_from(other).map_err(|_| invalid())?,
-        w as u32,
-        h as u32,
-        w as u32,
-        block.style.vertical_causal,
-    ) {
+    let failed = || {
         if let Some(count) = block.concealed_blocks {
             count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return Ok(vec![T::default(); w * h]);
         }
-        return Err(invalid());
+        Err(invalid())
+    };
+    let sample = |word: u64| {
+        let twice = ((word & (u64::MAX >> 1)) >> (62 - mb)) as i64;
+        // Maxshift acts on the magnitude before sign restoration.
+        // Keep the fractional bit for irreversible synthesis.
+        let twice = if block.roi != 0 && twice >> 1 >= 1i64 << block.roi {
+            twice >> block.roi
+        } else {
+            twice
+        };
+        let value = twice >> 1;
+        if value >= 1i64 << magnitude_bits {
+            return Err(invalid());
+        }
+        Ok(reconstruct(
+            if word >> 63 != 0 { -value } else { value },
+            twice & 1 != 0,
+        ))
+    };
+    let bytes = &block.bytes[start..start + first + other];
+    let missing = mb - block.planes + set;
+    let first = u32::try_from(first).map_err(|_| invalid())?;
+    let other = u32::try_from(other).map_err(|_| invalid())?;
+    let (width, height) = (w as u32, h as u32);
+    let causal = block.style.vertical_causal;
+
+    // At 29 missing MSBs the narrow backend drops refinement passes.
+    // Widen the sign-magnitude word before Maxshift to retain the midpoint.
+    #[cfg(all(feature = "htj2k-simd", target_arch = "x86_64"))]
+    if mb <= 30 && (missing < 29 || (missing == 29 && passes == 1)) {
+        let mut words = vec![0u32; w * h];
+        if !htj2k::coding::decode_codeblock32(
+            bytes, &mut words, missing, passes, first, other, width, height, width, causal,
+        ) {
+            return failed();
+        }
+        return words
+            .into_iter()
+            .map(|word| sample(u64::from(word) << 32))
+            .collect();
     }
-    words
-        .into_iter()
-        .map(|word| {
-            let twice = ((word & (u64::MAX >> 1)) >> (62 - mb)) as i64;
-            // Maxshift acts on the magnitude before sign restoration.
-            // Keep the fractional bit for irreversible synthesis.
-            let twice = if block.roi != 0 && twice >> 1 >= 1i64 << block.roi {
-                twice >> block.roi
-            } else {
-                twice
-            };
-            let value = twice >> 1;
-            if value >= 1i64 << magnitude_bits {
-                return Err(invalid());
-            }
-            Ok(reconstruct(
-                if word >> 63 != 0 { -value } else { value },
-                twice & 1 != 0,
-            ))
-        })
-        .collect()
+    let mut words = vec![0u64; w * h];
+    if !decode_codeblock64(
+        bytes, &mut words, missing, passes, first, other, width, height, width, causal,
+    ) {
+        return failed();
+    }
+    words.into_iter().map(sample).collect()
 }
 
 #[cfg(test)]

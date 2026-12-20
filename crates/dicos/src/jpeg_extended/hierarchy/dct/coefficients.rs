@@ -225,6 +225,7 @@ fn read_planes(
     Ok(planes)
 }
 
+#[cfg(feature = "jpeg-extended")]
 #[test]
 fn crop_retains_only_visible_blocks() {
     use crate::{
@@ -285,6 +286,7 @@ fn crop_retains_only_visible_blocks() {
     }
 }
 
+#[cfg(feature = "jpeg-extended")]
 #[test]
 fn coefficient_budget_counts_original_progressive_scans() {
     use crate::{jpeg_extended::DctOptions, transfer, GrayImage};
@@ -328,6 +330,7 @@ fn coefficient_budget_counts_original_progressive_scans() {
     }
 }
 
+#[cfg(feature = "jpeg-extended")]
 #[test]
 fn skipped_blocks_compact_each_sampling_grid() {
     use crate::{
@@ -367,6 +370,7 @@ fn skipped_blocks_compact_each_sampling_grid() {
     }
 }
 
+#[cfg(feature = "jpeg-extended")]
 #[test]
 fn sequential_visitor_emits_only_visible_blocks_in_natural_order() {
     use crate::{

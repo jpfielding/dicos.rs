@@ -15,6 +15,12 @@ categories = ["compression", "multimedia::images"]
 [lib]
 name = "jpegls"
 
+[features]
+encode = []
+default = ["encode", "legacy-decode", "part2"]
+part2 = []
+legacy-decode = []
+
 [dependencies]
 thiserror.workspace = true
 

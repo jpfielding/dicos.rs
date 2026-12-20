@@ -551,6 +551,24 @@ T87_FIXTURES=/path/to/images cargo test -p pure_jpegls --test interop annex_e --
 Near-lossless and explicit precision are set through `EncodeOptions` via
 `encode_with_options`; `DecodeOptions` selects the decode profile.
 
+## Cargo features
+
+All three features are enabled by default. Set `default-features = false` and
+enable each independently as needed.
+
+- `encode` enables image and mapping table encoders. Decoder-only builds
+  retain metadata rewriting, SPIFF wrapping and table joining and splitting.
+
+- `legacy-decode` enables decoding with `Profile::LegacyGo`. Without it,
+  selecting the legacy profile for a valid grayscale stream returns
+  `CodecError::Unsupported`. Legacy encoding requires only `encode`.
+- `part2` enables T.870 decoding and, with `encode`, encoding. Without it, the arithmetic
+  coder is omitted, SOF57 frames are rejected and encoding requests with
+  `EncodeOptions::uses_extensions()` return `CodecError::Unsupported`
+  before writing the frame. Shared option types remain available.
+
+T.87 decoding requires no features. T.87 encoding requires only `encode`.
+
 ## Features
 
 - **Lossless and near-lossless** compression using the LOCO-I algorithm

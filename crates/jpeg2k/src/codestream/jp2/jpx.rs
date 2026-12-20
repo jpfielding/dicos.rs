@@ -7,15 +7,33 @@ mod binary;
 mod composition;
 mod exponent;
 pub use composition::{JpxAnimation, JpxFrame, JpxFrameInfo, JpxInstructionInfo};
+#[cfg(any(feature = "encode", test))]
 mod fragments;
+#[cfg(any(feature = "encode", test))]
 pub use fragments::{externalize_jpx, externalize_jpx_selected, JpxFragment, JpxFragmentStorage};
 mod groups;
 mod registration;
 pub use registration::{JpxLayerInfo, JpxSourceInfo};
+#[cfg(any(feature = "encode", test))]
 mod writer;
-pub use writer::{
-    encode_jpx, encode_jpx_legacy_timing, JpxLab, JpxLayer, JpxOrientation, JpxSource,
-};
+#[cfg(any(feature = "encode", test))]
+pub use writer::{encode_jpx, encode_jpx_legacy_timing, JpxLab, JpxLayer, JpxSource};
+
+/// Orientation after cropping and before scaling (T.801 Table M.40bis).
+/// Rotations are clockwise. Reflections flip left to right after rotation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u32)]
+pub enum JpxOrientation {
+    #[default]
+    Identity = 1,
+    Rotate90 = 2,
+    Rotate180 = 3,
+    Rotate270 = 4,
+    FlipHorizontal = 17,
+    Transpose = 18,
+    FlipVertical = 19,
+    Transverse = 20,
+}
 
 type RangeReader<'r> = dyn FnMut(&str, u64, &mut [u8]) -> std::io::Result<()> + 'r;
 type Fields<'a> = BTreeMap<[u8; 4], Cow<'a, [u8]>>;

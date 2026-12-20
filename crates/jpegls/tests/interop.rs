@@ -1,3 +1,4 @@
+#![cfg(feature = "encode")]
 //! Interop tests against a third-party JPEG-LS codec (charls / pillow-jpls).
 //!
 //! There is no charls CLI in the maintainer's local environment, so this

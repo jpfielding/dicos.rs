@@ -7,10 +7,17 @@ pub(crate) use coefficients::{
     visit_sequential_blocks,
 };
 mod huffman;
-use super::super::{backend, dct_options, encode_frame, read_samples, Color, Process, PROCESSES};
-use super::{invalid, next, put, Grid, Level, Result, Segment, Size};
-use oxiarc_jpeg::{tables::ZIGZAG_TO_NATURAL, RestartInterval};
+#[cfg(feature = "jpeg-extended")]
+use super::super::{backend, dct_options, encode_frame, read_samples, Color};
+use super::super::{Process, PROCESSES};
+#[cfg(feature = "jpeg-extended")]
+use super::put;
+use super::{invalid, next, Grid, Level, Result, Segment, Size};
+use oxiarc_jpeg::tables::ZIGZAG_TO_NATURAL;
+#[cfg(feature = "jpeg-extended")]
+use oxiarc_jpeg::RestartInterval;
 
+#[cfg(feature = "jpeg-extended")]
 fn ordinary(p: &Process) -> Result<&'static Process> {
     PROCESSES
         .iter()
@@ -70,6 +77,7 @@ pub(super) fn identify(data: &[u8]) -> Option<&'static Process> {
         .find(|p| p.sof == sof && p.spectral() == (progressive && !refined))
 }
 
+#[cfg(feature = "jpeg-extended")]
 pub(in crate::jpeg_extended) fn encode(
     p: &Process,
     pixels: &[u16],
@@ -94,6 +102,7 @@ pub(in crate::jpeg_extended) fn encode(
     )
 }
 
+#[cfg(feature = "jpeg-extended")]
 pub(super) fn encode_levels(
     p: &Process,
     pixels: &[u16],
@@ -254,6 +263,7 @@ pub(super) fn encode_levels(
 
 // The component combiner supplies the final SOF and precision. As for
 // predictive hierarchies, predictor 1 on these sums codes the residuals.
+#[cfg(feature = "jpeg-extended")]
 fn append_correction(
     out: &mut Vec<u8>,
     p: &Process,
@@ -307,6 +317,7 @@ fn append_correction(
 
 // Separate scans let each component use the same predictor and restart
 // rules as a grayscale hierarchy, even when an MCU spans several Y blocks.
+#[cfg(feature = "jpeg-extended")]
 fn encode_ybr(
     p: &Process,
     pixels: &[u16],

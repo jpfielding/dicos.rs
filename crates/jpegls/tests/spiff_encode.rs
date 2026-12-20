@@ -1,3 +1,4 @@
+#![cfg(feature = "encode")]
 use jpegls::{
     decode_image, encode_image, read_header, read_spiff, write_spiff, EncodeOptions,
     MetadataSegment::Comment, PlanarEncoder, SpiffEntry, SpiffHeader,

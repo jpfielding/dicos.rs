@@ -1,3 +1,4 @@
+#![cfg(feature = "encode")]
 use jpegls::{
     decode_into_u8, encode_from_u8, encode_image, encode_sampled_image, EncodeOptions,
     InterleaveMode::*,

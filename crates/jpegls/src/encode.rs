@@ -502,6 +502,12 @@ fn prepare<'a>(
     sampling: &[(u8, u8)],
     opts: &'a EncodeOptions,
 ) -> Result<Prepared<'a>, CodecError> {
+    #[cfg(not(feature = "part2"))]
+    if opts.uses_extensions() {
+        return Err(CodecError::Unsupported(
+            "JPEG-LS extensions require the part2 feature".into(),
+        ));
+    }
     let components = sampling.len();
     if !(1..=255).contains(&components) {
         return Err(CodecError::InvalidParameter {
@@ -1243,6 +1249,7 @@ fn encode_scan(
     point_transform: u8,
     restart_rows: u32,
 ) -> Result<(), CodecError> {
+    #[cfg(feature = "part2")]
     if ctx.arithmetic {
         out.write_all(&crate::arithmetic_scan::encode(
             samples,

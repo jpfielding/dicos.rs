@@ -1,9 +1,12 @@
 //! T.81 Annex J hierarchies, reconstructed in each component’s native grid.
 pub(super) mod dct;
-use super::{
-    backend, jpeg_dimensions, process, read_samples, Color, Process, LOSSLESS, LOSSLESS_ARITHMETIC,
-};
-use crate::{jpeg_markers::Metadata, transfer, CodecError};
+#[cfg(feature = "jpeg-extended")]
+use super::{backend, Color};
+use super::{jpeg_dimensions, process, read_samples, Process, LOSSLESS, LOSSLESS_ARITHMETIC};
+#[cfg(feature = "jpeg-extended")]
+use crate::jpeg_markers::Metadata;
+use crate::{transfer, CodecError};
+#[cfg(feature = "jpeg-extended")]
 use oxiarc_jpeg::{ColorSpace, EncodeOptions, EncodeProcess, InputColor, Subsampling};
 
 fn invalid() -> CodecError {
@@ -52,6 +55,7 @@ pub(super) fn ybr_precision(data: &[u8]) -> Result<Option<u16>> {
     }
 }
 
+#[cfg(feature = "jpeg-extended")]
 pub(super) fn sampling(color: Color) -> Result<(usize, usize)> {
     Ok(match color {
         Color::Ycbcr444 => (1, 1),
@@ -71,6 +75,7 @@ pub(super) fn sampling(color: Color) -> Result<(usize, usize)> {
 /// and lossless hierarchies accept 1–255 planes, progressive hierarchies 1–4.
 /// DCT processes require 8 or 12 bits and quality 1–100. Lossless processes
 /// accept 2–16 bits and ignore quality.
+#[cfg(feature = "jpeg-extended")]
 pub fn encode_hierarchical_planes(
     planes: &[crate::GrayImage<u16>],
     bits: u8,
@@ -84,6 +89,7 @@ pub fn encode_hierarchical_planes(
 /// Each coarser level halves both dimensions, rounding up. Once both reach
 /// one, additional levels refine the same grid. The decoder's scan and memory
 /// limits also apply. See [`encode_hierarchical_planes`] for sample constraints.
+#[cfg(feature = "jpeg-extended")]
 pub fn encode_hierarchical_planes_with_levels(
     planes: &[crate::GrayImage<u16>],
     bits: u8,
@@ -116,6 +122,7 @@ pub fn encode_hierarchical_planes_with_levels(
 ///
 /// JPEG XT 1.70 requires all components in every frame. Use
 /// [`encode_hierarchical_planes_with_levels`] when targeting that decoder.
+#[cfg(feature = "jpeg-extended")]
 pub fn encode_hierarchical_planes_with_schedule(
     planes: &[crate::GrayImage<u16>],
     bits: u8,
@@ -129,6 +136,7 @@ pub fn encode_hierarchical_planes_with_schedule(
 /// Encode native Y, Cb and Cr planes without resampling or color conversion.
 /// Both chroma dimensions round up at odd edges. Use a YCbCr sampling mode.
 /// Supported processes, precisions and quality follow [`encode_hierarchical_planes`].
+#[cfg(feature = "jpeg-extended")]
 pub fn encode_hierarchical_ybr(
     planes: [&crate::GrayImage<u16>; 3],
     bits: u8,
@@ -141,6 +149,7 @@ pub fn encode_hierarchical_ybr(
 
 /// Encode sampled native Y, Cb and Cr with the level count and limits of
 /// [`encode_hierarchical_planes_with_levels`]. See [`encode_hierarchical_ybr`].
+#[cfg(feature = "jpeg-extended")]
 pub fn encode_hierarchical_ybr_with_levels(
     planes: [&crate::GrayImage<u16>; 3],
     bits: u8,
@@ -166,6 +175,7 @@ pub fn encode_hierarchical_ybr_with_levels(
 /// Indices 0, 1 and 2 designate Y, Cb and Cr. See
 /// [`encode_hierarchical_planes_with_schedule`] for grouping rules and
 /// the JPEG XT compatibility restriction.
+#[cfg(feature = "jpeg-extended")]
 pub fn encode_hierarchical_ybr_with_schedule(
     planes: [&crate::GrayImage<u16>; 3],
     bits: u8,
@@ -188,6 +198,7 @@ pub fn encode_hierarchical_ybr_with_schedule(
 /// Encode native Y, Cb and Cr planes without resampling or color conversion.
 /// Use a YCbCr sampling mode and a hierarchical lossless transfer syntax
 /// (.65 or .66). Both chroma dimensions round up at odd edges.
+#[cfg(feature = "jpeg-extended")]
 pub fn encode_hierarchical_lossless_ybr(
     planes: [&crate::GrayImage<u16>; 3],
     bits: u8,
@@ -203,6 +214,7 @@ pub fn encode_hierarchical_lossless_ybr(
 /// (horizontal), 0x01 (vertical), or 0x11 (both). The final grid is the input
 /// size. For DCT processes, `correction` makes the last step predictive, using
 /// the reconstruction of this decoder as the reference.
+#[cfg(feature = "jpeg-extended")]
 pub fn encode_hierarchical_planes_with_expansions(
     planes: &[crate::GrayImage<u16>],
     bits: u8,
@@ -223,6 +235,7 @@ pub fn encode_hierarchical_planes_with_expansions(
 }
 
 /// Like [`encode_hierarchical_planes_with_expansions`], with metadata emitted once before DHP.
+#[cfg(feature = "jpeg-extended")]
 pub fn encode_hierarchical_planes_with_metadata(
     planes: &[crate::GrayImage<u16>],
     bits: u8,
@@ -253,6 +266,7 @@ pub fn encode_hierarchical_planes_with_metadata(
 
 /// Encode native sampled Y, Cb and Cr with the steps described in
 /// [`encode_hierarchical_planes_with_expansions`].
+#[cfg(feature = "jpeg-extended")]
 pub fn encode_hierarchical_ybr_with_expansions(
     planes: [&crate::GrayImage<u16>; 3],
     bits: u8,
@@ -276,6 +290,7 @@ pub fn encode_hierarchical_ybr_with_expansions(
 
 /// Like [`encode_hierarchical_ybr_with_expansions`], with metadata emitted once before DHP.
 #[allow(clippy::too_many_arguments)]
+#[cfg(feature = "jpeg-extended")]
 pub fn encode_hierarchical_ybr_with_metadata(
     planes: [&crate::GrayImage<u16>; 3],
     bits: u8,
@@ -301,12 +316,14 @@ pub fn encode_hierarchical_ybr_with_metadata(
 }
 
 #[derive(Clone, Copy)]
+#[cfg(feature = "jpeg-extended")]
 struct Steps<'a> {
     expansions: &'a [u8],
     correction: bool,
     metadata: &'a Metadata,
 }
 
+#[cfg(feature = "jpeg-extended")]
 fn encode_expansions<'a>(
     planes: impl ExactSizeIterator<Item = &'a crate::GrayImage<u16>>,
     bits: u8,
@@ -334,6 +351,7 @@ fn encode_expansions<'a>(
     )
 }
 
+#[cfg(feature = "jpeg-extended")]
 fn encode_planes<'a>(
     planes: impl ExactSizeIterator<Item = &'a crate::GrayImage<u16>>,
     bits: u8,
@@ -466,6 +484,7 @@ fn encode_planes<'a>(
     )
 }
 
+#[cfg(feature = "jpeg-extended")]
 struct ScheduledFrame<'a> {
     components: &'a [usize],
     differential: bool,
@@ -474,11 +493,13 @@ struct ScheduledFrame<'a> {
     grid: Size,
 }
 
+#[cfg(feature = "jpeg-extended")]
 struct Schedule<'a> {
     depths: Vec<u8>,
     frames: Vec<ScheduledFrame<'a>>,
 }
 
+#[cfg(feature = "jpeg-extended")]
 impl<'a> Schedule<'a> {
     fn new(groups: &[&'a [usize]], n: usize, size: Size, (sx, sy): (usize, usize)) -> Result<Self> {
         if groups.len() > 255 * n {
@@ -540,6 +561,7 @@ impl<'a> Schedule<'a> {
 
 // Reuse each grayscale hierarchy's scans at their original dimensions.
 // All components share the same quantizers and restart interval.
+#[cfg(feature = "jpeg-extended")]
 fn combine(
     p: &Process,
     size: Size,
@@ -747,6 +769,7 @@ impl Size {
         }
         Ok(Self { w, h })
     }
+    #[cfg(feature = "jpeg-extended")]
     fn expansion(self) -> u8 {
         (u8::from(self.w > 1) << 4) | u8::from(self.h > 1)
     }
@@ -836,11 +859,13 @@ struct Level {
 }
 
 impl Level {
+    #[cfg(feature = "jpeg-extended")]
     fn samples(&self) -> (Size, &[u16]) {
         (self.size, &self.pixels)
     }
 
     // Keep only reduced levels. The caller owns the full-resolution samples.
+    #[cfg(feature = "jpeg-extended")]
     fn pyramid(size: Size, pixels: &[u16], n: usize, expansions: &[u8], dct: bool) -> Vec<Self> {
         let mut levels: Vec<Self> = Vec::with_capacity(expansions.len());
         for &exp in expansions.iter().rev() {
@@ -918,6 +943,7 @@ fn predecessor(pixels: &[u16], i: usize, stride: usize, n: usize, restart: usize
     }
 }
 
+#[cfg(feature = "jpeg-extended")]
 impl Process {
     pub(crate) fn encode_hierarchy(
         &self,
@@ -1406,4 +1432,5 @@ impl PredictiveTables {
 }
 
 #[cfg(test)]
+#[cfg(feature = "jpeg-extended")]
 mod tests;

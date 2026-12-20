@@ -1,3 +1,4 @@
+#![cfg(feature = "encode")]
 //! Parse the marker lengths independently of the decoder, which skips PLT.
 use jpeg2k::{
     decode_with_options, encode, DecodeOptions, Jpeg2kOptions, PacketHeaders, ProgressionOrder,

@@ -1,3 +1,4 @@
+#![cfg(feature = "encode")]
 use jpegli::{decode, decode_rgb, encode_rgb, encode_with_options, EncodeOptions};
 
 fn marker(data: &[u8], code: u8) -> usize {

@@ -9,7 +9,11 @@ pub(crate) fn skip_fill(mut data: &[u8]) -> &[u8] {
     data
 }
 
-#[cfg(any(feature = "jpeg-extended", feature = "color-jpeg", feature = "jpegli"))]
+#[cfg(any(
+    feature = "jpeg-extended-decode",
+    feature = "color-jpeg-decode",
+    feature = "jpegli-decode"
+))]
 // T.81 B.2.5 and B.3. Resolve each frame independently before allocating
 // its planes. Keep the input borrowed unless a height needs resolving.
 // Replacing DNL with a comment preserves all offsets and entropy bytes.

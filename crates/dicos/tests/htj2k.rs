@@ -8,8 +8,10 @@ use dicos::{
 
 #[test]
 fn ht_registry_decodes_packet_profiles_without_part1_registration() {
-    #[cfg(not(feature = "jpeg2k"))]
-    assert!(codec_for_transfer_syntax(dicos::transfer::JPEG_2000_LOSSLESS).is_none());
+    assert_eq!(
+        codec_for_transfer_syntax(dicos::transfer::JPEG_2000_LOSSLESS).is_some(),
+        cfg!(feature = "jpeg2k-decode")
+    );
 
     let codec = codec_for_transfer_syntax(HTJ2K_LOSSLESS).unwrap();
     let samples: Vec<u16> = (0..999).map(|i| ((i * 47) % 4096) as u16).collect();
@@ -786,7 +788,7 @@ fn jph_file_is_not_a_dicom_frame() {
 
 #[cfg(not(feature = "jpeg2k"))]
 #[test]
-fn wide_ht_only_rejects_part1() {
+fn wide_ht_writer_respects_independent_part1_reader() {
     use dicos::{transfer::JPEG_2000_LOSSLESS, Element, PixelData, Value};
     let mut opts = dicos::Jpeg2kOptions::default();
     opts.precision = 36;
@@ -812,6 +814,9 @@ fn wide_ht_only_rejects_part1() {
         Vr::OB,
         Value::PixelData(PixelData::encapsulated(vec![part1], vec![])),
     ));
+    #[cfg(feature = "jpeg2k-decode")]
+    assert_eq!(ds.gray64_frame(0).unwrap(), frames[0]);
+    #[cfg(not(feature = "jpeg2k-decode"))]
     assert!(ds.gray64_frame(0).is_err());
 }
 

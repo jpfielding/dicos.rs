@@ -1,5 +1,5 @@
 //! Reframe JPEG XL without decoding the codestream.
-use super::{invalid, modular, CodecError, LIMIT};
+use super::{invalid, CodecError, LIMIT};
 use crate::jxl_header::{box_lengths, container};
 
 /// Split a raw or boxed codestream into numbered `jxlp` boxes. The nonzero
@@ -63,7 +63,7 @@ fn reframe(data: &[u8], size: Option<usize>) -> Result<Vec<u8>, CodecError> {
     }
     let mut out = Vec::new();
     if raw {
-        modular::level10(&mut out, data.len())?;
+        level10(&mut out, data.len())?;
         out.truncate(out.len() - 8);
     }
 
@@ -126,4 +126,19 @@ fn reframe(data: &[u8], size: Option<usize>) -> Result<Vec<u8>, CodecError> {
     }
     debug_assert_eq!(out.len(), total);
     Ok(out)
+}
+// A Level 10 container signals wide Modular buffers and permits high frame rates.
+pub(super) fn level10(out: &mut Vec<u8>, len: usize) -> Result<(), CodecError> {
+    let len = u32::try_from(len)
+        .ok()
+        .and_then(|n| n.checked_add(8))
+        .ok_or_else(|| {
+            CodecError::Unsupported("JPEG XL codestream exceeds 32-bit box length".into())
+        })?;
+    out.extend_from_slice(
+        b"\0\0\0\x0cJXL \r\n\x87\n\0\0\0\x14ftypjxl \0\0\0\0jxl \0\0\0\x09jxll\x0a",
+    );
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(b"jxlc");
+    Ok(())
 }

@@ -1,3 +1,4 @@
+#![cfg(feature = "encode")]
 //! T.87 conformant encode/decode round-trip matrix and run-mode specifics.
 //!
 //! Exercises the default [`jpegls::Profile::T87`] path across dimensions,

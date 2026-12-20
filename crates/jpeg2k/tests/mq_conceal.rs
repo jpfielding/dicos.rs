@@ -1,3 +1,4 @@
+#![cfg(feature = "encode")]
 use jpeg2k::{
     decode_with_options, encode, packet_index, tile_part_index, DecodeOptions, Jpeg2kOptions,
     Quantization,

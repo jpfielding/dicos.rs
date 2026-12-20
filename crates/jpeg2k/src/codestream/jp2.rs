@@ -24,28 +24,34 @@ pub use tile_order::tpix_tile_order;
 /// Build a standalone JPIP tile-part index box for a raw stream or JP2/JPH.
 /// Fragment offsets are relative to SOC, independent of the container prefix.
 /// This does not create a file index or modify the supplied image.
+#[cfg(any(feature = "encode", test))]
 pub fn encode_tpix(data: &[u8], opts: DecodeOptions) -> Result<Vec<u8>, CodecError> {
     let parts = super::tile_part_index(data, opts)?;
     let soc = split(data)?.stream.as_ptr() as usize - data.as_ptr() as usize;
     tpix::encode(&parts, soc)
 }
 
+#[cfg(any(feature = "encode", test))]
+use super::Jpeg2kOptions;
 use super::{
-    decode_standard, validated_header, ByteReader, CodecError, DecodeOptions, Jpeg2kOptions,
-    PlanarImage, Sample,
+    decode_standard, validated_header, ByteReader, CodecError, DecodeOptions, PlanarImage, Sample,
 };
 use crate::geometry::Rect;
+#[cfg(any(feature = "encode", test))]
 pub use jpx::{
-    encode_jpx, encode_jpx_legacy_timing, externalize_jpx, externalize_jpx_selected, JpxAnimation,
-    JpxFile, JpxFragment, JpxFragmentStorage, JpxFrame, JpxFrameInfo, JpxInstructionInfo, JpxLab,
-    JpxLayer, JpxLayerInfo, JpxOrientation, JpxSource, JpxSourceInfo,
+    encode_jpx, encode_jpx_legacy_timing, externalize_jpx, externalize_jpx_selected, JpxFragment,
+    JpxFragmentStorage, JpxLab, JpxLayer, JpxSource,
 };
-pub use layout::{
-    encode_jp2_with_layout, encode_jp2_with_layout32, encode_jp2_with_layout64, Jp2Association,
-    Jp2Channel, Jp2Layout, Jp2PaletteColumn,
+pub use jpx::{
+    JpxAnimation, JpxFile, JpxFrame, JpxFrameInfo, JpxInstructionInfo, JpxLayerInfo,
+    JpxOrientation, JpxSourceInfo,
 };
+#[cfg(any(feature = "encode", test))]
+pub use layout::{encode_jp2_with_layout, encode_jp2_with_layout32, encode_jp2_with_layout64};
+pub use layout::{Jp2Association, Jp2Channel, Jp2Layout, Jp2PaletteColumn};
 pub use metadata::{jp2_icc_profile, visit_jp2_metadata, Jp2Metadata};
 pub use resolution::{GridDensity, Jp2Resolution};
+#[cfg(any(feature = "encode", test))]
 use std::io::Write;
 
 pub(super) const SIGNATURE: &[u8] = b"\0\0\0\x0cjP  \r\n\x87\n";
@@ -797,6 +803,7 @@ fn scale(value: i64, from: i64, to: i64, opacity: Option<(i64, i64)>) -> i64 {
     ((numerator + denominator / 2) / denominator).min(i128::from(to)) as i64
 }
 
+#[cfg(any(feature = "encode", test))]
 pub(super) fn encode_rgba<S: Sample>(
     pixels: impl ExactSizeIterator<Item = [S; 4]>,
     width: u32,
@@ -873,6 +880,7 @@ impl Jp2ColorSpace<'_> {
 /// or three color planes in the order specified by [`Jp2ColorSpace`].
 /// An optional final plane is straight whole-image opacity.
 /// Precision, sampling and origin come from the image as in [`crate::encode_planar`].
+#[cfg(any(feature = "encode", test))]
 pub fn encode_jp2_planar(
     image: &PlanarImage,
     color: Jp2ColorSpace<'_>,
@@ -883,6 +891,7 @@ pub fn encode_jp2_planar(
 }
 
 /// Like [`encode_jp2_planar`], accepting 32-bit words.
+#[cfg(any(feature = "encode", test))]
 pub fn encode_jp2_planar32(
     image: &PlanarImage<u32>,
     color: Jp2ColorSpace<'_>,
@@ -893,6 +902,7 @@ pub fn encode_jp2_planar32(
 }
 
 /// Like [`encode_jp2_planar`], accepting 64-bit words with up to 38 significant bits.
+#[cfg(any(feature = "encode", test))]
 pub fn encode_jp2_planar64(
     image: &PlanarImage<u64>,
     color: Jp2ColorSpace<'_>,
@@ -902,6 +912,7 @@ pub fn encode_jp2_planar64(
     encode_image(image, Jp2Layout::new(color), options, w)
 }
 
+#[cfg(any(feature = "encode", test))]
 fn encode_image<S: Sample>(
     image: &PlanarImage<S>,
     layout: Jp2Layout<'_>,
@@ -932,6 +943,7 @@ fn encode_image<S: Sample>(
     )
 }
 
+#[cfg(any(feature = "encode", test))]
 fn write_file(
     width: u32,
     height: u32,

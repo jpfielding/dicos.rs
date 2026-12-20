@@ -1,3 +1,4 @@
+#![cfg(feature = "encode")]
 use jpeg2k::{decode_planar, profile::Profile, ComponentPlane, PlanarImage};
 use std::{fs, process::Command};
 

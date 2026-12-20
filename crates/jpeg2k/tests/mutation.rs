@@ -1,3 +1,4 @@
+#![cfg(feature = "encode")]
 //! Mutation / robustness tests.
 //!
 //! Property under test: no matter how the encoded stream is corrupted, the

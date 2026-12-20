@@ -1,3 +1,4 @@
+#![cfg(feature = "encode")]
 use jpeg2k::{decode_planar, decode_rgb};
 #[test]
 #[ignore = "requires ISO/IEC 15444-4 electronic insert"]

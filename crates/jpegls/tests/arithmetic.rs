@@ -1,3 +1,5 @@
+#![cfg(feature = "encode")]
+#![cfg(feature = "part2")]
 mod annex_i;
 use jpegls::{decode_image, encode_image, EncodeOptions};
 

@@ -2,6 +2,10 @@
 
 Pure Rust implementation of JPEG Lossless (ITU-T T.81 Annex H) encoder and decoder.
 
+The default `encode` feature enables pixel encoding and metadata writers.
+Set `default-features = false` for decoding, marker inspection and
+abbreviated stream splitting and reassembly.
+
 ## Conformance scope
 
 This crate emits **conformant ITU-T T.81 Process 14 SV1** (non-hierarchical,

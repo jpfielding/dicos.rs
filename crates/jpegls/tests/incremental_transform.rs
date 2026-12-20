@@ -1,3 +1,4 @@
+#![cfg(feature = "encode")]
 use jpegls::{
     decode_image, encode_image, ColorTransform, EncodeOptions, InterleaveMode, LiftingStep,
     LiftingTransform, PlanarEncoder, ScanSpec,
@@ -26,6 +27,9 @@ fn transformed_scans_preserve_frame_order() {
     use ColorTransform::{Hp1, Hp2, Hp3};
     use InterleaveMode::{Line, Planar, Sample};
     for transform in [Hp1, Hp2, Hp3, ColorTransform::None] {
+        if transform == ColorTransform::None && !cfg!(feature = "part2") {
+            continue;
+        }
         for layout in [
             vec![(vec![2], Planar), (vec![0], Planar), (vec![1], Planar)],
             vec![(vec![1, 2], Line), (vec![0], Planar)],
@@ -82,6 +86,7 @@ fn transformed_scans_preserve_frame_order() {
 }
 
 #[test]
+#[cfg(feature = "part2")]
 fn incomplete_color_transform_cannot_finish() {
     let mut opts = EncodeOptions::default();
     opts.precision = Some(8);

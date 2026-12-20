@@ -1,3 +1,4 @@
+#![cfg(feature = "encode")]
 use jpeg2k::{
     decode_partial_window64, decode_window64, encode_planar64, tile_part_index, ComponentPlane,
     DecodeOptions, Jpeg2kOptions, PacketHeaders, PlanarImage,

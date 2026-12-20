@@ -1,5 +1,5 @@
 //! Contiguous codestreams, in display order (T.801 Annex M).
-use super::{invalid, CodecError, SIGNATURE};
+use super::{invalid, CodecError, JpxOrientation, SIGNATURE};
 use crate::codestream::parse_codestream;
 use std::{collections::BTreeSet, io::Write, time::Duration};
 
@@ -10,22 +10,6 @@ pub struct JpxSource<'a> {
     pub codestream: &'a [u8],
     pub step: (u8, u8),
     pub offset: (u8, u8),
-}
-
-/// Orientation after cropping and before scaling (T.801 Table M.40bis).
-/// Rotations are clockwise. Reflections flip left to right after rotation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-#[repr(u32)]
-pub enum JpxOrientation {
-    #[default]
-    Identity = 1,
-    Rotate90 = 2,
-    Rotate180 = 3,
-    Rotate270 = 4,
-    FlipHorizontal = 17,
-    Transpose = 18,
-    FlipVertical = 19,
-    Transverse = 20,
 }
 
 /// CIELab encoding parameters in L*, a*, b* order (T.801 M.11.7.4.1).

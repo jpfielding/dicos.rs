@@ -1,3 +1,4 @@
+#![cfg(feature = "encode")]
 //! Main-header packet lengths in codestream tile-part order.
 use jpeg2k::{
     decode_planar64_with_report, encode, packet_index, tile_part_index, DecodeOptions,

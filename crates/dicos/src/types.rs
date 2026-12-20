@@ -527,7 +527,7 @@ impl Dataset {
     }
 
     // A change of encoding invalidates fragment offsets and lengths.
-    #[cfg(any(feature = "jpeg-xl", feature = "rle"))]
+    #[cfg(any(feature = "jpeg-xl-decode", feature = "rle-decode"))]
     pub(crate) fn replace_pixel_storage(&mut self, uid: &str, vr: Vr, pd: PixelData) {
         self.remove(tag::EXTENDED_OFFSET_TABLE);
         self.remove(tag::EXTENDED_OFFSET_TABLE_LENGTHS);

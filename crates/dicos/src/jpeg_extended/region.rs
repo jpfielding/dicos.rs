@@ -236,6 +236,7 @@ impl DctRegion {
     }
 }
 
+#[cfg(feature = "jpeg-extended")]
 #[test]
 fn interior_crop_reconstructs_only_neighboring_blocks() {
     let image = Image::from_data(128, 128, vec![123u16; 128 * 128]).unwrap();
@@ -266,6 +267,7 @@ fn interior_crop_reconstructs_only_neighboring_blocks() {
     assert_eq!((local.x, local.y), (5, 6));
 }
 
+#[cfg(feature = "jpeg-extended")]
 #[test]
 fn crop_keeps_adobe_transform_and_extended_precision() {
     let image = Image::from_data(

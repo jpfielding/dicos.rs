@@ -1,3 +1,4 @@
+#![cfg(feature = "encode")]
 use jpeg2k::{
     decode_tile_components64, encode_component_planes, ComponentTransform, DecodeOptions,
     Jpeg2kOptions, TileDecoder64,

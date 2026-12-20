@@ -128,7 +128,7 @@ fn stroke_clips_and_correlates_blue() {
     assert!(planes[0].data().iter().all(|v| *v == 0.));
 }
 
-#[cfg(feature = "jpeg-xl-reference")]
+#[cfg(all(feature = "jpeg-xl-reference-decode", feature = "jpeg-xl"))]
 #[test]
 #[ignore = "requires PYDICOM_FIXTURES/jxl/animation_spline.jxl"]
 fn public_curves_in_modular_layers() {

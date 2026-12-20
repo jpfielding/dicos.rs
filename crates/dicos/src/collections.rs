@@ -28,10 +28,10 @@ impl Dataset {
         let mut boundaries = vec![0];
         for stream in streams {
             let data = crate::codec_registry::jpeg2k_payload(stream);
-            #[cfg(feature = "jpeg2k")]
+            #[cfg(feature = "jpeg2k-decode")]
             let count = jpeg2k::part2_component_count(data)
                 .map_err(crate::color::backend("JPEG 2000 Part 2"))?;
-            #[cfg(not(feature = "jpeg2k"))]
+            #[cfg(not(feature = "jpeg2k-decode"))]
             let (count, _) = header_components(data)
                 .ok_or_else(|| invalid(tag::PIXEL_DATA, "invalid JPEG 2000 Part 2 header"))?;
             if count % channels != 0 {

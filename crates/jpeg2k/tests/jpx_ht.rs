@@ -1,3 +1,4 @@
+#![cfg(feature = "encode")]
 #![cfg(feature = "htj2k")]
 
 use jpeg2k::{encode_gray64, encode_jpx, DecodeOptions, Jpeg2kOptions, JpxFile, JpxLayer};

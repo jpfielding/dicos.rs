@@ -105,7 +105,7 @@ impl DctFill {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "jpeg-extended"))]
 mod tests {
     use super::*;
     use crate::{

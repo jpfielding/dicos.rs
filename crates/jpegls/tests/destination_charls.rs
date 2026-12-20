@@ -1,3 +1,4 @@
+#![cfg(feature = "encode")]
 //! Set CPLUS_INCLUDE_PATH and LIBRARY_PATH for a non-system CharLS 3 build.
 use jpegls::{encode_image, read_header, EncodeOptions, InterleaveMode::*, Region};
 use std::{fs, path::PathBuf, process::Command};

@@ -2,6 +2,9 @@
 
 Pure Rust implementation of DICOM RLE (Run Length Encoding) using PackBits compression.
 
+The default `encode` feature includes all writers. Set `default-features = false`
+for a decoder-only build.
+
 ## Features
 
 - **Lossless compression** using PackBits algorithm

@@ -1,3 +1,4 @@
+#![cfg(feature = "encode")]
 use jpegli::{
     decode_planes, encode_abbreviated, encode_planes, read_adobe_header, read_jfif_header,
     write_marker, AdobeHeader, ColorMarker, Component, EncodeOptions, HuffmanTables, JfifHeader,

@@ -1,3 +1,4 @@
+#![cfg(feature = "encode")]
 #![cfg(feature = "htj2k")]
 
 use jpeg2k::{decode_planar, encode, packet_index, DecodeOptions, Jpeg2kOptions};

@@ -1,3 +1,4 @@
+#![cfg(feature = "encode")]
 use jpegls::{
     encode_image, encode_sampled_image, ColorTransform, EncodeOptions,
     InterleaveMode::{Line, Planar, Sample},

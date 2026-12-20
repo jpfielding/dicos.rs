@@ -10,8 +10,10 @@
 
 use crate::error::CodecError;
 
+#[cfg(feature = "encode")]
 mod input;
 mod output;
+#[cfg(feature = "encode")]
 pub use input::*;
 pub use output::*;
 

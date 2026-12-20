@@ -1,3 +1,4 @@
+#![cfg(feature = "encode")]
 //! Compare the on-wire PLT payload for a single tile-part with OpenJPEG.
 use jpeg2k::{encode, Jpeg2kOptions};
 use std::{fs, process::Command};

@@ -1,3 +1,4 @@
+#![cfg(feature = "encode")]
 use jpegli::{
     decode, decode_image, decode_rgb, encode_planes, encode_rgb, encode_with_options, Component,
     EncodeOptions, ScanSpec,

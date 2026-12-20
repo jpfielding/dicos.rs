@@ -1,3 +1,4 @@
+#![cfg(feature = "encode")]
 use jpegls::{
     decode_image, encode_image, visit_metadata, ColorTransform, EncodeOptions, InterleaveMode,
     MetadataSegment::{Application, Comment},
@@ -8,6 +9,9 @@ use jpegls::{
 fn incremental_and_one_shot_markers_match_in_scan_order() {
     let samples: Vec<u16> = (0..105).map(|i| (i * 31) % 256).collect();
     for coupled in [false, true] {
+        if coupled && !cfg!(feature = "part2") {
+            continue;
+        }
         let mut opts = EncodeOptions::default();
         opts.precision = Some(8);
         if coupled {

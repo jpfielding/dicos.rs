@@ -173,7 +173,7 @@ impl JpegXlDecoder {
 
     // Raw frame index, including hidden layers. Do not apply blend modes:
     // the caller composites the oriented samples against its own references.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "jpeg-xl"))]
     pub(super) fn raw_layer(
         &self,
         index: usize,
@@ -600,6 +600,7 @@ fn tap(pos: usize, offset: usize, len: usize, k: usize) -> (usize, usize) {
     (idx.min(2 * len - 1 - idx), weight)
 }
 
+#[cfg(feature = "jpeg-xl")]
 #[test]
 fn singleton_multiply_clamps_only_the_foreground() {
     use crate::{
@@ -667,6 +668,7 @@ fn singleton_multiply_clamps_only_the_foreground() {
     }
 }
 
+#[cfg(feature = "jpeg-xl")]
 #[test]
 fn raw_color_and_extra_grids_match_independent_render() {
     let depth = JpegXlBitDepth::IntegerSample { bits_per_sample: 8 };
@@ -699,6 +701,7 @@ fn raw_color_and_extra_grids_match_independent_render() {
     }
 }
 
+#[cfg(feature = "jpeg-xl")]
 #[test]
 fn cropped_raw_planes_use_layer_local_filter_phase() {
     use crate::{JpegXlAnimation, JpegXlBlend, JpegXlLayer};

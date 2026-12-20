@@ -1,3 +1,4 @@
+#![cfg(feature = "encode")]
 //! Mixed interleaving in a single frame requires CharLS 3.
 use jpegls::{EncodeOptions, InterleaveMode::*, PlanarEncoder, ScanSpec};
 use std::{fs, path::PathBuf, process::Command};

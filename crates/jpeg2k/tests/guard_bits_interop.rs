@@ -1,3 +1,4 @@
+#![cfg(feature = "encode")]
 //! Exercise the entire QCD guard-bit field in both directions against OpenJPEG.
 use jpeg2k::{decode, encode, Jpeg2kOptions};
 use std::{fs, process::Command};

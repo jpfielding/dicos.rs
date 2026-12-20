@@ -1,3 +1,4 @@
+#![cfg(feature = "encode")]
 use jpeg2k::{Jpeg2kOptions, Quantization, VisualComponent};
 use std::{fs, process::Command};
 

@@ -1,8 +1,12 @@
-use jpegrle::{decode_segment_into, encode_byte_planes};
-use std::io::{Cursor, Read};
+use jpegrle::decode_segment_into;
+use std::io::Cursor;
 
 #[test]
+#[cfg(feature = "encode")]
 fn fragmented_segments_preserve_next_control_byte() {
+    use jpegrle::encode_byte_planes;
+    use std::io::Read;
+
     let planes = [vec![9; 256], (0..=255).collect()];
     let mut frame = Vec::new();
     encode_byte_planes(&planes, 128, 2, &mut frame).unwrap();

@@ -1,3 +1,4 @@
+#![cfg(feature = "encode")]
 use jpegli::{encode_planes, Component, DecodeOptions, EncodeOptions};
 
 fn check_interval(separate: bool) {

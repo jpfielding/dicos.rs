@@ -1,3 +1,4 @@
+#![cfg(feature = "encode")]
 use jpeg2k::{
     decode_planar64, encode_component_planes, ComponentTransform::MultilevelWavelet, Jpeg2kOptions,
     Quantization, QuantizationStep,

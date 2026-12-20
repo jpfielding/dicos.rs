@@ -14,6 +14,7 @@ fn finish(bits: &mut Bitstream<'_>, len: usize) -> Result<(), CodecError> {
 impl JpegXlGainMapBundle<'_> {
     /// Encode the alternate rendition's RGB or grayscale color fields.
     /// Borrow the returned buffer as `color_encoding`.
+    #[cfg(feature = "jpeg-xl")]
     pub fn encode_alternate_color(
         color: &jxl_color::EnumColourEncoding,
     ) -> Result<Vec<u8>, CodecError> {
@@ -22,6 +23,7 @@ impl JpegXlGainMapBundle<'_> {
 
     /// Compress an alternate ICC profile for `compressed_icc`.
     /// Leave `color_encoding` empty when using the profile alone.
+    #[cfg(feature = "jpeg-xl")]
     pub fn encode_alternate_icc(profile: &[u8]) -> Result<Vec<u8>, CodecError> {
         super::modular::icc_bytes(profile)
     }
@@ -61,7 +63,7 @@ impl JpegXlGainMapBundle<'_> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "jpeg-xl"))]
 mod tests {
     use super::*;
     use jxl_color::{

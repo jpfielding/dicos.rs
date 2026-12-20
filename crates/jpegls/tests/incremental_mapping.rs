@@ -1,3 +1,5 @@
+#![cfg(feature = "encode")]
+#![cfg(feature = "part2")]
 use jpegls::{
     encode_image, EncodeOptions, MappingTable, NearChange, PlanarEncoder, PresetParameters,
 };

@@ -2,6 +2,7 @@
 use super::CodecError;
 
 mod decode;
+#[cfg(feature = "jpeg-extended")]
 mod encode;
 
 /// Channel order in memory. The fourth channel can also be unused padding.
@@ -41,6 +42,7 @@ impl RgbFormat {
 /// Decode directly into the active part of a padded BGR buffer.
 ///
 /// ```
+/// # #[cfg(feature = "jpeg-extended")] {
 /// use dicos::jpeg_extended::{Color, DctDecodeOptions, DctOptions, PackedRgb, RgbFormat};
 /// use dicos::transfer::JPEG_BASELINE;
 ///
@@ -54,6 +56,7 @@ impl RgbFormat {
 ///     &jpeg, (1, 2), None, layout, &mut output,
 /// )?;
 /// assert_eq!(output[3], 42); // Row padding stays untouched.
+/// # }
 /// # Ok::<(), dicos::CodecError>(())
 /// ```
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

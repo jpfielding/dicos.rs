@@ -1,3 +1,4 @@
+#![cfg(feature = "encode")]
 use jpegli::{
     decode_into_u8, decode_sv1_into_u8, encode_planes, encode_strided, encode_strided_u8,
     Component, EncodeOptions, ScanSpec,

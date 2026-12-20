@@ -12,6 +12,9 @@
 //! non-conformant v1.0.0 / Go "legacy" raw-DWT format (gated behind the
 //! `legacy-decode` feature).
 
+#[cfg(any(feature = "encode", test))]
+use crate::{packed::Writer as PackedWriter, tile::encode_components, HtBlockCoding, Quantization};
+#[cfg(any(feature = "encode", test))]
 use std::io::Write;
 use std::sync::Arc;
 
@@ -20,9 +23,11 @@ use crate::dwt::Coefficient;
 use crate::error::CodecError;
 use crate::geometry::{BandKind, Rect};
 use crate::markers::*;
-use crate::packed::{Headers, MainHeaders, Segments, Writer as PackedWriter};
-use crate::tile::{decode_subbands, encode_components, Plane, TileStyle};
-use crate::{HtBlockCoding, Jpeg2kOptions, ProgressionChange, Quantization};
+use crate::packed::{Headers, MainHeaders, Segments};
+use crate::tile::{decode_subbands, Plane, TileStyle};
+#[cfg(any(feature = "encode", test))]
+use crate::Jpeg2kOptions;
+use crate::ProgressionChange;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
@@ -87,11 +92,13 @@ fn qcd_band_index(kind: BandKind, level: u8, num_levels: u8) -> usize {
 // Codestream writer (encoder side)
 // ---------------------------------------------------------------------------
 
+#[cfg(any(feature = "encode", test))]
 struct CodestreamWriter {
     wide: bool,
     bw: ByteWriter,
 }
 
+#[cfg(any(feature = "encode", test))]
 impl CodestreamWriter {
     fn new() -> Self {
         Self {
@@ -367,6 +374,7 @@ fn io_err(e: std::io::Error) -> CodecError {
 /// `pixels` is a row-major buffer of length `img_width · img_height`. The
 /// resulting codestream is single-component with optional preview layers. Defaults to reversible 5/3 and LRCP. Set [`Jpeg2kOptions::signed`] for signed samples,
 /// passing each `i16` as `u16` to preserve its bits.
+#[cfg(any(feature = "encode", test))]
 pub fn encode(
     pixels: &[u16],
     img_width: u32,
@@ -384,6 +392,7 @@ pub fn encode(
 }
 
 /// Encode unsigned RGB triplets, optionally applying RCT or ICT.
+#[cfg(any(feature = "encode", test))]
 pub fn encode_rgb(
     pixels: &[[u16; 3]],
     width: u32,
@@ -395,6 +404,7 @@ pub fn encode_rgb(
 }
 
 /// Encode wide grayscale words. Signed values are sign-extended i32 cast to u32.
+#[cfg(any(feature = "encode", test))]
 pub fn encode_gray32(
     pixels: &[u32],
     width: u32,
@@ -406,6 +416,7 @@ pub fn encode_gray32(
 }
 
 /// Encode wide unsigned RGB triplets.
+#[cfg(any(feature = "encode", test))]
 pub fn encode_rgb32(
     pixels: &[[u32; 3]],
     width: u32,
@@ -418,6 +429,7 @@ pub fn encode_rgb32(
 
 /// Encode up to 38 significant bits. Signed samples are sign-extended i64 cast to u64.
 /// Reversible coding fails if a transformed magnitude exceeds the QCD bit budget.
+#[cfg(any(feature = "encode", test))]
 pub fn encode_gray64(
     pixels: &[u64],
     width: u32,
@@ -429,6 +441,7 @@ pub fn encode_gray64(
 }
 
 /// Encode RGB triplets with up to 38 significant bits per channel.
+#[cfg(any(feature = "encode", test))]
 pub fn encode_rgb64(
     pixels: &[[u64; 3]],
     width: u32,
@@ -439,6 +452,7 @@ pub fn encode_rgb64(
     encode_samples::<3, _>(pixels.iter().copied(), width, height, options, w)
 }
 
+#[cfg(any(feature = "encode", test))]
 fn encode_samples<const N: usize, S: Sample>(
     pixels: impl ExactSizeIterator<Item = [S; N]>,
     img_width: u32,
@@ -451,6 +465,7 @@ fn encode_samples<const N: usize, S: Sample>(
 
 /// Cumulative packet bytes with all framing and packed headers charged
 /// to layer one. Each entry includes the complete previous layers.
+#[cfg(any(feature = "encode", test))]
 pub(crate) fn encode_counted<const N: usize>(
     pixels: impl ExactSizeIterator<Item = [u16; N]>,
     width: u32,
@@ -464,6 +479,7 @@ pub(crate) fn encode_counted<const N: usize>(
     Ok(cumulative_counts(counts, out.len()))
 }
 
+#[cfg(any(feature = "encode", test))]
 pub(crate) fn encode_planar_counted(
     image: &PlanarImage<u64>,
     options: &Jpeg2kOptions,
@@ -475,6 +491,7 @@ pub(crate) fn encode_planar_counted(
     Ok(cumulative_counts(counts, out.len()))
 }
 
+#[cfg(any(feature = "encode", test))]
 fn cumulative_counts(mut counts: Vec<usize>, mut total: usize) -> Vec<usize> {
     // Subtract later packets from the final size. This includes all PLT,
     // TLM, SOT and packed-header bytes regardless of progression order.
@@ -486,6 +503,7 @@ fn cumulative_counts(mut counts: Vec<usize>, mut total: usize) -> Vec<usize> {
     counts
 }
 
+#[cfg(any(feature = "encode", test))]
 fn encode_samples_inner<const N: usize, S: Sample>(
     pixels: impl ExactSizeIterator<Item = [S; N]>,
     img_width: u32,
@@ -554,6 +572,7 @@ fn encode_samples_inner<const N: usize, S: Sample>(
 /// Encode native planes, optionally transforming the first three. The image supplies
 /// the origin, sampling, signedness and precision. Options control the tile
 /// grid, coding and packet layout. Tile coordinates are absolute.
+#[cfg(any(feature = "encode", test))]
 pub fn encode_planar(
     image: &PlanarImage,
     options: &Jpeg2kOptions,
@@ -563,6 +582,7 @@ pub fn encode_planar(
 }
 
 /// Encode native planes with up to 32 significant bits per sample.
+#[cfg(any(feature = "encode", test))]
 pub fn encode_planar32(
     image: &PlanarImage<u32>,
     options: &Jpeg2kOptions,
@@ -572,6 +592,7 @@ pub fn encode_planar32(
 }
 
 /// Encode native planes with up to 38 significant bits per component.
+#[cfg(any(feature = "encode", test))]
 pub fn encode_planar64(
     image: &PlanarImage<u64>,
     options: &Jpeg2kOptions,
@@ -584,6 +605,7 @@ pub fn encode_planar64(
 /// The nonzero thread count includes the caller and is capped at the number
 /// of tiles and available CPUs. WebAssembly encodes serially. Tile output remains
 /// in raster order, and each worker needs scratch space for one tile.
+#[cfg(any(feature = "encode", test))]
 pub fn encode_planar64_parallel(
     image: &PlanarImage<u64>,
     options: &Jpeg2kOptions,
@@ -593,6 +615,7 @@ pub fn encode_planar64_parallel(
     encode_native_inner(image, options, threads, w, &mut [])
 }
 
+#[cfg(any(feature = "encode", test))]
 fn encode_native<S: Sample>(
     image: &PlanarImage<S>,
     options: &Jpeg2kOptions,
@@ -607,6 +630,7 @@ fn encode_native<S: Sample>(
     )
 }
 
+#[cfg(any(feature = "encode", test))]
 fn encode_native_inner<S: Sample>(
     image: &PlanarImage<S>,
     options: &Jpeg2kOptions,
@@ -695,6 +719,7 @@ fn crop_plane<T: Copy>(plane: &[T], bounds: Rect, rect: Rect) -> Vec<T> {
     samples
 }
 
+#[cfg(any(feature = "encode", test))]
 fn encoding_siz(
     img_width: u32,
     img_height: u32,
@@ -726,6 +751,7 @@ fn encoding_siz(
     Ok(siz)
 }
 
+#[cfg(any(feature = "encode", test))]
 fn encode_planes<T: Coefficient + Sync>(
     components: Vec<Plane<T>>,
     comp_info: Vec<ComponentInfo>,
@@ -750,6 +776,7 @@ fn encode_planes<T: Coefficient + Sync>(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(any(feature = "encode", test))]
 fn encode_with_shifts<T: Coefficient + Sync>(
     mut components: Vec<Plane<T>>,
     comp_info: Vec<ComponentInfo>,
@@ -2222,6 +2249,7 @@ fn skip_segment(br: &mut ByteReader) -> Result<(), CodecError> {
 }
 
 /// Read the encoder's single-tile TLM without parsing the packet payload.
+#[cfg(any(feature = "encode", test))]
 pub(crate) fn single_tile_lengths(data: &[u8]) -> Result<Vec<usize>, CodecError> {
     let mut br = ByteReader::new(data);
     br.skip(2)?; // SOC
@@ -2331,15 +2359,20 @@ pub use jpip::{
 mod mct;
 #[cfg(feature = "htj2k")]
 pub use jp2::{decode_jph_hdr, HdrImage};
+#[cfg(any(feature = "encode", test))]
 pub use jp2::{
     encode_jp2_planar, encode_jp2_planar32, encode_jp2_planar64, encode_jp2_with_layout,
     encode_jp2_with_layout32, encode_jp2_with_layout64, encode_jpx, encode_jpx_legacy_timing,
-    encode_tpix, externalize_jpx, externalize_jpx_selected, index_jp2, jp2_icc_profile,
-    read_jp2_index, tpix_tile_order, visit_jp2_metadata, GridDensity, Jp2Association, Jp2Channel,
-    Jp2ColorSpace, Jp2Index, Jp2Layout, Jp2Metadata, Jp2PaletteColumn, Jp2Resolution, JpxAnimation,
-    JpxFile, JpxFragment, JpxFragmentStorage, JpxFrame, JpxFrameInfo, JpxInstructionInfo, JpxLab,
-    JpxLayer, JpxLayerInfo, JpxOrientation, JpxSource, JpxSourceInfo,
+    encode_tpix, externalize_jpx, externalize_jpx_selected, JpxFragment, JpxFragmentStorage,
+    JpxLab, JpxLayer, JpxSource,
 };
+pub use jp2::{
+    index_jp2, jp2_icc_profile, read_jp2_index, tpix_tile_order, visit_jp2_metadata, GridDensity,
+    Jp2Association, Jp2Channel, Jp2ColorSpace, Jp2Index, Jp2Layout, Jp2Metadata, Jp2PaletteColumn,
+    Jp2Resolution, JpxAnimation, JpxFile, JpxFrame, JpxFrameInfo, JpxInstructionInfo, JpxLayerInfo,
+    JpxOrientation, JpxSourceInfo,
+};
+#[cfg(any(feature = "encode", test))]
 pub use mct::{encode_component_planes, encode_component_wavelet};
 
 fn parse_codestream(data: &[u8], channels: usize) -> Result<Parsed<'_>, CodecError> {
@@ -3279,6 +3312,7 @@ pub fn decode_rgba(
 /// Encode straight, unsigned sRGB and opacity as JP2 (JPH with `high_throughput`) with explicit
 /// channel definitions. All four channels use the configured precision and
 /// quantization. Use reversible coding for exact opacity.
+#[cfg(any(feature = "encode", test))]
 pub fn encode_jp2_rgba(
     pixels: &[[u16; 4]],
     width: u32,
@@ -3300,6 +3334,7 @@ pub fn decode_rgba32(
 }
 
 /// Like [`encode_jp2_rgba`], accepting 32-bit words.
+#[cfg(any(feature = "encode", test))]
 pub fn encode_jp2_rgba32(
     pixels: &[[u32; 4]],
     width: u32,
@@ -3321,6 +3356,7 @@ pub fn decode_rgba64(
 }
 
 /// Like [`encode_jp2_rgba`], accepting 64-bit words.
+#[cfg(any(feature = "encode", test))]
 pub fn encode_jp2_rgba64(
     pixels: &[[u64; 4]],
     width: u32,

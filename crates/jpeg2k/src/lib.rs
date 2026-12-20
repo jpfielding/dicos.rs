@@ -6,7 +6,7 @@
 //! # Conformance scope
 //!
 //! Encodes and decodes multiple reversible or irreversible layers of signed or unsigned 1–38 bit samples.
-//! Use [`decode_planar`] and [`encode_planar`] for independently sampled components.
+//! Use [`decode_planar`] and `encode_planar` for independently sampled components.
 //! The T.800 profile supports
 //! one or more tiles, all five progression orders, all six Part 1 code-block styles, and nonzero grid origins.
 //! Verified against OpenJPEG in both directions. 1.0.0 / Go raw-DWT files
@@ -15,8 +15,10 @@
 use crate::error::CodecError;
 
 pub mod error;
+#[cfg(feature = "encode")]
 pub mod profile;
 mod quantization;
+#[cfg(feature = "encode")]
 pub mod rate;
 mod visual;
 pub use visual::VisualComponent;
@@ -26,8 +28,21 @@ pub use visual::VisualComponent;
 // codec). Only `ByteReader` and `ByteWriter` are live.
 #[allow(dead_code)]
 mod bitstream;
+// Shared packet, transform and container modules have private writer paths
+// that become unreachable when the encoding entry points are disabled.
+#[cfg_attr(not(feature = "encode"), allow(dead_code))]
 mod codestream;
 pub use codestream::strided;
+#[cfg(any(feature = "encode", test))]
+pub use codestream::{
+    encode, encode_component_planes, encode_component_wavelet, encode_gray32, encode_gray64,
+    encode_jp2_planar, encode_jp2_planar32, encode_jp2_planar64, encode_jp2_rgba,
+    encode_jp2_rgba32, encode_jp2_rgba64, encode_jp2_with_layout, encode_jp2_with_layout32,
+    encode_jp2_with_layout64, encode_jpx, encode_jpx_legacy_timing, encode_planar, encode_planar32,
+    encode_planar64, encode_planar64_parallel, encode_rgb, encode_rgb32, encode_rgb64, encode_tpix,
+    externalize_jpx, externalize_jpx_selected, JpxFragment, JpxFragmentStorage, JpxLab, JpxLayer,
+    JpxSource,
+};
 mod dwt;
 mod ebcot;
 mod geometry;
@@ -48,6 +63,7 @@ mod markers;
 mod mq;
 mod packed;
 mod packet;
+#[cfg(any(feature = "encode", test))]
 mod plm;
 mod plt;
 mod rct;
@@ -64,20 +80,14 @@ pub use codestream::{
     decode_planar, decode_planar32, decode_planar64, decode_planar64_parallel,
     decode_planar64_with_report, decode_rgb, decode_rgb32, decode_rgb64, decode_rgba,
     decode_rgba32, decode_rgba64, decode_tile64, decode_tile_components64, decode_window64,
-    decode_window_components64, decode_with_options, encode, encode_component_planes,
-    encode_component_wavelet, encode_gray32, encode_gray64, encode_jp2_planar, encode_jp2_planar32,
-    encode_jp2_planar64, encode_jp2_rgba, encode_jp2_rgba32, encode_jp2_rgba64,
-    encode_jp2_with_layout, encode_jp2_with_layout32, encode_jp2_with_layout64, encode_jpx,
-    encode_jpx_legacy_timing, encode_planar, encode_planar32, encode_planar64,
-    encode_planar64_parallel, encode_rgb, encode_rgb32, encode_rgb64, encode_tpix, externalize_jpx,
-    externalize_jpx_selected, index_jp2, jp2_icc_profile, packet_index, part2_component_count,
-    read_header, read_jp2_index, reassemble_jpt, reassemble_jpt_with_order, tile_part_comments,
-    tile_part_index, tpix_tile_order, visit_jp2_metadata, ComponentPlane, DecodeOptions,
-    DecodeReport, GridDensity, ImageHeader, Jp2Association, Jp2Channel, Jp2ColorSpace, Jp2Index,
-    Jp2Layout, Jp2Metadata, Jp2PaletteColumn, Jp2Resolution, JpipEnd, JpipStream, JpxAnimation,
-    JpxFile, JpxFragment, JpxFragmentStorage, JpxFrame, JpxFrameInfo, JpxInstructionInfo, JpxLab,
-    JpxLayer, JpxLayerInfo, JpxOrientation, JpxSource, JpxSourceInfo, LegacyPolicy, PacketInfo,
-    PlanarImage, Precision, TileDecoder64, TilePartComment, TilePartInfo,
+    decode_window_components64, decode_with_options, index_jp2, jp2_icc_profile, packet_index,
+    part2_component_count, read_header, read_jp2_index, reassemble_jpt, reassemble_jpt_with_order,
+    tile_part_comments, tile_part_index, tpix_tile_order, visit_jp2_metadata, ComponentPlane,
+    DecodeOptions, DecodeReport, GridDensity, ImageHeader, Jp2Association, Jp2Channel,
+    Jp2ColorSpace, Jp2Index, Jp2Layout, Jp2Metadata, Jp2PaletteColumn, Jp2Resolution, JpipEnd,
+    JpipStream, JpxAnimation, JpxFile, JpxFrame, JpxFrameInfo, JpxInstructionInfo, JpxLayerInfo,
+    JpxOrientation, JpxSourceInfo, LegacyPolicy, PacketInfo, PlanarImage, Precision, TileDecoder64,
+    TilePartComment, TilePartInfo,
 };
 #[cfg(feature = "htj2k")]
 pub use codestream::{decode_jph_hdr, HdrImage};
@@ -493,7 +503,7 @@ pub struct Jpeg2kOptions {
     /// Reversible quantization selects RCT, scalar quantization selects ICT.
     /// Component indices for coding and regions refer to transformed planes.
     pub multi_component_transform: bool,
-    /// Transform for [`encode_component_planes`]. Ignored by Part 1 encoders.
+    /// Transform for `encode_component_planes`. Ignored by Part 1 encoders.
     pub part2_transform: ComponentTransform,
     /// Override the spatial wavelet for all coded planes in a raw codestream.
     pub spatial_kernel: Option<WaveletKernel>,
@@ -506,7 +516,7 @@ pub struct Jpeg2kOptions {
     /// Annex K overrides keyed by (raster tile index, input plane), both
     /// zero-based. Use [`PointTransform::Identity`] to cancel the main curve.
     pub tile_point_transforms: std::collections::BTreeMap<(u16, u16), PointTransform>,
-    /// Per-tile overrides for [`encode_component_planes`], keyed by zero-based
+    /// Per-tile overrides for `encode_component_planes`, keyed by zero-based
     /// raster tile index. All transforms must agree on the coded plane count.
     pub part2_tile_transforms: std::collections::BTreeMap<u16, ComponentTransform>,
     /// Interpret the input words as sign-extended two's-complement samples and mark
@@ -659,6 +669,7 @@ impl Jpeg2kOptions {
         self.component_styles().nth(index)?.as_ref()
     }
 
+    #[cfg(any(feature = "encode", test))]
     fn component_style_mut(&mut self, index: usize) -> Option<&mut ComponentCoding> {
         self.component_styles_mut().nth(index)?.as_mut()
     }
@@ -667,6 +678,7 @@ impl Jpeg2kOptions {
         self.component_coding.iter().chain(&self.additional_coding)
     }
 
+    #[cfg(any(feature = "encode", feature = "htj2k", test))]
     fn component_styles_mut(&mut self) -> impl Iterator<Item = &mut Option<ComponentCoding>> {
         self.component_coding
             .iter_mut()

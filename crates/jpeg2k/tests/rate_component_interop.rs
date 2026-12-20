@@ -1,3 +1,4 @@
+#![cfg(feature = "encode")]
 //! Verify weighted, budget-constrained RGB output using OpenJPEG.
 use jpeg2k::{rate, DecodeOptions, Jpeg2kOptions};
 use std::{fs, process::Command};

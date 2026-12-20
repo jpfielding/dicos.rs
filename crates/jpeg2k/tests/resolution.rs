@@ -1,3 +1,4 @@
+#![cfg(feature = "encode")]
 use jpeg2k::{decode_rgba, encode_jp2_rgba, GridDensity, Jp2Resolution, Jpeg2kOptions};
 
 const PIXELS: [[u16; 4]; 2] = [[1, 2, 3, 4], [255, 254, 253, 252]];

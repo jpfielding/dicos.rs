@@ -1,3 +1,5 @@
+#![cfg(feature = "encode")]
+
 use jpegrle::{decode_region_into, encode_byte_planes};
 
 #[test]

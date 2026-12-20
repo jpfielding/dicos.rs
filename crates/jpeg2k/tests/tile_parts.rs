@@ -1,3 +1,4 @@
+#![cfg(feature = "encode")]
 use jpeg2k::{
     decode_rgb, encode, encode_rgb, DecodeOptions, Jpeg2kOptions, PacketHeaders, ProgressionOrder,
     TileParts,

@@ -46,7 +46,7 @@ impl Dataset {
             item.columns().ok_or_else(bad)?.into(),
             item.rows().ok_or_else(bad)?.into(),
         )?;
-        #[cfg(feature = "jpeg-extended")]
+        #[cfg(feature = "jpeg-extended-decode")]
         if image.data().iter().all(|&v| v == 4095) {
             if let Some(recovered) = crate::jpeg_extended::geiis_range_recovery(jpeg) {
                 return Ok(Some(recovered));

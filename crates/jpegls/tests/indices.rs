@@ -1,3 +1,4 @@
+#![cfg(feature = "encode")]
 use jpegls::{
     decode_image, decode_indices, decode_indices_with_options, decode_mapped_image,
     decode_mapped_image_with_options, encode_image, encode_mapping_tables, encode_sampled_image,

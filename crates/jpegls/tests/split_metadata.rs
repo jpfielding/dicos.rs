@@ -1,3 +1,4 @@
+#![cfg(feature = "encode")]
 use jpegls::{
     encode_image, encode_mapping_tables, split_mapping_tables, EncodeOptions, MappingTable,
 };

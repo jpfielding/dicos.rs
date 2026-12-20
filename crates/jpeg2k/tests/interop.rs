@@ -1,3 +1,4 @@
+#![cfg(feature = "encode")]
 //! Interop tests against OpenJPEG (`opj_compress` / `opj_decompress`, 2.5.x).
 //!
 //! Two directions:

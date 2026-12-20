@@ -1,3 +1,4 @@
+#![cfg(any(feature = "encode", feature = "legacy-decode"))]
 //! LegacyGo-profile fixtures frozen from the 1.0.0 codec.
 //!
 //! The 1.0.0 bitstream is NOT ITU-T T.87: it uses T.81-style 0xFF00 byte
@@ -51,12 +52,14 @@ fn test_images() -> Vec<(&'static str, u32, u32, Vec<u16>)> {
     ]
 }
 
+#[cfg(feature = "encode")]
 fn legacy_encode_opts() -> jpegls::EncodeOptions {
     let mut opts = jpegls::EncodeOptions::default();
     opts.profile = jpegls::Profile::LegacyGo;
     opts
 }
 
+#[cfg(feature = "encode")]
 fn encode_current(pixels: &[u16], w: u32, h: u32) -> Vec<u8> {
     let mut out = Vec::new();
     jpegls::encode_with_options(pixels, w, h, &legacy_encode_opts(), &mut out)
@@ -70,6 +73,7 @@ fn encode_current(pixels: &[u16], w: u32, h: u32) -> Vec<u8> {
 // must be rebuilt, recover them from git history at tag v2.0.0.
 
 #[allow(dead_code)]
+#[cfg(feature = "encode")]
 fn _regenerate_reference_only() {
     let dir = fixture_dir();
     std::fs::create_dir_all(&dir).unwrap();
@@ -81,6 +85,7 @@ fn _regenerate_reference_only() {
 
 /// The legacy decode path must decode the frozen fixtures to the exact
 /// generator pixels, forever. (Post-rewrite: pass Profile::LegacyGo.)
+#[cfg(feature = "legacy-decode")]
 #[test]
 fn legacy_fixtures_decode() {
     for (name, w, h, pixels) in test_images() {
@@ -103,6 +108,7 @@ fn legacy_fixtures_decode() {
 /// Byte-identity of the LegacyGo encoder against the frozen fixtures,
 /// forever. (Post-rewrite: pass Profile::LegacyGo to encode.)
 #[test]
+#[cfg(feature = "encode")]
 fn legacy_fixtures_encode_identity() {
     for (name, w, h, pixels) in test_images() {
         let path = fixture_dir().join(format!("{name}.jls"));

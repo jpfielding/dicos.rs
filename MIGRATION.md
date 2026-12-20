@@ -1,5 +1,29 @@
 # Migration guide
 
+## Codec features in 4.1.0
+
+Default builds retain all existing capabilities. If you set
+`default-features = false`, review these changes before upgrading.
+
+* For `pure_jpegli`, `pure_jpegrle`, `pure_jpegls` and `pure_jpeg2k`, enable
+  `encode` to keep writers. In `pure_jpeg2k` this also enables profiles and
+  rate control. Select `legacy-decode` separately for old raw-DWT streams.
+* For `pure_jpegls`, enable `part2` for T.870 extensions and
+  `legacy-decode` to read the original Go-compatible streams. Select
+  both alongside `encode` to retain the previous behavior.
+
+Cargo combines features requested by dependencies. The full `dicos` features
+`jpeg2k` and `htj2k` still enable writers and legacy decoding. For standard
+streams, readers can select `all-decoders` or enable `color-jpeg-decode`,
+`jpeg-extended-decode`, `jpeg2k-decode`, `htj2k-decode`, `jpegli-decode`,
+`jpegls-decode`, `jpeg-xl-decode` and `rle-decode` independently. Use `jpegls` to retain
+legacy JPEG-LS decoding. Select `jpegls-part2` for standalone T.870 reads
+or `jpegls-decode` for T.87 alone. The `all-decoders` bundle includes both.
+For independent JPEG XL decoding without the Modular writer, select
+`jpeg-xl-reference-decode` (Rust 1.89+).
+Registry encoding returns `CodecError::Unsupported` without the corresponding
+full feature.
+
 ## Upgrading from 3.x to 4.0
 
 Update the workspace crates you use together to version 4. Exhaustive matches

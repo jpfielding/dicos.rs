@@ -18,8 +18,10 @@ name = "jpeg2k"
 
 [features]
 htj2k = ["dep:htj2k"]
+htj2k-simd = ["htj2k", "htj2k/simd"]
 icc = ["dep:rusty_icc"]
-default = ["legacy-decode"]
+default = ["legacy-decode", "encode"]
+encode = []
 # Decode v1.0.0 / Go raw-DWT "legacy" codestreams. On by default; with it off,
 # `LegacyPolicy::Auto` behaves as `StandardOnly` and `LegacyOnly` errors.
 legacy-decode = []

@@ -1,3 +1,4 @@
+#![cfg(feature = "encode")]
 use jpeg2k::{DecodeOptions, Jpeg2kOptions};
 use std::num::NonZeroUsize;
 

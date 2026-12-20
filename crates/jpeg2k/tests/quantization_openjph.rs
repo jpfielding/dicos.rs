@@ -1,3 +1,4 @@
+#![cfg(feature = "encode")]
 //! Compare encoded step fields with OpenJPH, independent of entropy coding.
 use jpeg2k::{Quantization, QuantizationStep, VisualComponent};
 use std::{fs, process::Command};

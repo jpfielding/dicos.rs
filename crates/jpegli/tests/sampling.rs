@@ -1,3 +1,4 @@
+#![cfg(feature = "encode")]
 use jpegli::{decode_planes, decode_rgb, encode_planes, Component, EncodeOptions};
 
 fn plane(id: u8, sampling: (u8, u8), len: usize) -> Component {

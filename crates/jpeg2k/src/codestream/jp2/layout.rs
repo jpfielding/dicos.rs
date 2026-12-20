@@ -165,6 +165,7 @@ impl<'a> Jp2Layout<'a> {
 }
 
 /// Write JP2 or JPH with explicit channel associations and optional palette using 16-bit words.
+#[cfg(any(feature = "encode", test))]
 pub fn encode_jp2_with_layout(
     image: &PlanarImage<u16>,
     layout: Jp2Layout<'_>,
@@ -175,6 +176,7 @@ pub fn encode_jp2_with_layout(
 }
 
 /// Write JP2 or JPH with explicit channel associations and optional palette using 32-bit words.
+#[cfg(any(feature = "encode", test))]
 pub fn encode_jp2_with_layout32(
     image: &PlanarImage<u32>,
     layout: Jp2Layout<'_>,
@@ -185,6 +187,7 @@ pub fn encode_jp2_with_layout32(
 }
 
 /// Write JP2 or JPH with explicit channel associations and optional palette using 64-bit words.
+#[cfg(any(feature = "encode", test))]
 pub fn encode_jp2_with_layout64(
     image: &PlanarImage<u64>,
     layout: Jp2Layout<'_>,

@@ -1,14 +1,18 @@
 //! T.87 scan traversal. Both directions predict from reconstructed samples.
+#[cfg(feature = "encode")]
+use crate::bitstream::BitWriter;
 use crate::{
-    bitstream::{BitReader, BitWriter},
+    bitstream::BitReader,
     context::ContextModel,
     predictor::{clamp, predict_med},
     run_mode::*,
     CodecError, Plane,
 };
+#[cfg(feature = "encode")]
 use std::io::Write;
 
 pub(crate) enum Scan<'a, 'b> {
+    #[cfg(feature = "encode")]
     Encode(&'a mut BitWriter<&'b mut dyn Write>, &'a [u16], u8),
     Decode(&'a mut BitReader<'b>, crate::decode::ScanOutput<'a>),
 }
@@ -72,6 +76,7 @@ struct Line {
     run_index: usize,
 }
 impl Line {
+    #[cfg(feature = "encode")]
     fn source(&self, x: usize) -> usize {
         self.offset.min(self.end - (self.cur.len() - 2)) + x
     }
@@ -95,6 +100,7 @@ impl Scan<'_, '_> {
     ) -> Result<ScanBounds, CodecError> {
         match self {
             Self::Decode(br, _) => br.extended_golomb = ctx.extended_golomb,
+            #[cfg(feature = "encode")]
             Self::Encode(bw, ..) => bw.extended_golomb = ctx.extended_golomb,
         }
         // T.87 B.4: only line interleave groups Vi lines per component.
@@ -120,13 +126,16 @@ impl Scan<'_, '_> {
         let group = if ilv == 2 { planes.len() } else { 1 };
         let mut fixed = ctx.fixed_start;
         let mut start = 0;
+        #[cfg(feature = "encode")]
         let mut range = 0;
         let mut near_start = 0;
+        #[cfg(feature = "encode")]
         let mut change_index = 0;
         let mut limits = ScanBounds::new(&ctx)?;
         for y in 0..=mcus {
             if ctx.extended {
                 let change = match self {
+                    #[cfg(feature = "encode")]
                     Self::Encode(bw, ..) => {
                         if let Some(c) = ctx
                             .near_changes
@@ -152,6 +161,7 @@ impl Scan<'_, '_> {
                     }
                     let preset = match self {
                         Self::Decode(br, _) => br.near_presets()?,
+                        #[cfg(feature = "encode")]
                         Self::Encode(bw, ..) => {
                             let preset = ctx.near_changes[change_index - 1].presets;
                             if let Some((params, t4)) = preset {
@@ -176,6 +186,7 @@ impl Scan<'_, '_> {
                     }
                 }
                 let marker = match self {
+                    #[cfg(feature = "encode")]
                     Self::Encode(bw, ..) => {
                         let ranges = &ctx.fixed_length_rows;
                         if ranges.get(range).is_some_and(|r| y == r.end as usize) {
@@ -225,6 +236,7 @@ impl Scan<'_, '_> {
             if restart_rows != 0 && y > 0 && y % restart_rows == 0 {
                 let marker = 0xffd0 + ((y / restart_rows - 1) % 8) as u16;
                 match self {
+                    #[cfg(feature = "encode")]
                     Self::Encode(bw, ..) => {
                         bw.flush()?;
                         bw.write_u16be(marker)?;
@@ -254,6 +266,7 @@ impl Scan<'_, '_> {
                             let bits = (u32::BITS - limit.leading_zeros()) as i32;
                             for row in &mut *rows {
                                 let value = match self {
+                                    #[cfg(feature = "encode")]
                                     Self::Encode(bw, src, pt) => {
                                         let q = (i32::from(src[row.source(x)] >> *pt) + ctx.near)
                                             / step;
@@ -290,8 +303,12 @@ impl Scan<'_, '_> {
                         // Complete a partial final MCU by repeating the last
                         // source line. Decode the padding but never expose it.
                         if row.offset < row.end {
-                            if let Self::Decode(_, output) = self {
-                                output.write_row(row.offset, &row.cur[1..=width]);
+                            match self {
+                                #[cfg(feature = "encode")]
+                                Self::Encode(..) => (),
+                                Self::Decode(_, output) => {
+                                    output.write_row(row.offset, &row.cur[1..=width])
+                                }
                             }
                             row.offset += width;
                         }
@@ -328,6 +345,7 @@ impl Scan<'_, '_> {
             0
         };
         let (err, mapped, packed) = match self {
+            #[cfg(feature = "encode")]
             Self::Encode(bw, src, pt) => {
                 let delta = (i32::from(src[row.source(x)] >> *pt) - px) * sign;
                 let err = modulo_range(quantize(delta, near), ctx.range);
@@ -376,6 +394,7 @@ impl Scan<'_, '_> {
         width: usize,
     ) -> Result<usize, CodecError> {
         let len = match self {
+            #[cfg(feature = "encode")]
             Self::Encode(bw, src, pt) => {
                 let len = (x..width)
                     .take_while(|&i| {
@@ -402,6 +421,7 @@ impl Scan<'_, '_> {
                 }
                 let rb = row.prev[end + 1];
                 row.cur[end + 1] = match self {
+                    #[cfg(feature = "encode")]
                     Self::Encode(bw, src, pt) => encode_run_interruption(
                         bw,
                         ctx,

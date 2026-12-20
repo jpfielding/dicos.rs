@@ -146,7 +146,7 @@ pub(super) fn normalize(
     Ok(Some((out, sources)))
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "jpeg-xl"))]
 mod tests {
     use super::*;
 

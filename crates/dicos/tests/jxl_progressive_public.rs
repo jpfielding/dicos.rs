@@ -1,4 +1,4 @@
-#![cfg(feature = "jpeg-xl-reference")]
+#![cfg(feature = "jpeg-xl-reference-decode")]
 
 use dicos::JpegXlProgressiveDecoder;
 use std::{fs, path::PathBuf};

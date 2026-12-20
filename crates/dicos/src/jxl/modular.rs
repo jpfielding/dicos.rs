@@ -1,6 +1,6 @@
 //! JPEG XL Modular (ISO/IEC 18181-1). Independent 256 × 256 groups share
 //! one predictor and one prefix histogram for integer residuals.
-use super::{invalid, sample_count, CodecError, JpegXlAnimation, JpegXlFrameInfo};
+use super::{invalid, parts::level10, sample_count, CodecError, JpegXlAnimation, JpegXlFrameInfo};
 use super::{
     JpegXlBitDepth as Depth, JpegXlExtraChannel as Info, JpegXlExtraChannelType as Channel,
 };
@@ -1051,22 +1051,6 @@ impl Modular {
         header.align();
         data.bytes
     }
-}
-
-// A Level 10 container signals wide Modular buffers and permits high frame rates.
-pub(super) fn level10(out: &mut Vec<u8>, len: usize) -> Result<(), CodecError> {
-    let len = u32::try_from(len)
-        .ok()
-        .and_then(|n| n.checked_add(8))
-        .ok_or_else(|| {
-            CodecError::Unsupported("JPEG XL codestream exceeds 32-bit box length".into())
-        })?;
-    out.extend_from_slice(
-        b"\0\0\0\x0cJXL \r\n\x87\n\0\0\0\x14ftypjxl \0\0\0\0jxl \0\0\0\x09jxll\x0a",
-    );
-    out.extend_from_slice(&len.to_be_bytes());
-    out.extend_from_slice(b"jxlc");
-    Ok(())
 }
 
 /// How a JPEG XL layer combines with the previous canvas.
@@ -2877,7 +2861,7 @@ fn singleton_color_over_reads_replaced_alpha_source() {
     }
     let opacity = 1. - (1. - 64. / 255.) * (1. - 128. / 255.);
     let gray = (64. / 255.) * (64. / 255.) / opacity;
-    #[cfg(feature = "jpeg-xl-reference")]
+    #[cfg(feature = "jpeg-xl-reference-decode")]
     {
         let frame = super::decode_jpeg_xl_frame(&stream.bytes, 0).unwrap();
         assert!((frame.rgba.data()[0][0] - gray).abs() < 0.00001);
@@ -2889,7 +2873,7 @@ fn singleton_color_over_reads_replaced_alpha_source() {
     assert!((planes[1].data()[0] - opacity).abs() < 0.00001);
 }
 
-#[cfg(feature = "jpeg-xl-reference")]
+#[cfg(feature = "jpeg-xl-reference-decode")]
 #[test]
 fn non_alpha_blend_selectors_survive_encoding() {
     use JpegXlBlend::*;
@@ -3021,12 +3005,12 @@ fn nearest_kernel_repeats_exact_cells_on_odd_canvas() {
                 .rgba_frame(0)
                 .unwrap(),
         );
-        #[cfg(feature = "jpeg-xl-reference")]
+        #[cfg(feature = "jpeg-xl-reference-decode")]
         check(crate::decode_jpeg_xl_rgba(&bytes, 0).unwrap());
     }
 }
 
-#[cfg(feature = "jpeg-xl-reference")]
+#[cfg(feature = "jpeg-xl-reference-decode")]
 #[test]
 fn progressive_extra_channels_share_canvas_budget() {
     // RGBA alone fits, but the fifth float plane would exceed 512 MiB.

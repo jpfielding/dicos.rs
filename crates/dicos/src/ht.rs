@@ -1,10 +1,12 @@
 //! HTJ2K frame coding (PS3.5 §§8.2.14, 10.18 and A.4.4).
 use crate::{tag, transfer, Codec, CodecError, Dataset, GrayImage};
+#[cfg(feature = "htj2k")]
 use htj2k::{codestream::Encoder, types::Point};
 use std::io::Write;
 
 const MEMORY_LIMIT: u64 = 512 << 20;
 
+#[cfg(feature = "htj2k")]
 fn backend(source: htj2k::Error) -> CodecError {
     CodecError::Backend {
         codec: "HTJ2K",
@@ -128,6 +130,7 @@ impl Dataset {
     }
 }
 
+#[cfg(feature = "htj2k")]
 pub(crate) struct Format<'a> {
     pub uid: &'a str,
     pub bits: u16,
@@ -137,6 +140,7 @@ pub(crate) struct Format<'a> {
     pub quality: Option<u8>,
 }
 
+#[cfg(feature = "htj2k")]
 impl Format<'_> {
     pub fn encode(
         &self,
@@ -228,6 +232,14 @@ pub(crate) enum Adapter {
 }
 
 impl Codec for Adapter {
+    #[cfg(not(feature = "htj2k"))]
+    fn encode(&self, _img: &GrayImage<u16>, _w: &mut dyn Write) -> Result<(), CodecError> {
+        Err(CodecError::Unsupported(
+            "HTJ2K encoding requires the htj2k feature".into(),
+        ))
+    }
+
+    #[cfg(feature = "htj2k")]
     fn encode(&self, img: &GrayImage<u16>, w: &mut dyn Write) -> Result<(), CodecError> {
         let signed = matches!(self, Self::Frame(_, true));
         let format = Format {
@@ -255,7 +267,7 @@ impl Codec for Adapter {
         Ok(())
     }
     fn decode(&self, data: &[u8], width: u32, height: u32) -> Result<GrayImage<u16>, CodecError> {
-        if let Self::Frame(uid, _) = self {
+        if let Self::Frame(uid, _signed) = self {
             return Ok(decode(data, width, height, uid, None, 0, |v| v as u16)?.into_gray());
         }
         // Standalone SIZ dimensions are u32. Zero lets the decoder infer

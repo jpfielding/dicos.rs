@@ -1,3 +1,5 @@
+#![cfg(feature = "encode")]
+
 use jpegrle::{encode_gray, encode_gray32, encode_rgb, encode_rgb32, SegmentOrder::*};
 
 #[test]

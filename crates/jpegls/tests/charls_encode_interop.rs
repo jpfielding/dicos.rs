@@ -1,3 +1,4 @@
+#![cfg(feature = "encode")]
 //! Set DICOS_CHARLS_INTEROP=1 with a C++ compiler and libcharls-dev installed.
 use std::{fs, path::PathBuf, process::Command};
 

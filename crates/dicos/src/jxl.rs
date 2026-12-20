@@ -49,8 +49,11 @@ pub use encode::{
     JpegXlInkConvention, JpegXlLossyModular, JpegXlOrientation, JpegXlPerceptual,
     JpegXlQualityMetric, JpegXlSpeed,
 };
+#[cfg(feature = "jpeg-xl")]
 mod modular;
+#[cfg(feature = "jpeg-xl")]
 pub(crate) use modular::Modular;
+#[cfg(feature = "jpeg-xl")]
 pub use modular::{
     encode_jpeg_xl_gray, encode_jpeg_xl_gray_alpha, encode_jpeg_xl_planar,
     encode_jpeg_xl_planar_f16, encode_jpeg_xl_planar_f32, encode_jpeg_xl_planar_float_bits,
@@ -70,32 +73,32 @@ pub use jxl_color::ColourEncoding as JpegXlAlternateColor;
 mod parts;
 pub use parts::{with_jpeg_xl_codestream_box, with_jpeg_xl_parts};
 
-#[cfg(feature = "jpeg-xl-reference")]
+#[cfg(feature = "jpeg-xl-reference-decode")]
 mod basic_info;
 mod decoder;
-#[cfg(feature = "jpeg-xl-reference")]
+#[cfg(feature = "jpeg-xl-reference-decode")]
 pub use basic_info::JpegXlBasicInfo;
-#[cfg(feature = "jpeg-xl-reference")]
+#[cfg(feature = "jpeg-xl-reference-decode")]
 mod preview;
-#[cfg(feature = "jpeg-xl-reference")]
+#[cfg(feature = "jpeg-xl-reference-decode")]
 mod profiles;
-#[cfg(feature = "jpeg-xl-reference")]
+#[cfg(feature = "jpeg-xl-reference-decode")]
 mod progressive;
-#[cfg(feature = "jpeg-xl-reference")]
+#[cfg(feature = "jpeg-xl-reference-decode")]
 mod seek;
-#[cfg(feature = "jpeg-xl-reference")]
+#[cfg(feature = "jpeg-xl-reference-decode")]
 pub use preview::decode_jpeg_xl_preview;
-#[cfg(feature = "jpeg-xl-reference")]
+#[cfg(feature = "jpeg-xl-reference-decode")]
 pub use progressive::JpegXlProgressiveDecoder;
-#[cfg(feature = "jpeg-xl-reference")]
+#[cfg(feature = "jpeg-xl-reference-decode")]
 pub use seek::JpegXlFrameIndex;
-#[cfg(feature = "jpeg-xl-reference")]
+#[cfg(feature = "jpeg-xl-reference-decode")]
 mod reference;
 pub use decoder::{
     JpegXlAlphaMode, JpegXlAnimation, JpegXlBitDepth, JpegXlDecoder, JpegXlExtraChannel,
     JpegXlExtraChannelType, JpegXlFrameInfo, JpegXlHdrType, JpegXlRegion, JpegXlToneMapping,
 };
-#[cfg(feature = "jpeg-xl-reference")]
+#[cfg(feature = "jpeg-xl-reference-decode")]
 pub use reference::{
     decode_jpeg_xl_extra_channel, decode_jpeg_xl_extra_channel_into, decode_jpeg_xl_frame,
     decode_jpeg_xl_frames, decode_jpeg_xl_frames_with_selected_extra_channels, decode_jpeg_xl_rgba,
@@ -106,10 +109,28 @@ fn read_image(data: &[u8]) -> Result<JxlImage, CodecError> {
     read_image_inner(data, false)
 }
 
-fn read_image_inner(data: &[u8], prefix: bool) -> Result<JxlImage, CodecError> {
-    let mut decoder = JxlImage::builder()
+fn image_reader() -> jxl_oxide::UninitializedJxlImage {
+    // Another Cargo dependency may enable the backend's global Rayon pool.
+    let builder = JxlImage::builder();
+    #[cfg(any(not(feature = "threads"), target_family = "wasm"))]
+    let builder = builder.pool(jxl_oxide::JxlThreadPool::none());
+    builder
         .alloc_tracker(AllocTracker::with_limit(LIMIT))
-        .build_uninit();
+        .build_uninit()
+}
+
+#[test]
+#[cfg(feature = "jpeg-xl")]
+fn decoder_pool_follows_feature_and_target() {
+    let bytes = encode_jpeg_xl_gray(&GrayImage::new(5, 3, 30u16), 8).unwrap();
+    assert_eq!(
+        read_image(&bytes).unwrap().pool().is_multithreaded(),
+        cfg!(all(feature = "threads", not(target_family = "wasm")))
+    );
+}
+
+fn read_image_inner(data: &[u8], prefix: bool) -> Result<JxlImage, CodecError> {
+    let mut decoder = image_reader();
     let consumed = decoder.feed_bytes(data).map_err(backend)?;
     if !prefix && !matches!(&data[consumed..], [] | [0]) {
         return Err(invalid());
@@ -638,6 +659,13 @@ impl Codec for Adapter {
             Self::Sniffed => transfer::JPEG_XL,
         }
     }
+    #[cfg(not(feature = "jpeg-xl"))]
+    fn encode(&self, _img: &GrayImage<u16>, _w: &mut dyn Write) -> Result<(), CodecError> {
+        Err(CodecError::Unsupported(
+            "JPEG XL encoding requires the jpeg-xl feature".into(),
+        ))
+    }
+    #[cfg(feature = "jpeg-xl")]
     fn encode(&self, img: &GrayImage<u16>, w: &mut dyn Write) -> Result<(), CodecError> {
         if self.transfer_syntax_uid() == transfer::JPEG_XL_JPEG_RECOMPRESSION {
             return Err(CodecError::Unsupported(
@@ -899,7 +927,7 @@ fn metadata_boxes(
     let mut out = Vec::with_capacity(len + OVERHEAD);
     let mut codestream_header = Vec::new();
     let tail = if data.starts_with(&[0xff, 0x0a]) {
-        modular::level10(&mut out, data.len())?;
+        parts::level10(&mut out, data.len())?;
         codestream_header = out.split_off(out.len() - 8);
         data
     } else {

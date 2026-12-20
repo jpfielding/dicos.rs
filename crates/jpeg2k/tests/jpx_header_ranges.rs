@@ -1,3 +1,4 @@
+#![cfg(feature = "encode")]
 use jpeg2k::{encode, Jpeg2kOptions, JpxFile};
 
 fn append(out: &mut Vec<u8>, kind: &[u8; 4], body: &[u8]) {

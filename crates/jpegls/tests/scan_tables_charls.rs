@@ -1,3 +1,4 @@
+#![cfg(feature = "encode")]
 //! Check a mapping definition between planar scans against CharLS 3.
 use jpegls::{encode_image, visit_mapping_tables, EncodeOptions, InterleaveMode, MappingTable};
 use std::{

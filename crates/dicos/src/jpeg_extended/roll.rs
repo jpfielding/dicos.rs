@@ -46,7 +46,7 @@ pub fn roll_coefficients(
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "jpeg-extended"))]
 mod tests {
     use super::*;
     use crate::{

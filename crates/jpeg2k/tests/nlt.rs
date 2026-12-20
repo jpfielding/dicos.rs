@@ -1,3 +1,4 @@
+#![cfg(feature = "encode")]
 use jpeg2k::{decode_planar, encode, DecodeOptions, Jpeg2kOptions};
 
 #[test]

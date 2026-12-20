@@ -373,6 +373,7 @@ pub struct MqEncoder {
     temp: u8, // temporary byte
 }
 
+#[cfg_attr(not(feature = "encode"), allow(dead_code))]
 impl MqEncoder {
     pub fn new() -> Self {
         Self {
@@ -393,6 +394,7 @@ impl MqEncoder {
     /// the emitted codeword bit-for-bit interoperable with any conformant
     /// encoder (the old `C += A` variant placed the MPS at the base and produced
     /// a non-interoperable — bit-complemented — bytestream).
+    #[cfg_attr(not(feature = "encode"), allow(dead_code))]
     pub fn encode(&mut self, bit: u8, ctx: &mut MqState) {
         let entry = &MQ_TABLE[ctx.index];
         let qe = entry.qe as u32;

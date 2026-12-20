@@ -388,7 +388,7 @@ impl Dataset {
                         push(i, cell[usize::from(bit / 8)] & (1 << (bit % 8)) != 0);
                     }
                 }
-                #[cfg(feature = "rle")]
+                #[cfg(feature = "rle-decode")]
                 transfer::RLE_LOSSLESS if allocated == 32 => {
                     let cells = jpegrle::decode_gray32(frame, width.into(), height.into())
                         .map_err(crate::color::backend("RLE"))?;
@@ -396,7 +396,7 @@ impl Dataset {
                         push(i, cell & (1 << bit) != 0);
                     }
                 }
-                #[cfg(feature = "rle")]
+                #[cfg(feature = "rle-decode")]
                 transfer::RLE_LOSSLESS if allocated <= 16 => {
                     let cells = jpegrle::decode_gray(frame, width.into(), height.into(), allocated)
                         .map_err(crate::color::backend("RLE"))?;

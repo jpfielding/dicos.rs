@@ -160,6 +160,7 @@ mod tests {
         .is_err());
     }
 
+    #[cfg(feature = "jpeg-xl")]
     #[test]
     fn attach_once() {
         let raw = crate::encode_jpeg_xl_gray(&crate::GrayImage::new(5, 3, 32u16), 8).unwrap();

@@ -1,3 +1,4 @@
+#![cfg(feature = "encode")]
 //! Compare native resolution previews across Cinema 4K's progression change
 //! and across differently sampled IMF component grids.
 use jpeg2k::{decode_planar, profile::Profile, ComponentPlane, DecodeOptions, PlanarImage};

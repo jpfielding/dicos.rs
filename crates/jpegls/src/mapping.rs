@@ -67,6 +67,7 @@ impl MappingTable {
         MAX_PAYLOAD / width * width
     }
 
+    #[cfg(feature = "encode")]
     pub(crate) fn encoded_len(&self) -> usize {
         // Each segment carries a marker, length, type, table ID and entry width.
         self.bytes.len() + 7 * self.bytes.len().div_ceil(self.segment_capacity())
@@ -142,12 +143,14 @@ pub(crate) fn unique<'a>(
 }
 
 /// Write a standalone abbreviated table stream (T.87 C.4).
+#[cfg(feature = "encode")]
 pub fn encode_mapping_tables(tables: &[MappingTable], w: &mut dyn Write) -> Result<(), CodecError> {
     encode_mapping_tables_with_metadata(tables, &[], w)
 }
 
 /// Write APP and COM segments after SOI in a standalone table stream.
 /// Validate all segments and table definitions before writing any bytes.
+#[cfg(feature = "encode")]
 pub fn encode_mapping_tables_with_metadata(
     tables: &[MappingTable],
     segments: &[crate::MetadataSegment<'_>],

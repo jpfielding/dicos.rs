@@ -57,11 +57,11 @@ mod tests {
             let data = encode_jpeg_xl_near_lossless(&image, bits, k).unwrap();
             let planes = JpegXlDecoder::new(&data).unwrap().planar_frame(0).unwrap();
             assert_eq!(planes.len(), N);
-            #[cfg(feature = "jpeg-xl-reference")]
+            #[cfg(feature = "jpeg-xl-reference-decode")]
             let reference = crate::decode_jpeg_xl_rgba(&data, 0).unwrap();
             for (c, plane) in planes.iter().enumerate() {
                 let alpha = N % 2 == 0 && c == N - 1;
-                #[cfg(feature = "jpeg-xl-reference")]
+                #[cfg(feature = "jpeg-xl-reference-decode")]
                 {
                     let channel = if alpha { 3 } else { c };
                     for (pixel, source) in reference.data().iter().zip(image.data()) {

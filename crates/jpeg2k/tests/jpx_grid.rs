@@ -1,3 +1,4 @@
+#![cfg(feature = "encode")]
 use jpeg2k::{encode_gray64, encode_jpx, Jpeg2kOptions, JpxFile, JpxLayer, JpxSource};
 
 fn gray(samples: &[u64]) -> Vec<u8> {

@@ -129,3 +129,60 @@ fn stuffing_and_pass_counts() {
         .unwrap();
     assert_eq!(units.num_passes, 1);
 }
+
+#[test]
+fn cleanup_and_refinement_match_scalar_reconstruction() {
+    let (w, h) = (17, 9);
+    for mb in [9, 29, 30, 31, 38] {
+        let coeffs: Vec<i128> = (0..w * h)
+            .map(|i| match i % 5 {
+                0 => -(1i128 << (mb - 1)) - 1,
+                1 => 0,
+                2 => -1,
+                _ => (i * 3 + 1) as i128,
+            })
+            .collect();
+        for refine in [false, true] {
+            let options = Jpeg2kOptions {
+                ht_single_layer_refinement: refine,
+                ..Default::default()
+            };
+            let coded = super::encode(&coeffs, w, h, mb, &options, true)
+                .unwrap()
+                .unwrap();
+            assert_eq!(coded.num_passes, if refine { 3 } else { 1 });
+            let first = coded.segments[0].1;
+            let mut scalar = vec![0u64; w * h];
+            assert!(htj2k::coding::decode_codeblock64(
+                &coded.data,
+                &mut scalar,
+                mb - coded.num_bitplanes,
+                coded.num_passes,
+                first as u32,
+                (coded.data.len() - first) as u32,
+                w as u32,
+                h as u32,
+                w as u32,
+                true
+            ));
+            let mut block = super::BlockInput {
+                concealed_blocks: None,
+                ht_mb: Some(mb),
+                bytes: coded.data.into(),
+                segments: coded.segments,
+                planes: coded.num_bitplanes,
+                roi: 0,
+                passes: coded.num_passes,
+                style: Default::default(),
+            };
+            block.style.vertical_causal = true;
+            let actual = super::decode(&block, w, h, mb, mb, |v, half| (v, half)).unwrap();
+            for ((value, half), word) in actual.into_iter().zip(scalar) {
+                // Compare signed magnitude and retained half-bit before synthesis.
+                let magnitude = (word & (u64::MAX >> 1)) >> (62 - mb);
+                assert_eq!(value.unsigned_abs() * 2 + u64::from(half), magnitude);
+                assert_eq!(value < 0, word >> 63 != 0);
+            }
+        }
+    }
+}

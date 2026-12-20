@@ -13,6 +13,7 @@
 //!   `cargo test` passes everywhere while CI (which sets both) really runs it.
 
 use std::path::{Path, PathBuf};
+#[cfg(feature = "encode")]
 use std::process::Command;
 
 fn fixture_dir() -> PathBuf {
@@ -138,6 +139,7 @@ fn decode_cjpeg_fixtures() {
     }
 }
 
+#[cfg(feature = "encode")]
 fn tool_on_path(tool: &str) -> bool {
     Command::new(tool)
         .arg("-version")
@@ -148,6 +150,7 @@ fn tool_on_path(tool: &str) -> bool {
 
 /// Encode direction — gated on `DICOS_INTEROP` + `djpeg` presence.
 #[test]
+#[cfg(feature = "encode")]
 fn encode_roundtrip_via_djpeg() {
     if std::env::var_os("DICOS_INTEROP").is_none() {
         eprintln!("skipping encode_roundtrip_via_djpeg: DICOS_INTEROP not set");
@@ -192,6 +195,7 @@ fn encode_roundtrip_via_djpeg() {
 }
 
 #[test]
+#[cfg(feature = "encode")]
 fn interleaved_rgb_lossless() {
     let pixels: Vec<_> = (0..37 * 21u32)
         .map(|i| [i as u8, (i / 37) as u8, (i * 113) as u8].map(u16::from))
@@ -296,6 +300,7 @@ fn interleaved_rgb_lossless() {
 }
 
 #[test]
+#[cfg(feature = "encode")]
 fn separate_rgb_scans() {
     let pixels: Vec<_> = (0..17 * 19u16)
         .map(|i| [i, i.wrapping_mul(1237), !i])
@@ -324,6 +329,7 @@ fn separate_rgb_scans() {
 }
 
 #[test]
+#[cfg(feature = "encode")]
 fn sampled_planes_via_djpeg() {
     use std::io::Write;
     use std::process::Stdio;
@@ -374,6 +380,7 @@ fn sampled_planes_via_djpeg() {
 }
 
 #[test]
+#[cfg(feature = "encode")]
 fn mixed_scans_with_independent_predictors_and_restarts() {
     use jpegli::{decode_image, encode_rgb, EncodeOptions, ScanSpec};
     use std::io::Write;
@@ -447,6 +454,7 @@ fn mixed_scans_with_independent_predictors_and_restarts() {
 }
 
 #[test]
+#[cfg(feature = "encode")]
 fn filled_restart_markers_round_trip() {
     let mut opts = jpegli::EncodeOptions::default();
     opts.precision = 8;
@@ -468,6 +476,7 @@ fn filled_restart_markers_round_trip() {
 }
 
 #[test]
+#[cfg(feature = "encode")]
 fn decode_abbreviated_cjpeg_fixtures() {
     for fixture in fixtures() {
         let stream = std::fs::read(fixture_dir().join(fixture.jpg)).unwrap();
@@ -517,6 +526,7 @@ fn decode_abbreviated_cjpeg_fixtures() {
 }
 
 #[test]
+#[cfg(feature = "encode")]
 fn nonadjacent_channels_share_a_table() {
     use std::io::Write;
     use std::process::Stdio;
@@ -578,6 +588,7 @@ fn nonadjacent_channels_share_a_table() {
 }
 
 #[test]
+#[cfg(feature = "encode")]
 fn joined_abbreviated_image_via_djpeg() {
     if std::env::var_os("DICOS_INTEROP").is_none() {
         return;
@@ -622,6 +633,7 @@ fn joined_abbreviated_image_via_djpeg() {
 }
 
 #[test]
+#[cfg(feature = "encode")]
 fn icc_profiles_across_lossless_scans() {
     use jpegli::{read_icc_profile, replace_icc_profile, write_icc_profile, write_marker};
     let frame = write_marker(
@@ -724,6 +736,7 @@ fn preview_resumes_after_corrupt_cjpeg_interval() {
 }
 
 #[test]
+#[cfg(feature = "encode")]
 fn encoder_icc_chunks_match_cjpeg() {
     if std::env::var_os("DICOS_INTEROP").is_none() {
         return;
@@ -783,6 +796,7 @@ fn encoder_icc_chunks_match_cjpeg() {
 
 /// Exercise each SOF3 precision, including a single remaining predictor bit.
 #[test]
+#[cfg(feature = "encode")]
 fn point_transforms_at_every_precision() {
     if std::env::var_os("DICOS_INTEROP").is_none() {
         return;

@@ -9,7 +9,7 @@ rust-version = "1.88"
 [workspace]
 
 [dev-dependencies]
-jpeg2k = { path = "../..", package = "pure_jpeg2k", default-features = false, features = ["htj2k"] }
+jpeg2k = { path = "../..", package = "pure_jpeg2k", default-features = false, features = ["encode", "htj2k"] }
 jpeg2000-decoder = "=0.3.2"
 
 [[test]]

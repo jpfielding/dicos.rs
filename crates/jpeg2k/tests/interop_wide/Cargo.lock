@@ -56,7 +56,7 @@ dependencies = [
 
 [[package]]
 name = "pure_jpeg2k"
-version = "4.0.1"
+version = "4.0.2"
 dependencies = [
  "half",
  "htj2k",

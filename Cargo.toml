@@ -19,7 +19,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "4.0.1"
+version = "4.0.2"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 rust-version = "1.85"
@@ -43,11 +43,11 @@ serde_json = "1"
 # The codec crates publish under `pure_*` package names (signalling pure Rust,
 # and avoiding the taken `jpegli`/`jpeg2k` native-wrapper names) while keeping
 # their plain lib names — imports and the dep keys below are unchanged.
-dicos = { path = "crates/dicos", version = "4.0.1" }
-jpegrle = { path = "crates/jpegrle", package = "pure_jpegrle", version = "4.0.1" }
-jpegls = { path = "crates/jpegls", package = "pure_jpegls", version = "4.0.1" }
-jpegli = { path = "crates/jpegli", package = "pure_jpegli", version = "4.0.1" }
-jpeg2k = { path = "crates/jpeg2k", package = "pure_jpeg2k", version = "4.0.1" }
+dicos = { path = "crates/dicos", version = "4.0.2" }
+jpegrle = { path = "crates/jpegrle", package = "pure_jpegrle", version = "4.0.2" }
+jpegls = { path = "crates/jpegls", package = "pure_jpegls", version = "4.0.2" }
+jpegli = { path = "crates/jpegli", package = "pure_jpegli", version = "4.0.2" }
+jpeg2k = { path = "crates/jpeg2k", package = "pure_jpeg2k", version = "4.0.2" }
 
 # CLI
 clap = { version = "4", features = ["derive"] }

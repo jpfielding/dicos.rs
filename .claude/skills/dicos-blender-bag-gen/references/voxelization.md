@@ -88,7 +88,5 @@ Raw binary file:
 
 ## Performance Notes
 
-- Full 256x256x128 voxelization takes ~20s in Blender Python
 - The shell extraction (Phase 5) is the bottleneck for large objects like CarryOnBag
 - 6-probe method is O(6) per voxel vs O(N^3) for full neighborhood check
-- Keep all phases in a single `execute_blender_code` call to preserve variables

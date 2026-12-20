@@ -51,7 +51,7 @@ fn referenced_metadata_roundtrips_without_inline_frames() {
 
 #[test]
 fn external_deflate_stream_and_stream_selection() {
-    // Python zlib raw DEFLATE of Explicit VR Little Endian (0028,7FE0) UR.
+    // zlib raw DEFLATE of Explicit VR Little Endian (0028,7FE0) UR.
     let compressed = [
         211, 96, 120, 80, 31, 26, 196, 192, 32, 195, 192, 192, 144, 81, 82, 82, 80, 108, 165, 175,
         159, 90, 145, 152, 91, 144, 147, 170, 151, 95, 148, 174, 95, 146, 90, 92, 162, 151, 85, 96,

@@ -15,7 +15,9 @@
 //!   *effective* MAXVAL (the preset's, when it sets one);
 //! - the frame and scan fields come back as written;
 //! - the accepted preset obeys the rules the decoder documents: MAXVAL within
-//!   the SOF precision, RESET >= 3, NEAR <= min(255, MAXVAL/2);
+//!   the SOF precision, RESET 0 or in 3..=max(255, MAXVAL),
+//!   NEAR <= min(255, MAXVAL/2);
+//! - RESET 0 selects the default, so it decodes the same as an explicit 64;
 //! - a single-component stream decodes identically through `jpegls::decode`.
 //!
 //! Input layout (missing bytes read as 0):
@@ -90,15 +92,20 @@ fuzz_target!(|data: &[u8]| {
         sof.extend_from_slice(&[c, 0x11, 0x00]);
     }
 
+    // RESET follows the marker, length, ID and four earlier fields.
+    const RESET_OFFSET: usize = 2 + 2 + 1 + 4 * 2;
+    let mut reset_at = 0;
     let mut stream = vec![0xFF, 0xD8];
     if flags & 0x02 != 0 {
         segment(&mut stream, 0xE0, b"fuzz");
     }
     if flags & 0x08 == 0 {
+        reset_at = stream.len() + RESET_OFFSET;
         segment(&mut stream, 0xF8, &lse);
     }
     segment(&mut stream, 0xF7, &sof);
     if flags & 0x08 != 0 {
+        reset_at = stream.len() + RESET_OFFSET;
         segment(&mut stream, 0xF8, &lse);
     }
     if flags & 0x04 != 0 {
@@ -131,7 +138,11 @@ fuzz_target!(|data: &[u8]| {
         effective_max <= sof_max,
         "accepted LSE MAXVAL {maxval} above 2^{precision} - 1"
     );
-    assert!(reset >= 3, "accepted LSE RESET {reset} < 3");
+    let reset_max = effective_max.max(255);
+    assert!(
+        reset == 0 || (3..=reset_max).contains(&u32::from(reset)),
+        "accepted LSE RESET {reset} outside 0 or 3..={reset_max}"
+    );
     assert!(
         u32::from(near) <= (effective_max / 2).min(255),
         "accepted NEAR {near} above min(255, MAXVAL/2) for MAXVAL {effective_max}"
@@ -149,4 +160,13 @@ fuzz_target!(|data: &[u8]| {
         "frame or scan fields changed"
     );
     assert_decode_agrees(&stream, &img);
+
+    if reset == 0 {
+        stream[reset_at..reset_at + 2].copy_from_slice(&64u16.to_be_bytes());
+        let explicit = jpegls::decode_image(&stream).expect("RESET 64 rejected but 0 accepted");
+        assert!(
+            img.samples == explicit.samples,
+            "RESET 0 decoded differently from RESET 64"
+        );
+    }
 });

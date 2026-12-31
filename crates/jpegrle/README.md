@@ -1,5 +1,10 @@
 # DICOM RLE Codec
 
+[![pure_jpegrle total downloads](https://img.shields.io/crates/d/pure_jpegrle)](https://crates.io/crates/pure_jpegrle)
+[![pure_jpegrle recent downloads](https://img.shields.io/crates/dr/pure_jpegrle)](https://crates.io/crates/pure_jpegrle)
+[![pure_jpegrle dependent crates](https://img.shields.io/crates/dependents/pure_jpegrle)](https://crates.io/crates/pure_jpegrle/reverse_dependencies)
+[GitHub dependents](https://github.com/jpfielding/dicos.rs/network/dependents?package_id=UGFja2FnZS02Nzc5NzQ4ODky)
+
 Pure Rust implementation of DICOM RLE (Run Length Encoding) using PackBits compression.
 
 The default `encode` feature includes all writers. Set `default-features = false`

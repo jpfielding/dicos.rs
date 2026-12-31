@@ -1,5 +1,10 @@
 # JPEG Lossless Codec (jpegli)
 
+[![pure_jpegli total downloads](https://img.shields.io/crates/d/pure_jpegli)](https://crates.io/crates/pure_jpegli)
+[![pure_jpegli recent downloads](https://img.shields.io/crates/dr/pure_jpegli)](https://crates.io/crates/pure_jpegli)
+[![pure_jpegli dependent crates](https://img.shields.io/crates/dependents/pure_jpegli)](https://crates.io/crates/pure_jpegli/reverse_dependencies)
+[GitHub dependents](https://github.com/jpfielding/dicos.rs/network/dependents?package_id=UGFja2FnZS02Nzc5NzQ4OTAw)
+
 Pure Rust implementation of JPEG Lossless (ITU-T T.81 Annex H) encoder and decoder.
 
 The default `encode` feature enables pixel encoding and metadata writers.

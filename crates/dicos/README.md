@@ -1,5 +1,10 @@
 # dicos
 
+[![dicos total downloads](https://img.shields.io/crates/d/dicos)](https://crates.io/crates/dicos)
+[![dicos recent downloads](https://img.shields.io/crates/dr/dicos)](https://crates.io/crates/dicos)
+[![dicos dependent crates](https://img.shields.io/crates/dependents/dicos)](https://crates.io/crates/dicos/reverse_dependencies)
+[GitHub dependents](https://github.com/jpfielding/dicos.rs/network/dependents?package_id=UGFja2FnZS02Nzc5NzQ4OTA1)
+
 A Rust library and CLI toolkit for working with **DICOS** (Digital Imaging and Communications in Security) files. Provides reading, writing, codec support, and inspection of DICOS/DICOM files used in baggage scanning, cargo inspection, and personnel screening equipment.
 
 Targets **NEMA IIC 1 v04-2023** compatibility and **v05-2026** support.

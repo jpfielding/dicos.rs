@@ -1,5 +1,10 @@
 # JPEG 2000 Codec
 
+[![pure_jpeg2k total downloads](https://img.shields.io/crates/d/pure_jpeg2k)](https://crates.io/crates/pure_jpeg2k)
+[![pure_jpeg2k recent downloads](https://img.shields.io/crates/dr/pure_jpeg2k)](https://crates.io/crates/pure_jpeg2k)
+[![pure_jpeg2k dependent crates](https://img.shields.io/crates/dependents/pure_jpeg2k)](https://crates.io/crates/pure_jpeg2k/reverse_dependencies)
+[GitHub dependents](https://github.com/jpfielding/dicos.rs/network/dependents?package_id=UGFja2FnZS02Nzc5NzQ4OTAx)
+
 Pure Rust implementation of JPEG 2000 Part-1 (ITU-T T.800 / ISO/IEC 15444-1) encoder and decoder.
 
 The default features are `encode` and `legacy-decode`. A decoder that only

@@ -41,6 +41,22 @@ The workspace includes
 
 Ported from [dicos.go](../dicos.go). Pure Rust -- no C dependencies.
 
+## Adoption
+
+These badges read current crates.io data, subject to badge caching.
+
+| Package | Total downloads | Last 90 days | Dependent crates | On GitHub |
+|---------|-----------------|--------------|------------------|-----------|
+| **pure_jpeg2k** | [![pure_jpeg2k total downloads](https://img.shields.io/crates/d/pure_jpeg2k)](https://crates.io/crates/pure_jpeg2k) | [![pure_jpeg2k recent downloads](https://img.shields.io/crates/dr/pure_jpeg2k)](https://crates.io/crates/pure_jpeg2k) | [![pure_jpeg2k dependent crates](https://img.shields.io/crates/dependents/pure_jpeg2k)](https://crates.io/crates/pure_jpeg2k/reverse_dependencies) | [repositories](https://github.com/jpfielding/dicos.rs/network/dependents?package_id=UGFja2FnZS02Nzc5NzQ4OTAx) |
+| **pure_jpegli** | [![pure_jpegli total downloads](https://img.shields.io/crates/d/pure_jpegli)](https://crates.io/crates/pure_jpegli) | [![pure_jpegli recent downloads](https://img.shields.io/crates/dr/pure_jpegli)](https://crates.io/crates/pure_jpegli) | [![pure_jpegli dependent crates](https://img.shields.io/crates/dependents/pure_jpegli)](https://crates.io/crates/pure_jpegli/reverse_dependencies) | [repositories](https://github.com/jpfielding/dicos.rs/network/dependents?package_id=UGFja2FnZS02Nzc5NzQ4OTAw) |
+| **pure_jpegls** | [![pure_jpegls total downloads](https://img.shields.io/crates/d/pure_jpegls)](https://crates.io/crates/pure_jpegls) | [![pure_jpegls recent downloads](https://img.shields.io/crates/dr/pure_jpegls)](https://crates.io/crates/pure_jpegls) | [![pure_jpegls dependent crates](https://img.shields.io/crates/dependents/pure_jpegls)](https://crates.io/crates/pure_jpegls/reverse_dependencies) | [repositories](https://github.com/jpfielding/dicos.rs/network/dependents?package_id=UGFja2FnZS02Nzc5NzQ4ODk2) |
+| **pure_jpegrle** | [![pure_jpegrle total downloads](https://img.shields.io/crates/d/pure_jpegrle)](https://crates.io/crates/pure_jpegrle) | [![pure_jpegrle recent downloads](https://img.shields.io/crates/dr/pure_jpegrle)](https://crates.io/crates/pure_jpegrle) | [![pure_jpegrle dependent crates](https://img.shields.io/crates/dependents/pure_jpegrle)](https://crates.io/crates/pure_jpegrle/reverse_dependencies) | [repositories](https://github.com/jpfielding/dicos.rs/network/dependents?package_id=UGFja2FnZS02Nzc5NzQ4ODky) |
+| **dicos** | [![dicos total downloads](https://img.shields.io/crates/d/dicos)](https://crates.io/crates/dicos) | [![dicos recent downloads](https://img.shields.io/crates/dr/dicos)](https://crates.io/crates/dicos) | [![dicos dependent crates](https://img.shields.io/crates/dependents/dicos)](https://crates.io/crates/dicos/reverse_dependencies) | [repositories](https://github.com/jpfielding/dicos.rs/network/dependents?package_id=UGFja2FnZS02Nzc5NzQ4OTA1) |
+
+Downloads include CI runs and mirrors, so they do not count users.
+Dependent crates for each codec include `dicos` itself. GitHub lists only the
+public repositories that its dependency graph detects.
+
 ## Project Components
 
 ### dicos -- Core Library

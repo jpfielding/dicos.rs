@@ -1,5 +1,10 @@
 # JPEG-LS Codec
 
+[![pure_jpegls total downloads](https://img.shields.io/crates/d/pure_jpegls)](https://crates.io/crates/pure_jpegls)
+[![pure_jpegls recent downloads](https://img.shields.io/crates/dr/pure_jpegls)](https://crates.io/crates/pure_jpegls)
+[![pure_jpegls dependent crates](https://img.shields.io/crates/dependents/pure_jpegls)](https://crates.io/crates/pure_jpegls/reverse_dependencies)
+[GitHub dependents](https://github.com/jpfielding/dicos.rs/network/dependents?package_id=UGFja2FnZS02Nzc5NzQ4ODk2)
+
 Pure Rust JPEG-LS encoder and decoder with T.87 baseline coding and
 [T.870 Part 2 extensions](#jpeg-ls-part-2-scan-extensions).
 

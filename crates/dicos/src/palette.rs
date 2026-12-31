@@ -658,54 +658,6 @@ fn expand_segments(raw: &[u8], count: usize, width: usize) -> Result<Vec<u16>, D
     Ok(lut)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn byte_segments_use_byte_offsets_and_validate_padding() {
-        // An odd offset to a discrete segment, followed by its indirect copy.
-        let raw = [0, 1, 8, 0, 2, 3, 4, 2, 1, 3, 0, 0, 0, 0];
-        assert_eq!(expand_segments(&raw, 5, 1).unwrap(), [8, 3, 4, 3, 4]);
-        for (i, bad) in [
-            (0, 1),
-            (1, 0),
-            (7, 3),
-            (8, 2),
-            (9, 4),
-            (9, 7),
-            (12, 1),
-            (13, 1),
-        ] {
-            let mut broken = raw;
-            broken[i] = bad;
-            assert!(expand_segments(&broken, 5, 1).is_err(), "{i}");
-        }
-        for len in 0..raw.len() - 1 {
-            assert!(expand_segments(&raw[..len], 5, 1).is_err());
-        }
-        // Halfway samples round to even in both directions.
-        assert_eq!(
-            expand_segments(&[0, 1, 0, 1, 4, 2, 1, 4, 0, 0], 9, 1).unwrap(),
-            [0, 0, 1, 2, 2, 2, 1, 0, 0]
-        );
-    }
-
-    #[test]
-    fn indirect_palette_offsets_are_bytes_and_must_start_a_segment() {
-        let expand = |words: &[u16]| {
-            let data: Vec<u8> = words.iter().flat_map(|v| v.to_le_bytes()).collect();
-            expand_segments(&data, 6, 2)
-        };
-        let expected = [10, 15, 20, 10, 15, 20];
-        assert_eq!(expand(&[0, 1, 10, 1, 2, 20, 2, 2, 0, 0]).unwrap(), expected);
-        assert_eq!(expand(&[2, 2, 8, 0, 0, 1, 10, 1, 2, 20]).unwrap(), expected);
-        for offset in [0, 1, 2, 4, 7, 15, 65535] {
-            assert!(expand(&[2, 2, offset, 0, 0, 1, 10, 1, 2, 20]).is_err());
-        }
-        assert!(expand(&[2, 2, 8, 0, 0, 1, 10, 2, 1, 8, 0]).is_err());
-    }
-}
-
 /// Direct 16-bit RGB mapping above a stored-value threshold (PS3.3 C.7.6.19).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SupplementalPalette {
@@ -889,5 +841,53 @@ impl Dataset {
         }
         crate::RgbImage::from_data(gray.width(), gray.height(), pixels)
             .ok_or_else(|| invalid("invalid supplemental frame dimensions"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn byte_segments_use_byte_offsets_and_validate_padding() {
+        // An odd offset to a discrete segment, followed by its indirect copy.
+        let raw = [0, 1, 8, 0, 2, 3, 4, 2, 1, 3, 0, 0, 0, 0];
+        assert_eq!(expand_segments(&raw, 5, 1).unwrap(), [8, 3, 4, 3, 4]);
+        for (i, bad) in [
+            (0, 1),
+            (1, 0),
+            (7, 3),
+            (8, 2),
+            (9, 4),
+            (9, 7),
+            (12, 1),
+            (13, 1),
+        ] {
+            let mut broken = raw;
+            broken[i] = bad;
+            assert!(expand_segments(&broken, 5, 1).is_err(), "{i}");
+        }
+        for len in 0..raw.len() - 1 {
+            assert!(expand_segments(&raw[..len], 5, 1).is_err());
+        }
+        // Halfway samples round to even in both directions.
+        assert_eq!(
+            expand_segments(&[0, 1, 0, 1, 4, 2, 1, 4, 0, 0], 9, 1).unwrap(),
+            [0, 0, 1, 2, 2, 2, 1, 0, 0]
+        );
+    }
+
+    #[test]
+    fn indirect_palette_offsets_are_bytes_and_must_start_a_segment() {
+        let expand = |words: &[u16]| {
+            let data: Vec<u8> = words.iter().flat_map(|v| v.to_le_bytes()).collect();
+            expand_segments(&data, 6, 2)
+        };
+        let expected = [10, 15, 20, 10, 15, 20];
+        assert_eq!(expand(&[0, 1, 10, 1, 2, 20, 2, 2, 0, 0]).unwrap(), expected);
+        assert_eq!(expand(&[2, 2, 8, 0, 0, 1, 10, 1, 2, 20]).unwrap(), expected);
+        for offset in [0, 1, 2, 4, 7, 15, 65535] {
+            assert!(expand(&[2, 2, offset, 0, 0, 1, 10, 1, 2, 20]).is_err());
+        }
+        assert!(expand(&[2, 2, 8, 0, 0, 1, 10, 2, 1, 8, 0]).is_err());
     }
 }
